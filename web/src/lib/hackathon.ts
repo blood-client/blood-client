@@ -5,9 +5,9 @@ import { linkOf } from "./launchpad-form.ts";
 // The hackathon: its days, what there is to win, and what somebody says to enter. Our own server keeps the entries
 // (`node/shelf.blood`), where nobody can read them from outside.
 
-/** From the first second of 2 January to the last one of 9 January, in UTC. */
-export const FROM = Date.UTC(2027, 0, 2);
-export const TO = Date.UTC(2027, 0, 10);
+/** It has begun on the evening of 1 January, and it goes on for seven days: to 8 January, 20:00 UTC. */
+export const FROM = Date.UTC(2027, 0, 1, 19);
+export const TO = Date.UTC(2027, 0, 8, 20);
 export const PRIZES = ["$1,000", "$500", "$250"] as const;
 export const KINDS = ["Terminal", "Tracker", "Alerts", "Indexer", "Other"] as const;
 

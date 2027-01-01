@@ -24,7 +24,7 @@ test("what is missing or wrong is said at its field", () => {
 
 test("the clock runs to the first second, then to the last one", () => {
   assert.deepEqual(clock(FROM - 90_061_000), { word: "Starts in", left: [1, 1, 1, 1] });
-  assert.deepEqual(clock(FROM), { word: "Ends in", left: [8, 0, 0, 0] });
+  assert.deepEqual(clock(FROM), { word: "Ends in", left: [7, 1, 0, 0] });
   assert.deepEqual(clock(TO - 1), { word: "Ends in", left: [0, 0, 0, 1] });
   assert.equal(clock(TO), null);
 });
