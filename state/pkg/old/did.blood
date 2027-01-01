@@ -7,6 +7,10 @@ priv struct PbField { no: u64, wire: u8, value: u64, from: u64, to: u64 }
 /// An error that the chain's list does not have stands behind these four bytes as its text.
 priv const ERROR_AS_TEXT: u32 = 0xffff_ffff
 
+/// Not one of Solana's fields: which lists of coins nobody knows, 1 for the one before, 2 for the one after, 3 for both.
+/// Our own record has such transactions. The archive has none.
+priv const PB_NO_COINS: u64 = 1_000
+
 priv fn pb_varint(b: [u8], mut p: u64) -> Option<u64> {
     let n: u64 = 0
     let shift: u64 = 0
@@ -54,6 +58,8 @@ pub struct OldDid {
     pub sol_after: Vec<u64>
     pub coins_before: Vec<OldCoin>
     pub coins_after: Vec<OldCoin>
+    /// 1: nobody knows `coins_before`, 2: nobody knows `coins_after`. That is something else than that there were none.
+    pub no_coins: u64 = 0
     pub calls: Option<Vec<(u64, Vec<OldCall>)>>
     pub logs: Option<Vec<str>>
     pub loaded_writable: Vec<codec.Key>
@@ -164,6 +170,7 @@ pub fn OldDid.read(b: [u8]) -> OldDid {
             if who is .Some(k) { d.returned = .Some((k, move data)) }
         } else if f.no == 16 { d.units = .Some(f.value) }
         else if f.no == 17 { d.cost = .Some(f.value) }
+        else if f.no == PB_NO_COINS { d.no_coins = f.value & 3 }
     }
     if has_calls { d.calls = .Some(move calls) }
     if has_logs { d.logs = .Some(move logs) }
@@ -247,6 +254,7 @@ pub fn OldDid.write(d: OldDid) -> Vec<u8> {
     }
     if d.units is .Some(n) { pb_put_number(mut out, 16, n) }
     if d.cost is .Some(n) { pb_put_number(mut out, 17, n) }
+    if d.no_coins != 0 { pb_put_number(mut out, PB_NO_COINS, d.no_coins) }
     out.into_vec()
 }
 
@@ -328,8 +336,8 @@ pub fn OldDid.effect(d: OldDid) -> history.TxEffect {
         err_json: d.err_json(),
         pre_balances: d.sol_before.clone(),
         post_balances: d.sol_after.clone(),
-        pre_token_balances_json: coins_json(d.coins_before.view_of()),
-        post_token_balances_json: coins_json(d.coins_after.view_of()),
+        pre_token_balances_json: if (d.no_coins & 1) != 0 { "null" } else { coins_json(d.coins_before.view_of()) },
+        post_token_balances_json: if (d.no_coins & 2) != 0 { "null" } else { coins_json(d.coins_after.view_of()) },
         log_messages: move logs,
         inner_instructions_json: move inner,
         compute_units: d.units,

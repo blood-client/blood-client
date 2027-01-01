@@ -171,6 +171,8 @@ pub fn OldDid.of_meta(meta: codec.JsonValue) -> Option<OldDid> {
             else if f.0 == "fee" { let .Some(n) = f.1.as_u64() else { return .None }; d.fee = n }
             else if f.0 == "preBalances" { let .Some(x) = numbers_in(f.1) else { return .None }; d.sol_before = move x }
             else if f.0 == "postBalances" { let .Some(x) = numbers_in(f.1) else { return .None }; d.sol_after = move x }
+            else if f.0 == "preTokenBalances" && f.1.is_null() { d.no_coins = d.no_coins | 1 }
+            else if f.0 == "postTokenBalances" && f.1.is_null() { d.no_coins = d.no_coins | 2 }
             else if f.0 == "preTokenBalances" { let .Some(x) = coins_in(f.1) else { return .None }; d.coins_before = move x }
             else if f.0 == "postTokenBalances" { let .Some(x) = coins_in(f.1) else { return .None }; d.coins_after = move x }
             else if f.0 == "innerInstructions" { if !f.1.is_null() { let .Some(x) = calls_in(f.1) else { return .None }; d.calls = .Some(move x) } }

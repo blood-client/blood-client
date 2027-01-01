@@ -48,6 +48,7 @@ test "what a transaction did is written as it is read" {
         few.cost = .Some(7)
         few.returned = .Some((codec.Key.zero(), []))
         few.sol_before = [0, 0xffff_ffff_ffff_ffff]
+        few.no_coins = 2
         few.err = error_bytes("{\"InstructionError\":[2,{\"Custom\":6001}]}")
         assert few.err.len() == 13
         assert OldDid.read(few.write().view_of()) == few
@@ -126,6 +127,45 @@ test "a transaction without an ending stays one" {
         assert b.txs[5].did.is_empty() && !b.txs[4].did.is_empty()
         let g = pack_group(GroupJob { seq: 0, part: 0, blocks: [move b], ends_part: true, is_own: true })
         assert g.fault == "" && g.unknown == 1
+    }
+}
+
+/// The answer of block `i` with something else in place of what transaction `n` did.
+priv fn with_meta(blocks: [OldBlock], i: u64, n: u64, meta: str) -> Vec<u8> {
+    let read: Option<codec.JsonValue> = try codec.json_parse(answer_of(blocks[i], blocks[i - 1].blockhash).view_of())
+    let result = field(read ?? .Null, "result")
+    let other: Option<codec.JsonValue> = try codec.json_parse(std.bytes.of_str(meta).view_of())
+    let txs: Vec<codec.JsonValue> = []
+    if field(result, "transactions") is .Array(list) {
+        for t in list { txs.push(.Object([("transaction", field(t, "transaction")), ("meta", if txs.len() == n { other.clone() ?? .Null } else { field(t, "meta") }), ("version", field(t, "version"))])) }
+    }
+    let fields: Vec<(str, codec.JsonValue)> = []
+    for name in ["blockHeight", "blockTime", "blockhash", "parentSlot", "previousBlockhash"] { fields.push((name.clone(), field(result, name))) }
+    fields.push(("transactions", .Array(move txs)))
+    std.bytes.of_str(codec.json_to_str(.Object([("result", .Object(move fields))])))
+}
+
+test "what nobody knows about a transaction stays unknown, and needs no room" {
+    provide { std.sys.Host } {
+        let blocks = test_blocks()?
+        // So the database tells the first transactions of epoch 1131.
+        let bare = "{\"err\":null,\"status\":{\"Ok\":null},\"fee\":5000,\"preBalances\":[],\"postBalances\":[],\"preTokenBalances\":null,\"postTokenBalances\":null,\"innerInstructions\":null,\"logMessages\":null,\"loadedAddresses\":{\"writable\":[],\"readonly\":[]}}"
+        let half = bare.replace("\"preTokenBalances\":null", "\"preTokenBalances\":[]")
+        for (meta, lists) in [(bare, 3u64), (half, 2u64)] {
+            // A transaction that looks nothing up in a table.
+            let n: u64 = 0
+            while !did_of(blocks[2].txs[n]).loaded_writable.is_empty() || !did_of(blocks[2].txs[n]).loaded_readonly.is_empty() { n += 1 }
+            let b = block_of(blocks[2].slot, with_meta(blocks.view_of(), 2, n, meta).view_of())?
+            let d = did_of(b.txs[n])
+            assert d.no_coins == lists && d.sol_before.is_empty() && d.fee == 5_000
+            let e = d.effect()
+            assert e.post_token_balances_json == "null" && (e.pre_token_balances_json == "null") == (lists == 3)
+            // `pack_group` opens what it has packed and compares all of it.
+            let g = pack_group(GroupJob { seq: 0, part: 0, blocks: [move b], ends_part: true, is_own: true })
+            assert g.fault == "" && g.unknown == 0 && g.whole == 0
+        }
+        // Nobody knows its balances, but the coins: that there were none.
+        assert did_of(blocks[2].txs[0]).no_coins == 0
     }
 }
 

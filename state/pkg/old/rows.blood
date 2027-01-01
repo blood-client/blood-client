@@ -37,6 +37,8 @@ priv const DID_LOGS: u64 = 16
 priv const DID_RETURNED: u64 = 32
 priv const DID_UNITS: u64 = 64
 priv const DID_COST: u64 = 128
+priv const DID_NO_SOL: u64 = 256 // nobody knows the balances in SOL
+priv const DID_NO_COINS: u64 = 512 // twice: the coins before, the coins after
 
 priv const L_INVOKE: u8 = 1
 priv const L_SUCCESS: u8 = 2
@@ -364,9 +366,13 @@ priv fn Taker.coins_fit(t: Taker, n: u64, coins: [OldCoin]) -> bool {
     true
 }
 
+/// No transaction is without an account. So this means that nobody knows.
+priv fn OldDid.has_no_sol(d: OldDid) -> bool { d.sol_before.is_empty() && d.sol_after.is_empty() }
+
 /// Whether the rows can hold all of it, so that nothing gets lost.
 priv fn Taker.did_fits(t: Taker, n: u64, d: OldDid) -> bool {
-    if d.sol_before.len() != n || d.sol_after.len() != n || d.fee > MOST_NUMBER { return false }
+    if d.fee > MOST_NUMBER { return false }
+    if !d.has_no_sol() && (d.sol_before.len() != n || d.sol_after.len() != n) { return false }
     for x in d.sol_before { if x > MOST_NUMBER { return false } }
     for x in d.sol_after { if x > MOST_NUMBER { return false } }
     if !t.coins_fit(n, d.coins_before.view_of()) || !t.coins_fit(n, d.coins_after.view_of()) { return false }
@@ -401,6 +407,8 @@ priv fn Taker.put_did(mut t: Taker, did: [u8], d: OldDid, full: [u64], fits: boo
     if d.returned is .Some(_) { flags = flags | DID_RETURNED }
     if d.units is .Some(_) { flags = flags | DID_UNITS }
     if d.cost is .Some(_) { flags = flags | DID_COST }
+    if d.has_no_sol() { flags = flags | DID_NO_SOL }
+    flags = flags | (d.no_coins & 3) * DID_NO_COINS
     put_varint(mut t.rows[R_SHAPE], flags)
     if !d.err.is_empty() {
         put_varint(mut t.rows[R_ERRORS], d.err.len())
@@ -409,7 +417,7 @@ priv fn Taker.put_did(mut t: Taker, did: [u8], d: OldDid, full: [u64], fits: boo
     put_varint(mut t.rows[R_NUMBERS], d.fee)
     if d.units is .Some(n) { put_varint(mut t.rows[R_NUMBERS], n) }
     if d.cost is .Some(n) { put_varint(mut t.rows[R_NUMBERS], n) }
-    for i in 0u64..full.len() {
+    for i in 0u64..(if d.has_no_sol() { 0 } else { full.len() }) {
         let id = full[i]
         let before = d.sol_before[i]
         let after = d.sol_after[i]

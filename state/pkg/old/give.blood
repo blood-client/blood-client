@@ -232,7 +232,8 @@ priv fn Giver.did(mut g: Giver, b: [u8], numbers: [u8], names: [u8], move full: 
     d.fee = g.varint(b, R_NUMBERS)
     if (flags & DID_UNITS) != 0 { d.units = .Some(g.varint(b, R_NUMBERS)) }
     if (flags & DID_COST) != 0 { d.cost = .Some(g.varint(b, R_NUMBERS)) }
-    for i in 0u64..full.len() {
+    d.no_coins = (flags / DID_NO_COINS) & 3
+    for i in 0u64..(if (flags & DID_NO_SOL) != 0 { 0 } else { full.len() }) {
         let id = full[i]
         let code = g.byte(b, R_SOL)
         let before = g.sol[id]
