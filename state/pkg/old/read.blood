@@ -87,9 +87,10 @@ priv linear struct WorkerArg {
 priv fn worker_entry(move arg: WorkerArg) -> u64 {
     let WorkerArg { jobs, done } = move arg
     let n: u64 = 0
+    let signatures = hash.Ed25519Batch.new()
     loop {
         let .Ok(job) = try jobs.recv() else { break }
-        match done.send(pack_group(move job)) {
+        match done.send(pack_group_with(move job, mut signatures)) {
             .Ok(_) => { n += 1 },
             .Err(_) => break,
         }

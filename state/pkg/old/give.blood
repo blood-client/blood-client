@@ -7,6 +7,8 @@ pub struct Giver {
     sol: Vec<u64>
     coins: Vec<CoinSeen>
     texts: Vec<(u64, u64)>
+    /// The addresses as text, each once it has been asked for.
+    words: Vec<str>
     seen: u64
     place: u64
     /// The rows say something that cannot be: nothing that came out of them counts.
@@ -29,7 +31,7 @@ priv fn name_at(numbers: [u8], names: [u8], id: u64) -> codec.Key {
 }
 
 pub fn Giver.new(plain: [u8], keys: u64) -> Giver {
-    let g = Giver { at: [], end: [], sol: Vec.filled(keys + 1, NO_NUMBER), coins: Vec.filled(keys + 1, no_coin()), texts: [], seen: 0, place: 0, broken: false }
+    let g = Giver { at: [], end: [], sol: Vec.filled(keys + 1, NO_NUMBER), coins: Vec.filled(keys + 1, no_coin()), texts: [], words: [], seen: 0, place: 0, broken: false }
     let p = ROWS * 4
     if plain.len() < p { g.broken = true }
     for i in 0u64..ROWS {
@@ -252,12 +254,12 @@ priv fn Giver.did(mut g: Giver, b: [u8], numbers: [u8], names: [u8], move full: 
     for _ in 0u64..coins_before {
         let (account, coin) = g.coin(b, numbers, names, full.view_of(), 255, want)
         accounts.push(account)
-        if coin is .Some(c) { d.coins_before.push(c.clone()) }
+        match move coin { .Some(c) => d.coins_before.push(move c), .None => {} }
         if g.broken { return .None }
     }
     for i in 0u64..coins_after {
         let (_, coin) = g.coin(b, numbers, names, full.view_of(), if i < accounts.len() { accounts[i] } else { 255 }, want)
-        if coin is .Some(c) { d.coins_after.push(c.clone()) }
+        match move coin { .Some(c) => d.coins_after.push(move c), .None => {} }
         if g.broken { return .None }
     }
     if (flags & DID_CALLS) != 0 {
@@ -295,6 +297,14 @@ priv fn Giver.did(mut g: Giver, b: [u8], numbers: [u8], names: [u8], move full: 
     if want && !g.broken { .Some(move d) } else { .None }
 }
 
+/// An address of the group as text. The same few stand in most of the lines.
+priv fn Giver.word(mut g: Giver, numbers: [u8], names: [u8], id: u64) -> str {
+    if id * 3 + 3 > numbers.len() { return codec.key_to_base58(codec.Key.zero()) }
+    while g.words.len() <= id { g.words.push("") }
+    if g.words[id].is_empty() { g.words[id] = codec.key_to_base58(name_at(numbers, names, id)) }
+    g.words[id].clone()
+}
+
 priv fn Giver.coin(mut g: Giver, b: [u8], numbers: [u8], names: [u8], full: [u64], expected: u64, want: bool) -> (u64, Option<OldCoin>) {
     let a = g.byte(b, R_COINS)
     let account = if a == 0 { expected } else { a - 1 }
@@ -319,7 +329,7 @@ priv fn Giver.coin(mut g: Giver, b: [u8], numbers: [u8], names: [u8], full: [u64
     if !want || g.broken { return (account, .None) }
     let shown = if code / 3 == 2 { "" } else if code / 3 == 1 { pb_text(b[text.0..text.1]) } else { codec.format_ui_amount_string(c.amount, c.decimals.to_u8()) }
     (account, .Some(OldCoin {
-        account, mint: codec.key_to_base58(name_at(numbers, names, c.mint)), owner: codec.key_to_base58(name_at(numbers, names, c.owner)), program: codec.key_to_base58(name_at(numbers, names, c.program)),
+        account, mint: g.word(numbers, names, c.mint), owner: g.word(numbers, names, c.owner), program: g.word(numbers, names, c.program),
         amount: codec.format_u64(c.amount), decimals: c.decimals, shown: move shown,
     }))
 }
@@ -349,12 +359,12 @@ priv fn Giver.logs(mut g: Giver, b: [u8], numbers: [u8], names: [u8], want: bool
             let id = g.key(b, R_LINES)
             stack.push((id, left))
             if want && !g.broken {
-                out.push_str("Program "); out.push_str(codec.key_to_base58(name_at(numbers, names, id))); out.push_str(" invoke ["); out.push_u64(stack.len()); out.push_str("]")
+                out.push_str("Program "); out.push_str(g.word(numbers, names, id)); out.push_str(" invoke ["); out.push_u64(stack.len()); out.push_str("]")
             }
         } else if kind == L_SUCCESS || kind == L_USED || kind == L_FAILED || kind == L_FAILED + 1u8 {
             if stack.is_empty() { g.broken = true; return lines }
             let (id, had) = stack[stack.len() - 1]
-            if want && !g.broken { out.push_str("Program "); out.push_str(codec.key_to_base58(name_at(numbers, names, id))) }
+            if want && !g.broken { out.push_str("Program "); out.push_str(g.word(numbers, names, id)) }
             if kind == L_USED {
                 let of = changed(had, g.varint(b, R_USED))
                 let used = g.varint(b, R_USED)
@@ -379,7 +389,7 @@ priv fn Giver.logs(mut g: Giver, b: [u8], numbers: [u8], names: [u8], want: bool
             let (from, to) = g.piece(R_EVENTS, len)
             if want && !g.broken {
                 out.push_str(if kind == L_DATA { "Program data: " } else if kind == L_RAY { "Program log: ray_log: " } else { "Program return: " })
-                if kind == L_RETURN { out.push_str(codec.key_to_base58(name_at(numbers, names, id))); out.push_str(" ") }
+                if kind == L_RETURN { out.push_str(g.word(numbers, names, id)); out.push_str(" ") }
                 out.push_str(codec.base64_encode(b[from..to]))
             }
         } else { g.broken = true }

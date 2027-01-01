@@ -112,7 +112,8 @@ test "a group gives every transaction back as it came, and says so if one has ch
         let raw = std.sys.Fs.read(FIXTURE)?
         let job = GroupJob { seq: 7, part: 121_824, blocks: read_blocks(raw.view_of())?, ends_part: true }
         let taker = Taker.new()
-        let g = take_group(job, mut taker)
+        let signatures = hash.Ed25519Batch.new()
+        let g = take_group(job, mut taker, mut signatures)
         assert g.fault == ""
         assert g.seq == 7 && g.ends_part && g.blocks.len() == 3 && g.sigs.len() == 42 * 64
         assert g.wrong == 0 && g.unread == 0 && g.whole == 0 && g.votes == 0

@@ -71,12 +71,18 @@ priv fn window_for(len: u64) -> u64 {
 }
 
 pub fn pack_group(move job: GroupJob) -> GroupDone {
+    let signatures = hash.Ed25519Batch.new()
+    pack_group_with(move job, mut signatures)
+}
+
+/// For whoever packs one group after the other: the keys that sign again and again stay opened in the batch.
+pub fn pack_group_with(move job: GroupJob, mut signatures: hash.Ed25519Batch) -> GroupDone {
     let taker = Taker.new()
-    take_group(job, mut taker)
+    take_group(job, mut taker, mut signatures)
 }
 
 /// Takes a group apart, packs it, opens it again and compares every transaction with what came in.
-pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
+pub fn take_group(job: GroupJob, mut taker: Taker, mut signatures: hash.Ed25519Batch) -> GroupDone {
     let g = GroupDone {
         seq: job.seq, part: job.part, ends_part: job.ends_part, next_at: 0, frame: [], plain: 0, blocks: [], sigs: [], failed: [],
         memos: [], keys: [], rows: [], wrong: 0, unread: 0, whole: 0, votes: 0, is_own: job.is_own, missing: job.missing, unknown: 0, fault: "",
@@ -84,6 +90,7 @@ pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
     let sigs = std.bytes.Bytes.with_capacity(300_000)
     let all: Vec<Option<OldDid>> = []
     let late: Vec<(codec.Key, u64)> = []
+    let refused: Vec<u64> = []
     let n: u64 = 0
     for b in job.blocks {
         g.next_at = b.next_at
@@ -98,10 +105,11 @@ pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
                 .Some(d) => d,
                 .None => { g.unread += 1; [] },
             }
-            let checked: Option<codec.ParsedTx> = try send.verify_tx_signatures(raw)
-            let tx: Option<codec.ParsedTx> = if checked is .Some(_) { move checked } else {
+            // All signatures of the group are decided together, below.
+            let signed: Option<codec.ParsedTx> = try send.take_tx_signatures(raw, n, mut signatures)
+            let tx: Option<codec.ParsedTx> = if signed is .Some(_) { move signed } else {
                 let plain: Option<codec.ParsedTx> = try codec.parse_transaction(raw)
-                if plain is .Some(_) { g.wrong += 1 } else { g.unread += 1 }
+                if plain is .Some(_) { refused.push(n) } else { g.unread += 1 }
                 move plain
             }
             let told = OldDid.read(did.view_of())
@@ -121,6 +129,8 @@ pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
             n += 1
         }
     }
+    for tag in signatures.settle() { if !refused.contains(tag) { refused.push(tag) } }
+    g.wrong = refused.len()
     for r in late { g.rows.push((taker.late_key(r.0) << 32) | r.1) }
     g.keys = taker.keys.clone()
     g.sigs = sigs.into_vec()

@@ -24,6 +24,7 @@ priv fn measure(path: str, blocks: u64, most: u64, skip: u64) needs { std.sys.Fs
     let groups: u64 = 0
     let ns: u64 = 0
     let seen: u64 = 0
+    let signatures = hash.Ed25519Batch.new()
     while groups < most {
         let got: Option<Option<OldBlock>> = try car_next(b, mut pos, 0, mut st)
         let .Some(.Some(block)) = move got else { break }
@@ -33,7 +34,7 @@ priv fn measure(path: str, blocks: u64, most: u64, skip: u64) needs { std.sys.Fs
         if job.blocks.len() < blocks { continue }
         let t0 = std.sys.Clock.now()
         let taker = Taker.new()
-        let g = take_group(job, mut taker)
+        let g = take_group(job, mut taker, mut signatures)
         ns += std.sys.Clock.now() - t0
         if !g.fault.is_empty() { std.sys.Stdio.eprintln("FAULT: ${g.fault}") }
         let s = taker.sizes()

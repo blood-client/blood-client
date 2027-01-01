@@ -18,7 +18,7 @@ pub fn OldError.message(e: OldError) -> str {
 }
 
 pub struct OldTx {
-    /// Its place in the block. Places can be missing: votes of older years are left out of it.
+    /// Its place in the block. Places can be missing: for the newer epochs the archive leaves the votes out.
     pub place: u32
     pub raw: Vec<u8>
     /// What it did: Solana's `TransactionStatusMeta` as protobuf, packed with zstd as the archive has it. Empty if nobody knows.

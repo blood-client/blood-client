@@ -464,6 +464,19 @@ pub fn verify_tx_signatures(raw: [u8]) -> codec.ParsedTx fails { SendError } {
     tx
 }
 
+/// Like `verify_tx_signatures`, but the signatures only go into a batch under `tag`: they are genuine if the batch does not name it when it is
+/// settled. Fails at once if one of them cannot be a signature.
+pub fn take_tx_signatures(raw: [u8], tag: u64, mut batch: hash.Ed25519Batch) -> codec.ParsedTx fails { SendError } {
+    let tx = parse_tx_wire(raw)?
+    let (msg_start, msg_end) = tx_message_byte_range(raw, tx)?
+    for i in 0u64..tx.num_required_signatures.to_u64() {
+        if !batch.add(tag, tx.account_keys[i].bytes, raw[msg_start..msg_end], tx.signatures[i].bytes) {
+            fail SendError { code: ERR_SIG_VERIFY_FAILED, message: "Transaction signature verification failure", data: .None }
+        }
+    }
+    tx
+}
+
 /// Validates static account-lock constraints matching Solana runtime sanitization:
 /// - No duplicate static account keys (`AccountLoadedTwice`)
 /// - Total static + ALT-loaded account locks <= `MAX_ACCOUNT_LOCKS` (64)
