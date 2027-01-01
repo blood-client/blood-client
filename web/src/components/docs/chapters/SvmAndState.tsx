@@ -112,8 +112,13 @@ export function SvmAndState() {
         />
         <P>
           An update is shown by changing one single pointer. Nothing that somebody is reading is ever overwritten, so all
-          accounts in one answer are from the same slot. Blocks, transactions and their lists stay as long as the disk has
-          room. Then the oldest go.
+          accounts in one answer are from the same slot.
+        </P>
+        <P>
+          No block is thrown away. An hour after it was made it is written once more, in a form that takes a quarter of the
+          room, and what that form tells has to be the same, word for word. Only then may the large one go. The days from
+          before our own record come out of Solana&apos;s public block archive, the newest first. Every signature in them is
+          checked, and they are written in the same small form.
         </P>
         <Source name="newestFirst" />
       </Part>
