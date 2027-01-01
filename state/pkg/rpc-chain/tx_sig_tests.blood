@@ -494,3 +494,10 @@ test "getSignaturesForAddress skips unverified reports blood.unverifiedSignature
     if empty_first is .Err(e) { assert e.code == -32016 } else { assert false }
     }
 }
+
+test "a record without any coins says so, and only an unknown one says null" {
+    // The engine, the replay and every record before this version leave it empty when no coin was touched.
+    assert parse_tx_token_balances_json("") == .Array([])
+    assert parse_tx_token_balances_json("[]") == .Array([])
+    assert parse_tx_token_balances_json("null") == .Null
+}

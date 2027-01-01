@@ -510,10 +510,11 @@ pub fn is_unpaid_tx_err(err_json: str) -> bool {
 
 /// Normalizes JSON-serialized `preTokenBalances`/`postTokenBalances` so that any entry with
 /// sum 0 has `uiTokenAmount.uiAmount = null` (`docs/rpc.md` Section 5).
-/// Returns `.Null` when token balances are unknown (`""` or `"null"`), never fabricating `[]`.
+/// Nothing written down means that no coin was touched: so the engine and the replay leave it, and all records before this version.
+/// `null` stands there where nobody knows, and that is what the answer says then.
 priv fn parse_tx_token_balances_json(raw_json: str) -> codec.JsonValue {
     if raw_json.is_empty() {
-        return .Null
+        return .Array([])
     }
     let .Some(val) = json_parse_str(raw_json) else {
         return .Null

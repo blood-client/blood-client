@@ -442,8 +442,8 @@ test "pkg7_4: preTokenBalances and postTokenBalances are null when unknown and [
             ("postTokenBalances", .Null),
         ])
         let .Some(filled_eff) = fill_effect_of(filled_meta, .None) else { assert false; return }
-        assert filled_eff.pre_token_balances_json == ""
-        assert filled_eff.post_token_balances_json == ""
+        assert filled_eff.pre_token_balances_json == "null"
+        assert filled_eff.post_token_balances_json == "null"
         s.rpc_ctx.hist.put_effects(300u64, 1u32, filled_eff)?
 
         // Rank 2: verified effect where token balances ARE known to be empty (`[]`)!
