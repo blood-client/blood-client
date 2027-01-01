@@ -70,7 +70,7 @@ export function ExplorerTxView({ sig }: { sig: string }) {
           ["Fee", tx?.fee && !stands("Fee in SOL") && `${sol(tx.fee / 1e9)} SOL`],
           ["Compute units", tx?.units && !stands("Compute units") && count(tx.units)],
           ["Checked by", tx?.execVerified && !tx.archived && tx.source !== "rpc" && "Our own SVM, which ran it"],
-          ["Read from", tx?.archived && "Solana's public block archive, its signature checked by us"],
+          ["Read from", tx?.archived && "Our own database, filled from Solana's public block archive, its signature checked by us"],
           ["Error", tx?.err && <span className="break-all font-mono text-[14px] text-down">{tx.err}</span>, true],
         ]}
       />
