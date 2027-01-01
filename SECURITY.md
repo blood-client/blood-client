@@ -2,7 +2,7 @@
 
 ## Report a problem
 
-Open an [issue](https://github.com/blood-client/blood-client/issues) that says you have found a security problem and in which part, and nothing more. We then open a private advisory with you, and the details go there. Please keep them out of issues and pull requests until there is a fix.
+Use [Report a vulnerability](https://github.com/blood-client/blood-client/security/advisories/new). Only you and we can read what you write there. Please keep the details out of issues and pull requests until there is a fix.
 
 Say which commit you looked at, what happens, and how to make it happen again. A small test, packet or transaction that shows it helps more than a long text.
 
@@ -18,6 +18,7 @@ The newest commit on `main`, and the program that is on mainnet now.
 | [`amm/build.mjs`](amm/build.mjs) | A build that does something else than its source says |
 | [`node/`](node) | A packet that stops the node, makes it read past an end or fills its memory. A forged block that passes. Handing in a transaction without the `SEND_KEY` |
 | [`state/`](state) | A snapshot or a question that stops the database, fills its memory or its disk, or makes it tell a value that is not the chain's |
+| [`svm/`](svm) | A block or a transaction that stops the replay, or that it runs otherwise than the chain did |
 | [`web/`](web) | A transaction that does something else than the page shows. Getting at the RPC address the server keeps to itself. Running a script in somebody's browser |
 
 Problems in Blood itself belong to [anomalyco/blood](https://github.com/anomalyco/blood). Problems in Solana, its token programs, pump.fun, a wallet or an RPC belong to those projects.
