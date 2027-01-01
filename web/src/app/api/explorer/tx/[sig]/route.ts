@@ -1,3 +1,4 @@
+import { aboutOf } from "@/lib/about-server";
 import {
   type ExplorerTxDetailData,
   mergeTxDetail,
@@ -18,6 +19,8 @@ const MOST_REQUESTS = 120;
 const RPC_TIMEOUT_MS = 5_000;
 /** So long the page waits for the whole transaction when the most important things are known without it. */
 const WHOLE_MS = 1_200;
+/** So long it waits for the name of a coin that our engine did not see being traded in it, as in all from before it began. */
+const NAME_MS = 700;
 
 type TxBloodSource = "blood-svm" | "blood-state" | "mixed";
 
@@ -76,6 +79,12 @@ export async function GET(
     return whole === null
       ? refuse("There is no such transaction in our blocks.", 404)
       : refuse("This transaction cannot be read right now.", 502);
+  }
+
+  if (detail.mint && !detail.symbol) {
+    const about = await inTime(aboutOf(detail.mint, { skipJson: true }).catch(() => null), NAME_MS, null);
+    detail.symbol = about?.symbol || null;
+    detail.name ??= about?.name || null;
   }
 
   const settled = rpcTx !== null && detail.status !== "unknown";
