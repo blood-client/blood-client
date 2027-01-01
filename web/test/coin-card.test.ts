@@ -326,6 +326,15 @@ describe("the bots that make a preview of a link", () => {
     }
   });
 
+  test("get the podium of /hackathon", async () => {
+    const { ask, asked } = await bots();
+    const page = await (await ask(main, "/hackathon", "Twitterbot/1.0")).text();
+    assert.equal(page.match(/og:image" content="([^"]*)"/)![1], "https://bloodclient.app/hackathon.jpg?v=1");
+    assert.equal(asked.size, 0);
+    const picture = readFileSync(resolve(WEB, "public/hackathon.jpg"));
+    assert.deepEqual([...picture.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  });
+
   test("of X do not wait for the drawing, and it goes on after the answer", async () => {
     for (const path of ["/replay", `/screener/${COIN}`]) {
       const { ask, asked, later } = await bots(mute);

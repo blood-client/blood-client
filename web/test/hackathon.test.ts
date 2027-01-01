@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { HOUSE } from "../src/lib/amm.ts";
 import { codeOf, KITS, urlOf } from "../src/lib/build-with.ts";
-import { check, clock, EMPTY, type Entry, FROM, TO } from "../src/lib/hackathon.ts";
+import { cameAt, check, clock, EMPTY, type Entry, FROM, TO } from "../src/lib/hackathon.ts";
+import { latest, type Received, REVIEWER, sentence } from "../src/lib/hackathon-review.ts";
 
 const WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
 const whole = (more: Partial<Entry> = {}): Entry => ({ ...EMPTY, name: " Vein ", kind: "Tracker", about: "Follows wallets.", link: "vein.app", contact: "@vein", wallet: ` ${WALLET} `, ...more });
@@ -40,4 +43,21 @@ test("the code on the page asks the same as the button beside it", () => {
     const [held, url] = [/^const (\w+) = (".*");/.exec(code), /fetch\((.+)\);/.exec(code)![1]];
     assert.equal(new Function(held?.[1] ?? "none", `return ${url}`)(held && JSON.parse(held[2])), urlOf(ask), name);
   }
+});
+
+test("a project stands in the review once, as it was sent last", () => {
+  const sent = (entry: string, verdict: Received["verdict"], more: Partial<Received> = {}): Received => ({ entry, verdict, name: "Vein", kind: "Tracker", about: "", contact: "@vein", wallet: WALLET, ...more });
+  const told = (...all: Received[]) => latest(all).map(({ entry, times, old }) => [entry, times, old]);
+  // The newest comes first. An earlier version stays on the page until something is said about the new one.
+  assert.deepEqual(told(sent("3", "", { name: "VEIN" }), sent("2", "yes"), sent("1", "no")), [["3", 3, true]]);
+  assert.deepEqual(told(sent("3", ""), sent("2", "no"), sent("1", "yes")), [["3", 3, false]]);
+  assert.deepEqual(told(sent("2", "no"), sent("1", "yes")), [["2", 2, false]]);
+  assert.deepEqual(told(sent("2", "yes"), sent("1", "", { name: "Artery" })), [["2", 1, false], ["1", 1, false]]);
+  assert.equal(cameAt("1798848001000-6991067f"), 1_798_848_001_000);
+});
+
+test("the wallet signs the sentence that the server reads", () => {
+  const server = readFileSync(new URL("../../node/shelf_review.blood", import.meta.url), "utf8");
+  assert.ok(server.includes(`"${sentence(7).replace("7", "$until")}"`));
+  assert.equal(REVIEWER, HOUSE.toBase58());
 });

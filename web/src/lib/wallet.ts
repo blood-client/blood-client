@@ -32,6 +32,8 @@ type InjectedWallet = {
   signTransaction?<T>(transaction: T): Promise<T>;
   /** The same for several transactions, which the wallet shows as one request. */
   signAllTransactions?<T>(transactions: T[]): Promise<T[]>;
+  /** Signs a text, which moves nothing. */
+  signMessage?(message: Uint8Array, display?: "utf8"): Promise<{ signature: Uint8Array } | Uint8Array>;
   on?(event: string, handler: (...args: unknown[]) => void): void;
 };
 
@@ -53,6 +55,9 @@ type StandardWallet = {
       signTransaction(
         ...inputs: { account: StandardAccount; transaction: Uint8Array; chain: string }[]
       ): Promise<{ signedTransaction: Uint8Array }[]>;
+    };
+    "solana:signMessage"?: {
+      signMessage(...inputs: { account: StandardAccount; message: Uint8Array }[]): Promise<{ signature: Uint8Array }[]>;
     };
   };
 };
@@ -149,6 +154,11 @@ function adapt(standard: StandardWallet): InjectedWallet {
         const answer = new Uint8Array(signed[i].signedTransaction);
         return (versioned(transaction) ? web3.VersionedTransaction.deserialize(answer) : web3.Transaction.from(answer)) as T;
       });
+    },
+    async signMessage(message) {
+      const signing = standard.features["solana:signMessage"];
+      if (!signing || !account) throw new Error("The wallet cannot sign a text");
+      return (await signing.signMessage({ account, message }))[0];
     },
     on(event, handler) {
       if (event === "accountChanged") handlers.push(handler);
@@ -777,6 +787,13 @@ export async function restoreWallet(): Promise<void> {
 export async function signExternalTransaction<T>(transaction: T): Promise<T> {
   if (!active?.signTransaction) throw new Error("Connect an external wallet like Phantom first.");
   return active.signTransaction(transaction);
+}
+
+/** Has the linked external wallet sign a sentence. It moves nothing and costs nothing. */
+export async function signSentence(words: string): Promise<Uint8Array> {
+  if (!active?.signMessage) throw new Error("The wallet cannot sign a text");
+  const signed = await active.signMessage(new TextEncoder().encode(words), "utf8");
+  return signed instanceof Uint8Array ? signed : new Uint8Array(signed.signature);
 }
 
 function requireActiveInstantSigner(expectedAddress?: string | null): InstantWalletRecord {

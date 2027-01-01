@@ -1,36 +1,50 @@
 "use client";
 
 import { ArrowDown } from "@phosphor-icons/react";
-import { type RefObject, useEffect, useRef, useState } from "react";
-import { clock, PRIZES } from "@/lib/hackathon";
+import dynamic from "next/dynamic";
+import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { clock, PRIZES, type Project, projects } from "@/lib/hackathon";
+import { REVIEWER } from "@/lib/hackathon-review";
 import { Trophies } from "@/lib/trophies";
+import { wallet } from "@/lib/wallet";
 import { Button } from "../Button";
 import { Panorama } from "../Panorama";
 import { BuildWith } from "./BuildWith";
 import { EntryForm } from "./EntryForm";
+import { Submissions } from "./Submissions";
 
-/** The hackathon: the prizes on their podium, how long it goes on, and the form to enter. */
+const Review = dynamic(() => import("./Review").then((file) => file.Review));
+
+/** The hackathon: the prizes on their podium, how long it goes on, the form to enter, the projects, and what to build with. */
 export function Hackathon() {
   const [trophies] = useState(() => new Trophies());
-  const [form, kits] = [useRef<HTMLDivElement>(null), useRef<HTMLElement>(null)];
+  const [form, kits, desk] = [useRef<HTMLDivElement>(null), useRef<HTMLElement>(null), useRef<HTMLElement>(null)];
+  const [shown, setShown] = useState<Project[]>([]);
+  const [waiting, setWaiting] = useState(0);
+  const isReviewer = wallet.use().externalAddress === REVIEWER;
+  const look = useCallback(() => void projects().then(setShown, () => {}), []);
+  useEffect(look, [look]);
   const to = (place: RefObject<HTMLElement | null>) => place.current?.scrollIntoView({ behavior: "smooth" });
   return (
     <>
-    <Panorama
-      title="Blood Client Hackathon"
-      lead="Build anything on top of Blood Client. Seven days, three prizes."
-      show={trophies}
-      whole
-      over={<p className="sr-only">{`First prize ${PRIZES[0]}, second ${PRIZES[1]}, third ${PRIZES[2]}.`}</p>}
-      card={<EntryForm place={form} />}
-    >
-      <Countdown />
-      <div className="mt-5 flex flex-wrap gap-3">
-        <Button onClick={() => to(form)} className="lg:hidden">Submit your project</Button>
-        <Button look="quiet" icon={ArrowDown} onClick={() => to(kits)}>RPC and APIs</Button>
-      </div>
-    </Panorama>
-    <BuildWith place={kits} />
+      <Panorama
+        title="Blood Client Hackathon"
+        lead="Build anything on top of Blood Client. Seven days, three prizes."
+        show={trophies}
+        whole
+        over={<p className="sr-only">{`First prize ${PRIZES[0]}, second ${PRIZES[1]}, third ${PRIZES[2]}.`}</p>}
+        card={<EntryForm place={form} />}
+      >
+        <Countdown />
+        <div className="mt-5 flex flex-wrap gap-3">
+          <Button onClick={() => to(form)} className="lg:hidden">Submit your project</Button>
+          <Button look="quiet" icon={ArrowDown} onClick={() => to(kits)}>Tools to build with</Button>
+          {isReviewer && <Button look="bone" onClick={() => to(desk)}>Review{waiting > 0 && ` ${waiting}`}</Button>}
+        </div>
+      </Panorama>
+      {isReviewer && <Review place={desk} onWord={look} onWaiting={setWaiting} />}
+      <Submissions projects={shown} />
+      <BuildWith place={kits} />
     </>
   );
 }

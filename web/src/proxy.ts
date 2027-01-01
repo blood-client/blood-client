@@ -2,7 +2,7 @@ import { type NextFetchEvent, type NextRequest, NextResponse } from "next/server
 import { isScreener, mainOf } from "@/lib/hosts";
 import { isTooMuch } from "@/lib/pace";
 
-// A shared link shows only a picture: preview bots receive the card of a coin, the count of /replay, or `public/og.jpg` for every other page, and
+// A shared link shows only a picture: preview bots receive the card of a coin, the count of /replay, the podium of /hackathon, or `public/og.jpg` for every other page, and
 // nothing else (no title, no description, no site_name) so social cards render a clean full-bleed image.
 const PREVIEW_BOTS =
   /TelegramBot|Twitterbot|Discordbot|facebookexternalhit|Facebot|Slackbot|WhatsApp|LinkedInBot|SkypeUriPreview|Pinterest|redditbot|Embedly|Iframely|vkShare|Mastodon|Bluesky/i;
@@ -12,6 +12,8 @@ const X_BOT = /^Twitterbot\b/;
 
 /** Changes whenever `public/og.jpg` does, so apps that cached an older preview fetch the new image. */
 const PICTURE = "/og.jpg?v=9";
+/** Pages with a picture of their own in `public`. */
+const OF_A_PAGE: Record<string, string> = { "/hackathon": "/hackathon.jpg?v=1" };
 /** A coin's address. */
 const COIN = /^\/[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Apps keep a picture for as long as they like, so the card of a coin gets a new address every ten minutes. */
@@ -47,7 +49,7 @@ export async function proxy(request: NextRequest, event?: Pick<NextFetchEvent, "
   const { pathname } = request.nextUrl;
   const coin = coinOf(pathname, request.headers.get("host") ?? "");
   const card = coin ? `/screener${coin}/card.jpg` : pathname === "/replay" ? "/replay/card.jpg" : null;
-  const picture = `${previewOriginFor(request)}${card ? `${card}?${Math.floor(Date.now() / CARD_MS)}` : PICTURE}`;
+  const picture = `${previewOriginFor(request)}${card ? `${card}?${Math.floor(Date.now() / CARD_MS)}` : (OF_A_PAGE[pathname] ?? PICTURE)}`;
   // A moment later the bot comes for the card, so it is drawn right now: what belongs on it can take a while the first time.
   if (card && !isTooMuch(request, "head-start", HEAD_STARTS)) {
     const drawn = fetch(picture, { signal: AbortSignal.timeout(HEAD_START_MS) })

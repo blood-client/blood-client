@@ -11,12 +11,14 @@ export const TO = Date.UTC(2027, 0, 10);
 export const PRIZES = ["$1,000", "$500", "$250"] as const;
 export const KINDS = ["Terminal", "Tracker", "Alerts", "Indexer", "Other"] as const;
 
-const HOME = "https://node.bloodclient.app/shelf/entry";
+export const SHELF = "https://node.bloodclient.app/shelf";
 /** The line may break. Then it is sent again: an entry may be there twice, and the later one counts. */
 const [TRIES, WAIT_MS, PATIENCE_MS] = [4, 2_000, 20_000];
 
 export type Entry = { name: string; kind: (typeof KINDS)[number] | ""; about: string; link: string; github: string; video: string; contact: string; wallet: string };
 export const EMPTY: Entry = { name: "", kind: "", about: "", link: "", github: "", video: "", contact: "", wallet: "" };
+/** A project that everybody may see: one that was let through, without how to reach who made it. */
+export type Project = { entry: string; name: string; kind: (typeof KINDS)[number]; about: string; link?: string; github?: string; video?: string };
 /** What is wrong, in a sentence, and which field it is about. */
 export type Wrong = { why: string; at: keyof Entry };
 
@@ -57,7 +59,7 @@ export function check(entry: Entry): Entry | Wrong {
 export async function enter(entry: Entry): Promise<void> {
   for (let left = TRIES; ; left--) {
     try {
-      await ask(HOME, { method: "POST", body: JSON.stringify(entry), signal: AbortSignal.timeout(PATIENCE_MS) });
+      await ask(`${SHELF}/entry`, { method: "POST", body: JSON.stringify(entry), signal: AbortSignal.timeout(PATIENCE_MS) });
       return;
     } catch (error) {
       if (!(error instanceof Unsaid) || left <= 1) throw error;
@@ -65,3 +67,18 @@ export async function enter(entry: Entry): Promise<void> {
     }
   }
 }
+
+/** The projects that were let through, the newest first. */
+export async function projects(): Promise<Project[]> {
+  for (let left = TRIES; ; left--) {
+    try {
+      return (await ask<{ entries: Project[] }>(`${SHELF}/entries`)).entries;
+    } catch (error) {
+      if (left <= 1) throw error;
+      await sleep(WAIT_MS);
+    }
+  }
+}
+
+/** When an entry came, in milliseconds. Its name begins with that. */
+export const cameAt = (entry: string): number => Number(entry.slice(0, 13));

@@ -12,9 +12,9 @@ export function BuildWith({ place }: { place: RefObject<HTMLElement | null> }) {
   const [kit, setKit] = useState(KITS[0]);
   return (
     <section ref={place} className="wrap scroll-mt-[84px] pb-4 pt-12 sm:pt-16">
-      <h2 className="font-display text-[38px] leading-[1.06] sm:text-[48px]">Build with our RPC and APIs</h2>
+      <h2 className="font-display text-[38px] leading-[1.06] sm:text-[48px]">Tools to build with</h2>
       <p className="mt-3 text-[18px] text-white/80 sm:text-[20px]">Free. No key, no sign-up.</p>
-      <div role="tablist" aria-label="RPC and APIs" className="mt-6 grid grid-cols-3 gap-2.5 sm:gap-3 lg:grid-cols-6">
+      <div role="tablist" aria-label="Tools" className="mt-6 grid grid-cols-3 gap-2.5 sm:gap-3 lg:grid-cols-6">
         {KITS.map((one) => (
           <button key={one.name} type="button" role="tab" aria-selected={one === kit} aria-controls="kit" onClick={() => setKit(one)} className="pixel-box grid h-[108px] content-center justify-items-center gap-3 text-white/85 transition-colors hover:text-white hover:[--edge:#df2f34] aria-selected:text-white aria-selected:[--edge:#ff8470] aria-selected:[--fill:#951627] sm:h-[132px]">
             <Pixels art={one.art} className="size-[44px] sm:size-[55px]" />

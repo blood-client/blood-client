@@ -86,7 +86,7 @@ export function EntryForm({ place }: { place: RefObject<HTMLDivElement | null> }
           <h2 className="mt-6 max-w-full text-balance font-display text-[32px] leading-[1.13] [overflow-wrap:anywhere]">{stage === "in" ? `${entry.name.trim()} is in` : "Submissions are closed"}</h2>
           {stage === "in" && (
             <>
-              <p className="mt-3 max-w-full text-[17px] leading-relaxed text-white/80 [overflow-wrap:anywhere]">We reach you at {entry.contact.trim()}.</p>
+              <p className="mt-3 max-w-full text-[17px] leading-relaxed text-white/80 [overflow-wrap:anywhere]">Once we approve it, everybody finds it on this page.</p>
               <Button look="quiet" onClick={() => setStage("open")} className="mt-7 h-[54px] px-7 text-[18px]">Change something</Button>
               <p className="mt-3.5 text-[16px] text-white/65">The last one you send counts.</p>
             </>
