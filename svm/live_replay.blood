@@ -2405,6 +2405,22 @@ priv fn lre_format_account_value(opt: view Option<Account>) -> str {
     }
 }
 
+/// Writes `DIR/dirty-<slot>.txt` about a block that differs: each account that it has written, as it was before and as it is now, with the
+/// last block of ours that had changed it. The next layer only says how the accounts stand some hundred blocks later.
+pub fn write_block_report(dir: str, slot: u64, head: str, before: [(Key, Account)], store: Store, last_changed: std.SecureMap<Key, u64>) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    out.push_str(head)
+    out.push_byte('\n')
+    for pair in before {
+        out.push_str("${pair.0.text()} ${last_changed.get_cloned(pair.0) ?? 0u64}\n")
+        out.push_str("  before: ${lre_format_account_value(.Some(lre_clone_account(pair.1)))}\n")
+        out.push_str("  after:  ${lre_format_account_value(store.account(pair.0))}\n")
+    }
+    if (try std.sys.Fs.write("${lre_trim_slash(dir)}/dirty-$slot.txt", out.into_vec())) is .Err(_) {
+        lre_stdout_line("$slot DIFFERS: no report in $dir")
+    }
+}
+
 /// Compares every account in `expected_accounts` (from layer `T`) against `store`, writes every
 /// differing account with BOTH values (ours vs chain) to `DIR/differs-<diff_slot>.txt`, and
 /// returns the list of differing pubkey strings.
@@ -3528,6 +3544,11 @@ pub fn run_full_replay_live_with_control(
             if !step.matched {
                 let diff_slot = blk.slot
                 lre_stdout_line(fr_format_differs_line(diff_slot, step.ours, step.chain, "waiting for next layer"))
+                write_block_report(
+                    cfg.dir, diff_slot,
+                    "start $start_slot, parent ${blk.parent}, leader ${blk.leader.text()}, signatures ${blk.signatures} (counted ${bank.tracker.sig_count}), fees ${bank.tracker.slot_base_fees} + ${bank.tracker.slot_priority_fees}, capitalization ${rstate.capitalization}",
+                    step.before, bank.store, last_changed_slot,
+                )
                 last_difference = .Some(LiveDiffInfo {
                     slot: diff_slot,
                     ours: step.ours,

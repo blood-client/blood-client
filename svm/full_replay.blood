@@ -832,6 +832,8 @@ pub struct FrSingleBlockResult {
     next_poh_hash: Key
     next_time_ns: u64
     changed_keys: Vec<Key> = []
+    /// What each account that the block has written held before it, for the report about a block that differs. Only with `collect_changed`.
+    before: Vec<(Key, Account)> = []
     rewards: Vec<BaccReward> = []
     bres_payload: Vec<u8> = []
     last_blockhash: Key = SYSTEM
@@ -2769,6 +2771,11 @@ pub fn fr_replay_one_block(
         }
     }
 
+    // The pool takes `dirty_pre` for itself, and only the hash tells whether anybody needs these.
+    let before: Vec<(Key, Account)> = []
+    if collect_changed && use_deferred {
+        for pair in dirty_pre { before.push((pair.0, pair.1.clone())) }
+    }
     let accounts_changed: u64 = if use_deferred {
         let (delta_lt, chg) = pool.finalize_lthash(mut bank.store, move dirty_pre)
         bank.store.lthash.mix_in(delta_lt)
@@ -2816,6 +2823,7 @@ pub fn fr_replay_one_block(
         next_poh_hash: last_blockhash,
         next_time_ns: made_ns,
         changed_keys: move changed_keys,
+        before: move before,
         rewards: move block_rewards,
         bres_payload: move bres_payload,
         last_blockhash,

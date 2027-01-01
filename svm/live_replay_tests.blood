@@ -737,6 +737,10 @@ test "live_replay: 1-lamport door tamper triggers DIFFERS, writes differs-<slot>
         assert snap.last_restart is .Some(_)
 
         // Verify `DIR/differs-<slot>.txt` exists and names `fx.tampered_key` with both values!
+        // What the block itself has written stands beside it, before and after.
+        let .Ok(block_raw) = (try std.sys.Fs.read("$out_dir/dirty-${fx.from_slot + 1}.txt")) else { assert false; return }
+        let block_text = std.text.from_utf8_lossy(block_raw)
+        assert lret_contains(block_text, "leader ") && lret_contains(block_text, "  before: ") && lret_contains(block_text, "  after:  ")
         let diff_file = "$out_dir/differs-${fx.from_slot + 1}.txt"
         let .Ok(diff_raw) = (try std.sys.Fs.read(diff_file)) else { assert false; return }
         let diff_text = std.text.from_utf8_lossy(diff_raw)
