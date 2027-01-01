@@ -2037,6 +2037,7 @@ pub fn StateServer.open_parallel(
     let shredstream = streams.ShredstreamHub.new(cfg.shredstream_max_subs, cfg.grpc_x_token)
 
     let started_ns: u64 = std.sync.wait_clock_ns()
+    let _ = exact.give_up_rewarded()
     let has_runtime_already = restored_exact_ok && !exact.runtime_written_keys().is_empty()
     let server = StateServer {
         config: cfg.duplicate(),

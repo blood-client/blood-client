@@ -739,3 +739,44 @@ test "tap A7: settle_by_link settles already-closed doubt account closed and ski
         assert h.right(MB)? == .Some((.Some(222u64), 230u64))
     }
 }
+
+test "tap: the rewards at the start of an epoch make no account one that the chain writes all the time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap-epoch-rewards-")?
+        defer tmp.close_quiet()
+
+        let h = M7Harness.open_empty(tmp.path())?
+        let first = 3u64 * SLOTS_PER_EPOCH
+        let _ = h.apply_layer(first - 1_000u64, first - 200u64, [(MA, 1u64), (MB, 2u64), (MC, 3u64)], false)?
+        // The epoch begins in this layer, and A is paid without being named.
+        h.record(first + 100u64, first - 200u64, [MB])
+        let paid = h.apply_layer(first - 1_000u64, first + 100u64, [(MA, 11u64), (MB, 22u64), (MC, 3u64)], false)?
+        assert paid.untold_keys.is_empty() && !h.exact.is_runtime_validator_account(MA)
+        assert h.right(MA)? == .Some((.Some(11u64), first + 100u64))
+        // Still within the slots in which rewards are paid.
+        h.record(first + 400u64, first + 100u64, [])
+        let paid = h.apply_layer(first - 1_000u64, first + 400u64, [(MA, 11u64), (MB, 23u64), (MC, 3u64)], false)?
+        assert paid.untold_keys.is_empty()
+        h.record(first + REWARD_SLOTS, first + 400u64, [MC])
+        let _ = h.apply_layer(first - 1_000u64, first + REWARD_SLOTS, [(MA, 11u64), (MB, 23u64), (MC, 33u64)], false)?
+
+        // After them an account that changes without being named is one of the chain's own.
+        h.record(first + REWARD_SLOTS + 300u64, first + REWARD_SLOTS, [])
+        let later = h.apply_layer(first - 1_000u64, first + REWARD_SLOTS + 300u64, [(MA, 11u64), (MB, 24u64), (MC, 33u64)], false)?
+        assert later.untold_keys == [MB]
+        assert h.exact.is_runtime_validator_account(MB) && !h.exact.is_runtime_validator_account(MA)
+    }
+}
+
+test "tap: a list of a million stake accounts is given up, and one of the validators is kept" {
+    let e = ExactState.new(1_000u64, 900u64)
+    for i in 0u64..MOST_OF_RUNTIME {
+        let b: [u8; 32] = [0u8; 32]
+        for k in 0u64..8u64 { b[k] = ((i >> (k * 8u64)) & 0xffu64).to_u8() }
+        e.add_runtime_written(codec.Key { bytes: b })
+    }
+    assert !e.give_up_rewarded() && e.runtime_written_keys().len() == MOST_OF_RUNTIME
+    e.add_runtime_written(MA)
+    assert e.give_up_rewarded() && e.runtime_written_keys().is_empty()
+    assert !e.give_up_rewarded()
+}

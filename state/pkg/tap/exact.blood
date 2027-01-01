@@ -15,6 +15,8 @@ pub const SLOTS_PER_EPOCH: u64 = 432_000
 pub const REWARD_SLOTS: u64 = 4_096
 /// Maximum applied layer steps remembered in history.
 pub const MAX_STEPS: u64 = 4_096
+/// More accounts than these are not written by the chain in every epoch without being named. There are about 13,000, those of the validators.
+pub const MOST_OF_RUNTIME: u64 = 200_000
 /// An account can be closed and opened again as it was, time and again. One that had the same value
 /// at the end of at least this many layers up to a new base counts as having been there at that base.
 pub const LAYERS_TO_STAY: u64 = 2
@@ -467,6 +469,16 @@ pub fn ExactState.register_vote_account(mut e: ExactState, vote_account: codec.K
 /// Explicitly marks an account as runtime-written (e.g., untold account changed without tx mention).
 pub fn ExactState.add_runtime_written(mut e: ExactState, key: codec.Key) {
     e.runtime.insert(key, true)
+}
+
+/// For versions up to 1 January 2027 every stake account that got its reward at the start of an epoch was one that the chain writes all the time:
+/// a million accounts that nobody could be told exactly any more, and that had to be settled at every new full snapshot. If that has happened the
+/// list is given up, and the caller reads it from the vote accounts again. Returns whether it was.
+pub fn ExactState.give_up_rewarded(mut e: ExactState) -> bool {
+    if e.runtime.len() <= MOST_OF_RUNTIME { return false }
+    e.runtime.clear()
+    e.untold.clear()
+    true
 }
 
 /// Returns all currently registered runtime-written keys (vote accounts, validator identities,
@@ -2310,8 +2322,10 @@ priv fn step_layer_exact_core(
     // =========================================================================
     // Phase C: `untold` detection (commits 2f320cd, 58cdf0d)
     // =========================================================================
+    // At the start of an epoch the chain pays the rewards of more than a million stake accounts, and no block names them. That does not make them
+    // accounts that it writes all the time.
     let untold_keys: Vec<codec.Key> = []
-    if track_untold && told && last_is_known {
+    if track_untold && told && last_is_known && !epoch_began(old_x, slot) {
         let touched_window = exact_touched_between(e, old_x, slot)
         let check_untold: Map<codec.Key, bool> = Map.new()
         for k in changed_keys {
