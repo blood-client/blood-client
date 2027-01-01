@@ -1,0 +1,301 @@
+// Reads the pieces of an epoch's file and writes its parts: one thread reads, some take apart and pack, one writes.
+namespace old
+
+pub const PIECE_BYTES: u64 = 4_294_967_296
+priv const CHUNK: u64 = 33_554_432
+priv const AT_ONCE: u64 = 12
+/// A group is not made larger than this, however few blocks are in it.
+priv const GROUP_MOST_TXS: u64 = 12_000
+/// So long it waits for a piece that is not there yet.
+priv const WAIT_SECONDS: u64 = 21_600
+/// So many sections in a row say that one has found where sections begin.
+priv const SECTIONS_IN_A_ROW: u64 = 30
+
+pub struct ReadPlan {
+    /// The folder with the pieces, and the one for the parts.
+    pub raw: str
+    pub store: str
+    pub epoch: u64
+    pub workers: u64
+    /// The pieces stay, otherwise each goes when all its parts are written.
+    pub keeps: bool
+    /// Begins in this piece, with the first part that begins behind its start. 0 for the whole epoch. That piece stays: the part before ends in it.
+    pub from_piece: u64
+    /// So many pieces come. What begins in the last one and does not end there is not written.
+    pub pieces: u64
+}
+
+priv fn piece_path(dir: str, n: u64) -> str {
+    let name = "$n"
+    while name.len() < 5 { name = "0$name" }
+    "$dir/$name"
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+/// Adds the next bytes of the file to `out`. `false` if no more come.
+priv fn read_more(plan: ReadPlan, size: u64, at: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock } fails { OldError } {
+    if at >= size { return false }
+    let n = at / PIECE_BYTES
+    if n >= plan.pieces { return false }
+    let path = piece_path(plan.raw, n)
+    let waited: u64 = 0
+    while !there(path) {
+        if there("$path.done") { fail OldError.Disk { what: "piece $n was given back already" } }
+        if waited >= WAIT_SECONDS { fail OldError.Disk { what: "piece $n did not come" } }
+        std.sys.Clock.sleep(std.time.millis(5_000))
+        waited += 5
+    }
+    let from = at - n * PIECE_BYTES
+    let want = std.num.min(CHUNK, PIECE_BYTES - from)
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail OldError.Disk { what: "${e}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    while done < want {
+        let got = std.sys.Fs.read_at(fd, from + done, want - done, mut out) catch { e => fail OldError.Disk { what: "${e}" } }
+        if got == 0 { break }
+        done += got
+    }
+    done > 0
+}
+
+/// Where in `b` the sections begin, from `from` on.
+pub fn find_sections(b: [u8], from: u64) -> Option<u64> {
+    let p = from
+    while p + 64 < b.len() {
+        let q = p
+        let row: u64 = 0
+        while row < SECTIONS_IN_A_ROW {
+            let .Some((n, s)) = section_at(b, q) else { break }
+            if n < 38 || n > CAR_MOST_SECTION || s + 4 > b.len() { break }
+            if b[s] != 1u8 || b[s + 1] != 0x71u8 || b[s + 2] != 0x12u8 || b[s + 3] != 0x20u8 { break }
+            if n > b.len() - s { break }
+            q = s + n
+            row += 1
+        }
+        if row == SECTIONS_IN_A_ROW { return .Some(p) }
+        p += 1
+    }
+    .None
+}
+
+priv linear struct WorkerArg {
+    jobs: std.sync.Receiver<GroupJob>
+    done: std.sync.Sink<GroupDone>
+}
+
+priv fn worker_entry(move arg: WorkerArg) -> u64 {
+    let WorkerArg { jobs, done } = move arg
+    let n: u64 = 0
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        match done.send(pack_group(move job)) {
+            .Ok(_) => { n += 1 },
+            .Err(_) => break,
+        }
+    }
+    jobs.release()
+    done.release()
+    n
+}
+
+priv linear struct WriterArg {
+    done: std.sync.Receiver<GroupDone>
+    /// Closes the way for everybody when nothing can be written any more.
+    stop: std.sync.Sink<GroupJob>
+    plan: ReadPlan
+}
+
+priv fn writer_entry(move arg: WriterArg) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let WriterArg { done, stop, plan } = move arg
+    let fault = match try write_groups(done, plan) {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+    if !fault.is_empty() { std.sys.Stdio.eprintln("nothing more is written: $fault") }
+    stop.close()
+    stop.release()
+    // Whoever still packs a group must be able to hand it in, or it would wait here for good.
+    while (try done.recv()) is .Ok(_) {}
+    done.release()
+    fault
+}
+
+priv fn write_groups(done: std.sync.Receiver<GroupDone>, plan: ReadPlan) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { OldError } {
+    let waiting: Map<u64, GroupDone> = Map.new()
+    let next: u64 = 0
+    let draft: Option<PartDraft> = .None
+    let given_back = if plan.from_piece == 0 { 0 } else { plan.from_piece + 1 }
+    let began = std.sys.Clock.now()
+    loop {
+        let .Ok(g) = try done.recv() else { break }
+        waiting.insert(g.seq, move g)
+        while waiting.remove(next) is .Some(ready) {
+            next += 1
+            let d = match std.mem.replace(mut draft, .None) {
+                .Some(open) => move open,
+                .None => PartDraft.begin(plan.store, ready.part)?,
+            }
+            if !ready.blocks.is_empty() || !ready.fault.is_empty() { d.add(ready)? }
+            if !ready.ends_part { draft = .Some(move d); continue }
+            let head = (move d).finish(plan.store)?
+            let now = std.sys.Clock.now()
+            std.sys.Stdio.eprintln(head.line((now - began) / 1_000_000_000))
+            if !plan.keeps {
+                // The next part begins at `next_at`: everything before it has done its work.
+                while (given_back + 1) * PIECE_BYTES <= head.next_at {
+                    let path = piece_path(plan.raw, given_back)
+                    // After a start anew the first ones are gone already.
+                    if there(path) {
+                        std.sys.Fs.write_atomic("$path.done", b"") catch { e => fail OldError.Disk { what: "${e}" } }
+                        std.sys.Fs.remove(path) catch { e => fail OldError.Disk { what: "${e}" } }
+                    }
+                    given_back += 1
+                }
+            }
+        }
+    }
+}
+
+/// One line about a part, for the log.
+pub fn PartHead.line(h: PartHead, seconds: u64) -> str {
+    let each = if h.txs == 0 { 0 } else { h.end / h.txs }
+    "part ${h.part}: slots ${h.first_slot} to ${h.last_slot}, ${h.blocks} blocks, ${h.txs} transactions, ${h.end / 1_000_000} MB, $each bytes each, ${h.keys} addresses, ${h.wrong} wrong signatures, ${h.unread} unread, ${h.votes} votes left out, ${h.whole} kept whole; after $seconds s"
+}
+
+pub fn read_part_head(path: str) -> Option<PartHead> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.bytes.Bytes.with_capacity(HEAD_BYTES)
+    let n = std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut raw) catch { _ => 0 }
+    if n < HEAD_BYTES { .None } else { PartHead.read(raw.view_of()) }
+}
+
+/// Reads the epoch and writes all its parts that are not there yet.
+pub fn read_epoch(plan: ReadPlan) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { OldError } {
+    let told = std.sys.Fs.read("${plan.raw}/size") catch { e => fail OldError.Disk { what: "${e}" } }
+    let digits: u64 = 0
+    while digits < told.len() && told[digits] >= '0' && told[digits] <= '9' { digits += 1 }
+    let text: Option<str> = try std.bytes.to_str(told.view_of()[..digits])
+    let parsed: Option<u64> = try std.num.parse_u64(text ?? "")
+    let .Some(size) = parsed else { fail OldError.Disk { what: "nobody wrote down how large the epoch's file is" } }
+
+    let first_part = plan.epoch * EPOCH_SLOTS / PART_SLOTS
+    let end_part = first_part + EPOCH_SLOTS / PART_SLOTS
+    // It goes on behind the last part that it has finished. Parts are written in order, from where it began.
+    let start = plan.from_piece * PIECE_BYTES
+    let base = start
+    for p in first_part..end_part {
+        if read_part_head(part_path(plan.store, p)) is .Some(h) {
+            if h.next_at > start { base = h.next_at }
+        } else if start == 0 || base > start {
+            break
+        }
+    }
+
+    let jobs = std.sync.Channel.new<GroupJob>(AT_ONCE)
+    let done = std.sync.Channel.new<GroupDone>(AT_ONCE)
+    let sink = jobs.sink()
+    let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+    for i in 0u64..plan.workers {
+        let arg = WorkerArg { jobs: jobs.with_receiver { r => r.share() }, done: done.sink() }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("pack-$i"), stack_bytes: .None }, worker_entry) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                let WorkerArg { jobs: j, done: d } = move back
+                j.release()
+                d.release()
+            },
+        }
+    }
+    let writer_arg = WriterArg { done: done.with_receiver { r => r.share() }, stop: jobs.sink(), plan: plan.clone() }
+    let writer: Option<std.sys.Thread<str>> = match std.sys.Thread.spawn(move writer_arg, std.sys.Thread.Options { name: .Some("write"), stack_bytes: .None }, writer_entry) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+            let WriterArg { done: d, stop: s, plan: _ } = move back
+            d.release()
+            s.close()
+            s.release()
+            .None
+        },
+    }
+    let result: Result<(), OldError> = try send_groups(plan, size, base, base == start && start > 0, sink)
+    // Nobody brings another job: the workers go when they have done what is there, and the writer after them. Only then the channels may go.
+    sink.close()
+    sink.release()
+    threads.drain_with { move t => let _ = t.join() }
+    done.close()
+    let fault = match move writer { .Some(t) => t.join(), .None => "no thread for writing" }
+    jobs.release()
+    done.release()
+    result?
+    if !fault.is_empty() { fail OldError.Disk { what: fault.clone() } }
+}
+
+/// Takes the blocks out of the pieces and hands them on, a group at a time. `is_torn`: what stands at `start` has begun somewhere before.
+priv fn send_groups(plan: ReadPlan, size: u64, start: u64, is_torn: bool, sink: std.sync.Sink<GroupJob>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { OldError } {
+    let base = start
+    let buf = std.bytes.Bytes.with_capacity(CHUNK * 3)
+    let pos: u64 = 0
+    let st = CarState.new()
+    let seq: u64 = 0
+    let part: Option<u64> = .None
+    // A part of which the beginning is not here.
+    let torn: Option<u64> = .None
+    let blocks: Vec<OldBlock> = []
+    let txs: u64 = 0
+    if is_torn {
+        while buf.len() < CHUNK * 2 { if !read_more(plan, size, base + buf.len(), mut buf)? { break } }
+        let .Some(at) = find_sections(buf.view_of(), 0) else { fail OldError.Broken { at: base, what: "no section begins here" } }
+        pos = at
+    }
+    let is_first = is_torn
+    loop {
+        let got = car_next(buf.view_of(), mut pos, base, mut st)?
+        let .Some(block) = move got else {
+            let rest = buf.view_of()[pos..].to_vec()
+            buf.clear()
+            buf.push_bytes(rest.view_of())
+            base += pos
+            pos = 0
+            if read_more(plan, size, base + buf.len(), mut buf)? { continue }
+            // At the end of the whole file the last part is whole, otherwise nobody knows what would still come.
+            if base + buf.len() >= size && part is .Some(p) {
+                let _ = sink.send(GroupJob { seq, part: p, blocks: std.mem.replace(mut blocks, []), ends_part: true })
+            }
+            return
+        }
+        let p = block.slot / PART_SLOTS
+        if is_first {
+            // Of the first block only the end was read.
+            is_first = false
+            torn = .Some(p)
+            continue
+        }
+        if torn is .Some(t) { if t == p { continue } }
+        if part is .Some(q) && q != p {
+            if sink.send(GroupJob { seq, part: q, blocks: std.mem.replace(mut blocks, []), ends_part: true }) is .Err(_) { return }
+            seq += 1
+            txs = 0
+            part = .None
+        }
+        if part is .None {
+            if read_part_head(part_path(plan.store, p)) is .Some(h) {
+                if h.next_at <= base + pos { fail OldError.Torn { what: "part $p says that it ends before it begins" } }
+                base = h.next_at
+                buf.clear()
+                pos = 0
+                st = CarState.new()
+                continue
+            }
+            part = .Some(p)
+        }
+        txs += block.txs.len()
+        blocks.push(move block)
+        if blocks.len() == GROUP_BLOCKS || txs >= GROUP_MOST_TXS {
+            if sink.send(GroupJob { seq, part: p, blocks: std.mem.replace(mut blocks, []), ends_part: false }) is .Err(_) { return }
+            seq += 1
+            txs = 0
+        }
+    }
+}

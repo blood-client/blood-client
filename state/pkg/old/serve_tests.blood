@@ -1,0 +1,275 @@
+// What the server of the old blocks answers, alone and in front of another database. The other one here is a stand-in: it knows three newer
+// transactions, and every address is in all of them.
+namespace old
+
+priv fn newer(n: u8) -> str {
+    let s = codec.Signature.zero()
+    s.bytes[0] = 200u8 + n
+    codec.sig_to_base58(s)
+}
+
+priv const NEWER_SLOT: u64 = 487_400_000
+
+priv fn stand_in(req: http.HttpRequest) -> http.HttpResponse {
+    let all: Vec<str> = [newer(3u8), newer(2u8), newer(1u8)]
+    if req.method == "GET" {
+        if !req.path.starts_with("/state/signatures/") { return refusal(404u16, "the stand-in does not know ${req.path}") }
+        let before = http.query_param(req.query, "before") ?? ""
+        let until = http.query_param(req.query, "until") ?? ""
+        let told: Option<u64> = try std.num.parse_u64(http.query_param(req.query, "limit") ?? "")
+        return match stand_in_rows(all.view_of(), before, until, told ?? 50) {
+            .Ok(rows) => json_response(200u16, .Object([("slot", .Uint(NEWER_SLOT + 9)), ("complete", .Bool(false)), ("indexedSince", .Uint(NEWER_SLOT)), ("signatures", .Array(rows))])),
+            .Err(why) => refusal(400u16, why),
+        }
+    }
+    let read: Option<codec.JsonValue> = try codec.json_parse(req.body.view_of())
+    let asked = read ?? .Null
+    let method = word(asked, "method")
+    let params = field(asked, "params")
+    let id = field(asked, "id")
+    if method == "getSignaturesForAddress" {
+        let form = rpc_chain.json_at_cloned(params, 1) ?? .Null
+        let limit = field(form, "limit").as_u64() ?? 1_000
+        return match stand_in_rows(all.view_of(), word(form, "before"), word(form, "until"), limit) {
+            .Ok(rows) => rpc_response(id, .Ok(.Array(rows))),
+            .Err(why) => rpc_response(id, .Err(rpc_chain.ChainRpcError.params(why))),
+        }
+    }
+    if method == "getSignatureStatuses" {
+        let out: Vec<codec.JsonValue> = []
+        if rpc_chain.json_at_cloned(params, 0) is .Some(.Array(list)) {
+            for x in list {
+                let text = match x { .Str(t) => t.clone(), _ => "" }
+                out.push(if all.contains(text) { .Object([("slot", .Uint(NEWER_SLOT)), ("err", .Null)]) } else { .Null })
+            }
+        }
+        return rpc_response(id, .Ok(.Object([("context", .Object([("slot", .Uint(NEWER_SLOT + 9))])), ("value", .Array(move out))])))
+    }
+    rpc_response(id, .Ok(.Str("the stand-in was asked for $method")))
+}
+
+/// As the real one it refuses a signature that it does not know.
+priv fn stand_in_rows(all: [str], before: str, until: str, limit: u64) -> Result<Vec<codec.JsonValue>, str> {
+    let out: Vec<codec.JsonValue> = []
+    let begun = before.is_empty()
+    let ended = false
+    for i in 0u64..all.len() {
+        if !until.is_empty() && all[i] == until { ended = true; break }
+        if begun && out.len() < limit { out.push(.Object([("signature", .Str(all[i].clone())), ("slot", .Uint(NEWER_SLOT + 3 - i)), ("err", .Null)])) }
+        if !before.is_empty() && all[i] == before { begun = true }
+    }
+    if !begun { return .Err("The transaction of before is not recorded here") }
+    if !until.is_empty() && !ended { return .Err("The transaction of until is not recorded here") }
+    .Ok(out)
+}
+
+priv fn stand_in_entry(move server: http.HttpServer) -> u64 needs { std.sys.Net } {
+    let n: u64 = 0
+    let is_last = false
+    while !is_last {
+        let served: Option<u64> = try server.serve_once_net({ req =>
+            if req.path == "/stop" { is_last = true }
+            stand_in(req)
+        })
+        if served is .None { break }
+        n += 1
+    }
+    server.close()
+    n
+}
+
+priv fn post(method: str, params: str) -> http.HttpRequest {
+    let body = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":$params}")
+    http.HttpRequest { method: "POST", path: "/", query: "", headers: [], body: move body, keep_alive: false, peer_ip: "127.0.0.1" }
+}
+
+priv fn get(path: str, query: str) -> http.HttpRequest {
+    http.HttpRequest { method: "GET", path: path.clone(), query: query.clone(), headers: [], body: [], keep_alive: false, peer_ip: "127.0.0.1" }
+}
+
+priv fn told(r: http.HttpResponse) -> codec.JsonValue {
+    let read: Option<codec.JsonValue> = try codec.json_parse(r.body.view_of())
+    read ?? .Null
+}
+
+priv fn result(r: http.HttpResponse) -> codec.JsonValue { field(told(r), "result") }
+
+/// The number of the error, 0 if there is none.
+priv fn error_of(r: http.HttpResponse) -> i64 { field(field(told(r), "error"), "code").as_i64() ?? 0 }
+
+priv fn signatures_in(v: codec.JsonValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array(rows) { for r in rows { out.push(word(r, "signature")) } }
+    out
+}
+
+/// A store with the three blocks in two parts, and what stands in them.
+priv fn test_store(dir: str) -> Vec<Seen> needs { std.sys.Fs } fails { OldError, std.sys.IoError, codec.CodecError } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let raw = std.sys.Fs.read(FIXTURE)?
+    let blocks = read_blocks(raw.view_of())?
+    blocks[1] = later(blocks[1], 4_000)
+    blocks[2] = later(blocks[2], 4_000)
+    let _ = write_part(dir, 121_824, blocks.view_of()[0..1])?
+    let _ = write_part(dir, 121_825, blocks.view_of()[1..3])?
+    plain_list(blocks.view_of())?
+}
+
+test "the old blocks are answered for as the database answers" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_answer_test"
+        let list = test_store(dir)?
+        let s = OldStore.open(dir)
+        let _ = s.refresh()
+        let fault = alone_faults(s, list.view_of())
+        s.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert fault == ""
+    }
+}
+
+priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let nobody = rpc_chain.HistoryOlderClient.disabled()
+    if result(answer(s, nobody, post("getFirstAvailableBlock", "[]"))) != .Uint(487_298_564) { return "first block" }
+    for t in list {
+        let sig = codec.sig_to_base58(t.sig)
+        let r = result(answer(s, nobody, post("getTransaction", "[\"$sig\",{\"encoding\":\"base64\",\"maxSupportedTransactionVersion\":1}]")))
+        if number(r, "slot") != t.slot || number(r, "blockTime") == 0 { return "slot and time of $sig" }
+        let raw = match rpc_chain.json_at_cloned(field(r, "transaction"), 0) { .Some(.Str(x)) => x, _ => "" }
+        if raw != codec.base64_encode(t.raw.view_of()) { return "bytes of $sig" }
+        let meta = field(r, "meta")
+        if (field(meta, "err") is .Null) != (t.err is .None) { return "how $sig ended" }
+        if !(field(meta, "preBalances") is .Array(_)) || !(field(meta, "logMessages") is .Array(_)) { return "what $sig did" }
+        let whole = result(answer(s, nobody, post("getTransaction", "[\"$sig\",{\"encoding\":\"jsonParsed\",\"maxSupportedTransactionVersion\":1}]")))
+        let named: u64 = match field(field(field(whole, "transaction"), "message"), "accountKeys") { .Array(k) => k.len(), _ => 0 }
+        if named != t.keys.len() { return "addresses of $sig" }
+        let rest = told(answer(s, nobody, get("/state/tx/$sig", "")))
+        if number(rest, "slot") != t.slot || word(rest, "status") != (if t.err is .None { "ok" } else { "failed" }) { return "the other door for $sig" }
+    }
+    // Some of them have a version that a caller must ask for.
+    let refused: u64 = 0
+    for t in list { if error_of(answer(s, nobody, post("getTransaction", "[\"${codec.sig_to_base58(t.sig)}\"]"))) == rpc_chain.ERR_UNSUPPORTED_VERSION { refused += 1 } }
+    if refused == 0 || refused == list.len() { return "versions" }
+    let none = newer(1u8)
+    if !(result(answer(s, nobody, post("getTransaction", "[\"$none\"]"))) is .Null) || error_of(answer(s, nobody, post("getTransaction", "[\"$none\"]"))) != 0 { return "a transaction that is nowhere" }
+    if error_of(answer(s, nobody, post("getTransaction", "[\"abc\"]"))) != rpc_chain.ERR_INVALID_PARAMS { return "a signature that is none" }
+
+    for d in ["full", "accounts", "signatures", "none"] {
+        let r = result(answer(s, nobody, post("getBlock", "[487302566,{\"transactionDetails\":\"$d\",\"maxSupportedTransactionVersion\":1}]")))
+        if number(r, "parentSlot") != 487_302_565 || number(r, "blockHeight") == 0 || number(r, "blockTime") == 0 { return "head of a block, $d" }
+        let txs: u64 = match field(r, "transactions") { .Array(x) => x.len(), _ => 0 }
+        let sigs: u64 = match field(r, "signatures") { .Array(x) => x.len(), _ => 0 }
+        if txs != (if d == "full" || d == "accounts" { 14 } else { 0 }) || sigs != (if d == "signatures" { 14 } else { 0 }) { return "what is in a block, $d" }
+        if word(r, "previousBlockhash") == word(r, "blockhash") || word(r, "previousBlockhash") == "11111111111111111111111111111111" { return "the hash before, $d" }
+    }
+    if error_of(answer(s, nobody, post("getBlock", "[487302000]"))) != rpc_chain.ERR_SLOT_SKIPPED { return "a slot without a block" }
+    if error_of(answer(s, nobody, post("getBlock", "[487200000]"))) != rpc_chain.ERR_BLOCK_CLEANED_UP { return "a block before the first" }
+    if error_of(answer(s, nobody, post("getBlock", "[487400000]"))) != rpc_chain.ERR_BLOCK_NOT_AVAILABLE { return "a block behind the last" }
+    if result(answer(s, nobody, post("getBlockTime", "[487302566]"))).as_u64() == .None { return "the time of a block" }
+    let rest = told(answer(s, nobody, get("/state/block/487302566", "")))
+    if number(rest, "txCount") != 14 || signatures_in(field(rest, "transactions")).len() != 14 { return "the other door for a block" }
+    if answer(s, nobody, get("/state/block/487302000", "")).status != 404u16 { return "the other door for a slot without a block" }
+
+    if error_of(answer(s, nobody, post("getEpochInfo", "[]"))) != rpc_chain.ERR_METHOD_NOT_FOUND { return "another method" }
+    if answer(s, nobody, get("/state/health", "")).status != 404u16 { return "another path" }
+    let about = told(answer(s, nobody, get("/old/state", "")))
+    if number(about, "parts") != 2 || number(about, "transactions") != 42 || number(about, "blocks") != 3 { return "what there is" }
+    ""
+}
+
+test "a list runs through the newer database and the old blocks as through one" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "/tmp/blood_old_joint_test"
+        let list = test_store(dir)?
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, MAX_BODY)?
+        let port = server.port
+        let is_up = true
+        match std.sys.Thread.spawn(move server, std.sys.Thread.Options { name: .Some("stand-in"), stack_bytes: .None }, stand_in_entry) {
+            .Ok(thread) => {
+                let other = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$port", 3_000)
+                let s = OldStore.open(dir)
+                let _ = s.refresh()
+                let fault = joint_faults(s, other, list.view_of())
+                let _ = try other.get_rest("/stop", "stop")
+                let _ = thread.join()
+                // The other one is away now. Nobody may hear then that something does not exist.
+                let gone = away_faults(s, other, list.view_of())
+                s.close()
+                let _ = try std.sys.Fs.remove_tree(dir)
+                assert fault == ""
+                assert gone == ""
+            },
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                back.close()
+                is_up = false
+            },
+        }
+        assert is_up
+    }
+}
+
+/// The list of an address over both doors. An error comes as one line.
+priv fn both_doors(s: OldStore, other: rpc_chain.HistoryOlderClient, key: str, form: [(str, str)], limit: u64) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let config = "\"limit\":$limit"
+    let query = "limit=$limit"
+    for f in form { config = "$config,\"${f.0}\":\"${f.1}\""; query = "$query&${f.0}=${f.1}" }
+    let a = answer(s, other, post("getSignaturesForAddress", "[\"$key\",{$config}]"))
+    let b = answer(s, other, get("/state/signatures/$key", query))
+    (
+        if error_of(a) != 0 { ["error ${error_of(a)}"] } else { signatures_in(result(a)) },
+        if b.status != 200u16 { ["status ${b.status}"] } else { signatures_in(field(told(b), "signatures")) },
+    )
+}
+
+priv fn joint_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    // An address with at least four transactions in the old blocks.
+    let key = codec.Key.zero()
+    let own: Vec<str> = []
+    let i = list.len()
+    while i > 0 { i -= 1; if names(list[i], key) { own.push(codec.sig_to_base58(list[i].sig)) } }
+    if own.len() < 4 { return "the fixture has too little" }
+    let all: Vec<str> = [newer(3u8), newer(2u8), newer(1u8)]
+    for x in own { all.push(x.clone()) }
+    let k = codec.key_to_base58(key)
+    let n = all.len()
+    let cases: Vec<(str, Vec<(str, str)>, u64, u64, u64)> = [
+        // what is tried, the cursors, the limit, and which lines of the whole list must come
+        ("all", [], 1_000, 0, n), ("two", [], 2, 0, 2), ("over the joint", [], 4, 0, 4),
+        ("before a newer one", [("before", all[1].clone())], 1_000, 2, n), ("before the last newer one", [("before", all[2].clone())], 1_000, 3, n),
+        ("before an old one", [("before", all[3].clone())], 1_000, 4, n), ("until a newer one", [("until", all[2].clone())], 1_000, 0, 2),
+        ("until an old one", [("until", all[4].clone())], 1_000, 0, 4), ("between", [("before", all[1].clone()), ("until", all[5].clone())], 1_000, 2, 5),
+        ("between, one line", [("before", all[2].clone()), ("until", all[5].clone())], 1, 3, 4),
+    ]
+    for c in cases {
+        let (a, b) = both_doors(s, other, k, c.1.view_of(), c.2)
+        if a != all.view_of()[c.3..c.4].to_vec() { return "${c.0}: ${a.len()} lines" }
+        if b != all.view_of()[c.3..c.4].to_vec() { return "${c.0}, the other door: ${b.len()} lines" }
+    }
+    let (a, b) = both_doors(s, other, k, [("before", newer(9u8))], 10)
+    if a != ["error ${rpc_chain.ERR_INVALID_PARAMS}"] || b != ["status 400"] { return "a cursor that nobody knows" }
+
+    let r = result(answer(s, other, post("getSignatureStatuses", "[[\"${all[2]}\",\"${all[3]}\",\"${newer(9u8)}\"],{\"searchTransactionHistory\":true}]")))
+    let slots: Vec<u64> = []
+    if field(r, "value") is .Array(v) { for x in v { slots.push(number(x, "slot")) } }
+    if slots != [NEWER_SLOT, list[list.len() - 1].slot, 0u64] && slots.len() != 3 { return "statuses" }
+    if slots[0] != NEWER_SLOT || slots[1] == 0 || slots[2] != 0 { return "statuses: ${slots[0]} ${slots[1]} ${slots[2]}" }
+
+    let handed = result(answer(s, other, post("getTransaction", "[\"${all[0]}\"]")))
+    if handed != .Str("the stand-in was asked for getTransaction") { return "a newer transaction" }
+    if number(result(answer(s, other, post("getTransaction", "[\"${all[3]}\",{\"maxSupportedTransactionVersion\":1}]"))), "slot") == 0 { return "an old transaction" }
+    if result(answer(s, other, post("getHealth", "[]"))) != .Str("the stand-in was asked for getHealth") { return "another method" }
+    if result(answer(s, other, post("getBlock", "[487400000]"))) != .Str("the stand-in was asked for getBlock") { return "a newer block" }
+    if answer(s, other, get("/state/health", "a=1")).status != 404u16 { return "another path" }
+    ""
+}
+
+priv fn away_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let old = codec.sig_to_base58(list[0].sig)
+    if number(result(answer(s, other, post("getTransaction", "[\"$old\",{\"maxSupportedTransactionVersion\":1}]"))), "slot") != list[0].slot { return "an old transaction alone" }
+    let unknown = answer(s, other, post("getTransaction", "[\"${newer(1u8)}\"]"))
+    if unknown.status == 200u16 && error_of(unknown) == 0 { return "a transaction that nobody could look for" }
+    let (a, b) = both_doors(s, other, codec.key_to_base58(codec.Key.zero()), [], 10)
+    if a != ["error ${rpc_chain.ERR_OLDER_HISTORY_UNAVAILABLE}"] || b != ["status 502"] { return "a list without its newer half" }
+    ""
+}

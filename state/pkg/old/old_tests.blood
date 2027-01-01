@@ -1,0 +1,316 @@
+// Tests over three real blocks of 29 December 2026 (slots 487298564 to 487298566). The fixture is cut out of the public archive; of each block it keeps
+// fourteen transactions: old and new versions, failed ones, with addresses out of tables, coins, memos, calls inside, returned data.
+namespace old
+
+priv const FIXTURE: str = "pkg/old/fixtures/three-blocks.car"
+
+priv fn read_blocks(raw: [u8]) -> Vec<OldBlock> fails { OldError } {
+    let st = CarState.new()
+    let pos: u64 = 0
+    let out: Vec<OldBlock> = []
+    loop {
+        let .Some(b) = car_next(raw, mut pos, 0, mut st)? else { break }
+        out.push(move b)
+    }
+    out
+}
+
+priv fn did_of(t: OldTx) -> OldDid {
+    let packed = unpack_did(t.did.view_of()) ?? []
+    OldDid.read(packed.view_of())
+}
+
+priv struct Seen { sig: codec.Signature, slot: u64, err: Option<str>, memo: Option<str>, keys: Vec<codec.Key>, raw: Vec<u8> }
+
+/// The transactions of some blocks in the order of the chain, with all their addresses, read the plain way.
+priv fn plain_list(blocks: [OldBlock]) -> Vec<Seen> fails { codec.CodecError } {
+    let out: Vec<Seen> = []
+    for b in blocks {
+        for t in b.txs {
+            let p = codec.parse_transaction(t.raw.view_of())?
+            let did = did_of(t)
+            let keys = p.account_keys.clone()
+            for k in did.loaded_writable { keys.push(k) }
+            for k in did.loaded_readonly { keys.push(k) }
+            out.push(Seen { sig: p.signatures[0], slot: b.slot, err: did.err_json(), memo: history.extract_memos(t.raw.view_of()), keys: move keys, raw: t.raw.clone() })
+        }
+    }
+    out
+}
+
+priv fn names(s: Seen, key: codec.Key) -> bool {
+    for k in s.keys { if k == key { return true } }
+    false
+}
+
+priv fn has(list: [codec.Key], key: codec.Key) -> bool {
+    for k in list { if k == key { return true } }
+    false
+}
+
+/// Moves a block into a later part.
+priv fn later(b: OldBlock, slots: u64) -> OldBlock {
+    OldBlock {
+        slot: b.slot + slots, parent: b.parent + slots, time: b.time, height: b.height, blockhash: b.blockhash, txs: b.txs.clone(), rewards: b.rewards.clone(),
+        named: b.named, next_at: b.next_at,
+    }
+}
+
+priv fn write_part(dir: str, part: u64, blocks: [OldBlock]) -> PartHead needs { std.sys.Fs } fails { OldError } {
+    let d = PartDraft.begin(dir, part)?
+    for b in blocks {
+        let g = pack_group(GroupJob { seq: 0, part, blocks: [later(b, 0)], ends_part: false })
+        d.add(g)?
+    }
+    PartDraft.finish(move d, dir)?
+}
+
+test "old blocks come out of the archive, all at once or as the bytes come in" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        assert blocks.len() == 3
+        for i in 0u64..3 {
+            assert blocks[i].slot == 487_298_564 + i
+            assert blocks[i].parent == 487_298_563 + i
+            assert blocks[i].txs.len() == 14
+            assert blocks[i].time > 1_798_000_000
+        }
+        assert blocks[0].blockhash != blocks[1].blockhash
+        assert blocks[2].next_at == raw.len()
+
+        let st = CarState.new()
+        let pos: u64 = 0
+        let have: u64 = 1
+        let got: u64 = 0
+        while have <= raw.len() {
+            while car_next(raw.view_of()[..have], mut pos, 0, mut st)? is .Some(b) {
+                assert b.slot == blocks[got].slot && b.blockhash == blocks[got].blockhash && b.txs.len() == 14
+                got += 1
+            }
+            if have == raw.len() { break }
+            have = std.num.min(have + 2_999, raw.len())
+        }
+        assert got == 3
+        assert st.lost == 0
+    }
+}
+
+test "the archive is refused where it says something that cannot be" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(FIXTURE)?
+        // The head of the file, and then a length that goes on and on.
+        let bad: Vec<u8> = raw.view_of()[..(raw[0].to_u64() + 1)].to_vec()
+        for _ in 0u64..12 { bad.push(255u8) }
+        let refused = match try read_blocks(bad.view_of()) { .Ok(_) => false, .Err(_) => true }
+        assert refused
+    }
+}
+
+test "a group gives every transaction back as it came, and says so if one has changed" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let job = GroupJob { seq: 7, part: 121_824, blocks: read_blocks(raw.view_of())?, ends_part: true }
+        let taker = Taker.new()
+        let g = take_group(job, mut taker)
+        assert g.fault == ""
+        assert g.seq == 7 && g.ends_part && g.blocks.len() == 3 && g.sigs.len() == 42 * 64
+        assert g.wrong == 0 && g.unread == 0 && g.whole == 0 && g.votes == 0
+        assert !g.failed.is_empty() && !g.memos.is_empty()
+        // Three short blocks: most of it are texts and addresses that stand there for the first time.
+        assert g.frame.len() * 3 < raw.len()
+
+        let all: Vec<Option<OldDid>> = []
+        for b in job.blocks { for t in b.txs { all.push(.Some(did_of(t))) } }
+        assert compare_group(job, g, all) == ""
+        let n = job.blocks[1].txs[3].raw.len()
+        job.blocks[1].txs[3].raw[n - 1] = job.blocks[1].txs[3].raw[n - 1] ^ 1u8
+        assert compare_group(job, g, all) == "transaction 3 of block 487298565 came back changed"
+        job.blocks[1].txs[3].raw[n - 1] = job.blocks[1].txs[3].raw[n - 1] ^ 1u8
+        let other = did_of(job.blocks[1].txs[6])
+        other.fee += 1
+        all[20] = .Some(move other)
+        assert compare_group(job, g, all) == "what transaction 6 of block 487298565 did came back changed"
+    }
+}
+
+test "a transaction with a wrong signature is counted" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        let n = blocks[0].txs[0].raw.len()
+        blocks[0].txs[0].raw[n - 1] = blocks[0].txs[0].raw[n - 1] ^ 1u8
+        let g = pack_group(GroupJob { seq: 0, part: 0, blocks: move blocks, ends_part: false })
+        assert g.wrong + g.unread == 1
+        assert g.fault == ""
+    }
+}
+
+test "the place in a sorted table is found from any guess" {
+    let rows = std.bytes.Bytes.new()
+    let plain: Vec<u64> = []
+    let x: u64 = 5
+    for i in 0u64..700 {
+        // Some numbers stand there more than once.
+        if i % 3 != 1 { x += (i * 7_919) % 1_000 + 1 }
+        plain.push(x)
+        rows.push_u64_le((x << 24) | i)
+    }
+    for want in [0u64, 5, 6, plain[0], plain[1], plain[350], plain[350] + 1, plain[699], plain[699] + 1, 1u64 << 39] {
+        let expected: u64 = 0
+        while expected < 700 && plain[expected] < want { expected += 1 }
+        for guess in [0u64, 1, 64, 349, 350, 351, 698, 699, 700, 5_000] {
+            assert lower_bound(rows.view_of(), 0, 8, 700, guess, want, 24) == expected
+        }
+    }
+    assert lower_bound(rows.view_of(), 0, 8, 0, 3, 9, 24) == 0
+}
+
+test "the parts find transactions, blocks and addresses" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_store_test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        blocks[1] = later(blocks[1], 4_000)
+        blocks[2] = later(blocks[2], 4_000)
+        let list = plain_list(blocks.view_of())?
+        let first = write_part(dir, 121_824, blocks.view_of()[0..1])?
+        let second = write_part(dir, 121_825, blocks.view_of()[1..3])?
+        assert first.txs == 14 && second.txs == 28 && second.blocks == 2 && second.groups == 2
+        // A file that is not whole does not count.
+        std.sys.Fs.write_atomic("$dir/121826.old", first.write().view_of())?
+
+        let s = OldStore.open(dir)
+        let n = s.refresh()
+        let again = s.refresh()
+        let fine = store_faults(s, blocks.view_of(), list.view_of())
+        s.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert n == 2 && again == 2
+        assert fine == ""
+    }
+}
+
+/// Holds the store against the plain list. Gives the first thing that is not the same.
+priv fn store_faults(s: OldStore, blocks: [OldBlock], list: [Seen]) -> str {
+    if s.span() != .Some((blocks[0].slot, blocks[2].slot)) { return "span" }
+    if !s.has_slot(487_298_563) || s.has_slot(487_295_999) || s.has_slot(487_304_000) { return "which slots are here" }
+    if s.block(487_298_563) is .Some(_) { return "a slot without a block" }
+    for i in 0u64..blocks.len() {
+        let .Some(b) = s.block(blocks[i].slot) else { return "block $i" }
+        let h = s.head(b)
+        if h.blockhash != blocks[i].blockhash || h.parent != blocks[i].parent || h.height != blocks[i].height || h.time != blocks[i].time { return "head of block $i" }
+        // The block before the second one stands in no part, since the second was moved.
+        if h.previous != (if i == 2 { blocks[1].blockhash } else { codec.Key.zero() }) { return "the hash before block $i" }
+        let rows = s.block_rows(b.slot)
+        if rows.len() != 14 || s.signatures(b.slot).len() != 14 { return "rows of block $i" }
+        for r in 0u64..14 { if rows[r].signature != list[i * 14 + r].sig { return "row $r of block $i" } }
+        let got: Option<Vec<rpc_chain.ToldTx>> = try s.transactions(b.slot)
+        let .Some(txs) = got else { return "transactions of block $i" }
+        for r in 0u64..14 { if txs[r].raw != list[i * 14 + r].raw { return "transaction $r of block $i" } }
+    }
+    let keys: Vec<codec.Key> = []
+    for t in list {
+        let .Some(at) = s.find(t.sig) else { return "a signature is not found" }
+        let r = s.row(at)
+        if r.signature != t.sig || r.slot != t.slot || !r.is_known || r.err_json != t.err || r.memo != t.memo { return "the line of a transaction in ${t.slot}" }
+        let got: Option<(u64, i64, rpc_chain.ToldTx)> = try s.transaction(at)
+        let .Some(tx) = got else { return "a transaction does not open" }
+        if tx.0 != t.slot || tx.2.raw != t.raw { return "a transaction in ${t.slot}" }
+        let err: Option<str> = match tx.2.effect { .Some(e) => match e.err_json { .Some(j) => .Some(j.clone()), .None => .None }, .None => .Some("?") }
+        if err != t.err { return "how a transaction in ${t.slot} ended" }
+        for k in t.keys { if !has(keys.view_of(), k) { keys.push(k) } }
+    }
+    if s.find(codec.Signature.zero()) is .Some(_) { return "a signature that is nowhere" }
+    for k in keys {
+        let own: Vec<codec.Signature> = []
+        let i = list.len()
+        while i > 0 { i -= 1; if names(list[i], k) { own.push(list[i].sig) } }
+        if !same(s.list(k, .None, .None, 1_000), own.view_of()) { return "the list of ${codec.key_to_base58(k)}" }
+        if !same(s.list(k, .None, .None, 2), own.view_of()[..std.num.min(2, own.len())]) { return "two lines of ${codec.key_to_base58(k)}" }
+        for j in 0u64..own.len() {
+            if !same(s.list(k, s.find(own[j]), .None, 1_000), own.view_of()[(j + 1)..]) { return "behind line $j of ${codec.key_to_base58(k)}" }
+            if !same(s.list(k, .None, s.find(own[j]), 1_000), own.view_of()[..j]) { return "up to line $j of ${codec.key_to_base58(k)}" }
+        }
+    }
+    if !s.list(codec.Key.zero(), .None, .None, 10).is_empty() && !has(keys.view_of(), codec.Key.zero()) { return "an address that is nowhere" }
+    ""
+}
+
+priv fn same(rows: [rpc_chain.ToldRow], sigs: [codec.Signature]) -> bool {
+    if rows.len() != sigs.len() { return false }
+    for i in 0u64..rows.len() { if rows[i].signature != sigs[i] { return false } }
+    true
+}
+
+test "a list ends where a part is missing, and goes on once it is there" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_gap_test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        blocks[1] = later(blocks[1], 4_000)
+        blocks[2] = later(blocks[2], 8_000)
+        // The system program is in transactions of each block.
+        let key = codec.Key.zero()
+        let list = plain_list(blocks.view_of())?
+        let counts: Vec<u64> = []
+        for b in blocks {
+            let n: u64 = 0
+            for t in list { if t.slot == b.slot && names(t, key) { n += 1 } }
+            counts.push(n)
+        }
+        assert counts[0] > 0 && counts[1] > 0 && counts[2] > 0
+        let _ = write_part(dir, 121_824, blocks.view_of()[0..1])?
+        let _ = write_part(dir, 121_826, blocks.view_of()[2..3])?
+        let s = OldStore.open(dir)
+        let _ = s.refresh()
+        let span = s.span()
+        let short = s.list(key, .None, .None, 1_000).len()
+        let below = s.list(key, s.find(list[13].sig), .None, 1_000).len()
+        let written = try write_part(dir, 121_825, blocks.view_of()[1..2])
+        let _ = s.refresh()
+        let whole_span = s.span()
+        let long = s.list(key, .None, .None, 1_000).len()
+        s.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert written is .Ok(_)
+        assert span == .Some((blocks[2].slot, blocks[2].slot)) && whole_span == .Some((blocks[0].slot, blocks[2].slot))
+        assert short == counts[2]
+        // Whoever asks from below the gap gets what stands there.
+        assert below == counts[0] - (if names(list[13], key) { 1 } else { 0 })
+        assert long == counts[0] + counts[1] + counts[2]
+    }
+}
+
+test "an epoch's file becomes parts, and what is there already is not written again" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "/tmp/blood_old_read_test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("$dir/raw")?
+        std.sys.Fs.make_dir_all("$dir/parts")?
+        let raw = std.sys.Fs.read(FIXTURE)?
+        std.sys.Fs.write_atomic("$dir/raw/00000", raw.view_of())?
+        std.sys.Fs.write_atomic("$dir/raw/size", std.bytes.of_str("${raw.len()}\n").view_of())?
+        let plan = ReadPlan { raw: "$dir/raw", store: "$dir/parts", epoch: 1_128, workers: 2, keeps: false, from_piece: 0, pieces: 1 }
+        let first = try read_epoch(plan)
+        let path = part_path("$dir/parts", 121_824)
+        let head = read_part_head(path)
+        // It must not touch the part again, so it does not even notice that the piece is gone.
+        std.sys.Fs.remove("$dir/raw/00000")?
+        let second = try read_epoch(plan)
+        let s = OldStore.open("$dir/parts")
+        let parts = s.refresh()
+        let span = s.span()
+        s.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert first is .Ok(_)
+        assert second is .Ok(_)
+        assert parts == 1 && span == .Some((487_298_564, 487_298_566))
+        let .Some(h) = head else { assert false; return }
+        assert h.txs == 42 && h.blocks == 3 && h.next_at == raw.len() && h.wrong == 0 && h.unread == 0
+    }
+}

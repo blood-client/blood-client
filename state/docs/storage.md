@@ -166,3 +166,21 @@ It ran beside the program before it, with the same node, on its own files, and b
 3. **The history:** whole blocks, every transaction of them, and the lists of busy and quiet addresses with every kind of page.
 4. **While a layer goes in:** questions without a pause, over stops and starts.
 5. **Faults**, with a small store and a second, simple one in memory that says what must come out: a stop at any moment, files cut at any length, bits turned over, a disk that is full in the middle of a write, a volume that is gone ([`pkg/breakers`](../pkg/breakers)). After each start the store has to be exactly at a slot that it once had, or say what is missing. It must never answer wrongly.
+
+## 10. Old blocks
+
+The history above begins where the database began. What was before stands in the [public archive of all blocks](https://docs.old-faithful.net), a file of 300 to 750 GB for an epoch, without lists. `pkg/old` is a program of its own. `blood-old read` turns the pieces of such a file into *parts*, and `blood-old serve` answers from them, the RPC's methods for old transactions and the same pages. `HISTORY_OLDER_URL` leads the database there.
+
+A part has 4,000 slots, about 14 minutes, and lies in one file that never changes:
+
+| | |
+|---|---|
+| Groups | Eight blocks each. A transaction does not lie there as it came. It is taken apart into 21 rows, all fees in one, all program data in another, and the rows of a group are packed together, each with what looks like it. An address is a number there |
+| Blocks | Slot, parent, time, height, blockhash, and the first of its transactions |
+| Signatures | One after the other, and beside them the first five bytes of each, sorted, so that a guess finds the place in one or two steps |
+| Errors and memos | By transaction, so that a list needs no group |
+| Addresses | Each of them once, and the numbers of its transactions as differences, or a bit for every transaction where it is in more than an eighth of them |
+
+Nothing is believed. Every signature is verified while a part is written, and each group is opened again: the bytes of every transaction and everything it did must be what went in. Whatever cannot be taken apart and put together again is kept whole. A file gets its name when it is complete, and its head has its own sum.
+
+A list runs from the database into the parts and ends where a part is missing: it never skips days without saying so.

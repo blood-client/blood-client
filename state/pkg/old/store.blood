@@ -1,0 +1,361 @@
+// Finds blocks, transactions and addresses in the parts. Their files are mapped: what is not in memory the system reads from the disk.
+namespace old
+
+priv const BLOCK_ROW: u64 = 80
+priv const GROUP_ROW: u64 = 24
+priv const KEY_ROW: u64 = 16
+/// The error number of a transaction whose error stands only with itself.
+priv const ERROR_ELSEWHERE: u64 = 65_535
+
+pub linear struct OpenPart { head: PartHead, map: std.ReadMap }
+
+/// All parts of a folder, the oldest first. Each thread has its own.
+pub linear struct OldStore { dir: str, parts: Vec<OpenPart> }
+
+/// Where a transaction stands: the place of its part in the store, and its number in there.
+@derive(Copy)
+pub struct TxPlace { pub part: u64, pub tx: u64 }
+
+/// A block as the table has it.
+@derive(Copy)
+pub struct BlockSeen {
+    pub slot: u64
+    pub parent: u64
+    pub time: u64
+    pub height: u64
+    pub blockhash: codec.Key
+    pub first_tx: u64
+    pub txs: u64
+    pub group: u64
+    pub in_group: u64
+}
+
+pub fn OldStore.open(dir: str) -> OldStore { OldStore { dir: dir.clone(), parts: Vec.new_linear<OpenPart>() } }
+
+pub fn OldStore.close(move s: OldStore) {
+    let OldStore { dir: _, parts } = move s
+    parts.drain_with { move p => close_part(move p) }
+}
+
+priv fn close_part(move p: OpenPart) {
+    let OpenPart { head: _, map } = move p
+    let _ = try map.close()
+}
+
+/// Opens the parts that have come since the last look. Gives how many there are now.
+pub fn OldStore.refresh(mut s: OldStore) -> u64 needs { std.sys.Fs } {
+    let names = std.sys.Fs.list(s.dir) catch { _ => return s.parts.len() }
+    for n in names {
+        if !n.name.ends_with(".old") { continue }
+        let number: Option<u64> = try std.num.parse_u64(n.name.replace(".old", ""))
+        let .Some(part) = number else { continue }
+        let at: u64 = 0
+        let known = false
+        while at < s.parts.len() {
+            if s.parts[at].head.part == part { known = true }
+            if s.parts[at].head.part >= part { break }
+            at += 1
+        }
+        if known { continue }
+        let fd = std.sys.Fs.open("${s.dir}/${n.name}", .Read) catch { _ => continue }
+        let map = std.sys.Fs.mmap_ro_fd(fd) catch { _ => { std.sys.Fs.close_quiet(move fd); continue } }
+        std.sys.Fs.close_quiet(move fd)
+        let head = PartHead.read(map.view_of())
+        if head is .Some(h) && h.part == part && h.end <= map.len() {
+            s.parts.push_linear(OpenPart { head: h, map: move map })
+            let i = s.parts.len() - 1
+            while i > at { s.parts.swap(i, i - 1); i -= 1 }
+        } else {
+            let _ = try map.close()
+        }
+    }
+    s.parts.len()
+}
+
+/// The first and the last slot of the parts that follow each other without a gap up to the newest one.
+pub fn OldStore.span(s: OldStore) -> Option<(u64, u64)> {
+    let n = s.parts.len()
+    if n == 0 { return .None }
+    let i = n - 1
+    while i > 0 && s.parts[i - 1].head.part + 1 == s.parts[i].head.part { i -= 1 }
+    .Some((s.parts[i].head.first_slot, s.parts[n - 1].head.last_slot))
+}
+
+/// The first place in `[0, n)` whose number is not below `want`, in a table that is sorted by a number at the front of each row.
+/// The numbers are spread evenly, so the search begins where `want` should stand.
+priv fn lower_bound(b: [u8], at: u64, row: u64, n: u64, guess: u64, want: u64, shift: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    let p = std.num.min(guess, if n == 0 { 0 } else { n - 1 })
+    let step: u64 = 64
+    if n == 0 { return 0 }
+    if (std.bytes.load_u64_le(b, at + p * row) >> shift) < want {
+        lo = p + 1
+        while lo + step < n && (std.bytes.load_u64_le(b, at + (lo + step) * row) >> shift) < want { lo += step + 1; step = step * 2 }
+        hi = std.num.min(n, lo + step)
+    } else {
+        hi = p
+        while hi > step && (std.bytes.load_u64_le(b, at + (hi - step) * row) >> shift) >= want { hi -= step; step = step * 2 }
+        lo = if hi > step { hi - step } else { 0 }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if (std.bytes.load_u64_le(b, at + mid * row) >> shift) < want { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn find_sig(h: PartHead, b: [u8], sig: [u8]) -> Option<u64> {
+    let want = sig_number(sig)
+    let i = lower_bound(b, h.at_sig_index, 8, h.txs, (want * h.txs) >> 40, want, 24)
+    while i < h.txs {
+        let row = std.bytes.load_u64_le(b, h.at_sig_index + i * 8)
+        if (row >> 24) != want { return .None }
+        let tx = row & 0xff_ffff
+        if std.bytes.eq(b[(h.at_sigs + tx * 64)..(h.at_sigs + tx * 64 + 64)], sig) { return .Some(tx) }
+        i += 1
+    }
+    .None
+}
+
+/// Looks for a transaction, in the newest part first.
+pub fn OldStore.find(s: OldStore, sig: codec.Signature) -> Option<TxPlace> {
+    let i = s.parts.len()
+    while i > 0 {
+        i -= 1
+        if find_sig(s.parts[i].head, s.parts[i].map.view_of(), sig.bytes) is .Some(tx) { return .Some(TxPlace { part: i, tx }) }
+    }
+    .None
+}
+
+priv fn block_row(h: PartHead, b: [u8], i: u64) -> BlockSeen {
+    let p = h.at_blocks + i * BLOCK_ROW
+    BlockSeen {
+        slot: std.bytes.load_u64_le(b, p), parent: std.bytes.load_u64_le(b, p + 8), time: std.bytes.load_u64_le(b, p + 16), height: std.bytes.load_u64_le(b, p + 24),
+        blockhash: key_at(b, p + 32), first_tx: std.bytes.load_u32_le(b, p + 64).to_u64(), txs: std.bytes.load_u32_le(b, p + 68).to_u64(),
+        group: std.bytes.load_u32_le(b, p + 72).to_u64(), in_group: std.bytes.load_u32_le(b, p + 76).to_u64(),
+    }
+}
+
+/// The block in which a transaction of the part stands: the last one that does not begin behind it.
+priv fn block_of_tx(h: PartHead, b: [u8], tx: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = h.blocks
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.load_u32_le(b, h.at_blocks + mid * BLOCK_ROW + 64).to_u64() <= tx { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The place of a slot's part in the store, and of its block in there.
+priv fn OldStore.place_of_slot(s: OldStore, slot: u64) -> Option<(u64, u64)> {
+    for i in 0u64..s.parts.len() {
+        let h = s.parts[i].head
+        if h.part != slot / PART_SLOTS { continue }
+        let b = s.parts[i].map.view_of()
+        let lo: u64 = 0
+        let hi = h.blocks
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if std.bytes.load_u64_le(b, h.at_blocks + mid * BLOCK_ROW) < slot { lo = mid + 1 } else { hi = mid }
+        }
+        return if lo < h.blocks && std.bytes.load_u64_le(b, h.at_blocks + lo * BLOCK_ROW) == slot { .Some((i, lo)) } else { .None }
+    }
+    .None
+}
+
+/// Whether the part of this slot is here. If it is and the block is not, the slot had none.
+pub fn OldStore.has_slot(s: OldStore, slot: u64) -> bool {
+    for i in 0u64..s.parts.len() { if s.parts[i].head.part == slot / PART_SLOTS { return true } }
+    false
+}
+
+pub fn OldStore.block(s: OldStore, slot: u64) -> Option<BlockSeen> {
+    let .Some((i, n)) = s.place_of_slot(slot) else { return .None }
+    .Some(block_row(s.parts[i].head, s.parts[i].map.view_of(), n))
+}
+
+priv fn head_of(s: OldStore, b: BlockSeen) -> rpc_chain.ToldHead {
+    let previous = match s.block(b.parent) { .Some(p) => p.blockhash, .None => codec.Key.zero() }
+    rpc_chain.ToldHead { slot: b.slot, parent: b.parent, time: b.time.to_i64(), height: b.height, blockhash: b.blockhash, previous }
+}
+
+pub fn OldStore.head(s: OldStore, b: BlockSeen) -> rpc_chain.ToldHead { head_of(s, b) }
+
+priv fn error_text(h: PartHead, b: [u8], code: u64) -> str {
+    let p = h.at_errors
+    for i in 1u64..(h.errors + 1) {
+        if p + 4 > h.at_memos { break }
+        let len = std.bytes.load_u32_le(b, p).to_u64()
+        if p + 4 + len > h.at_memos { break }
+        if i == code { return pb_text(b[(p + 4)..(p + 4 + len)]) }
+        p += 4 + len
+    }
+    ""
+}
+
+priv fn memo_of(h: PartHead, b: [u8], tx: u64) -> Option<str> {
+    let lo: u64 = 0
+    let hi = h.memos
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.load_u32_le(b, h.at_memos + mid * 8).to_u64() < tx { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= h.memos || std.bytes.load_u32_le(b, h.at_memos + lo * 8).to_u64() != tx { return .None }
+    let p = h.at_memos + h.memos * 8 + std.bytes.load_u32_le(b, h.at_memos + lo * 8 + 4).to_u64()
+    if p + 4 > h.at_names { return .None }
+    let len = std.bytes.load_u32_le(b, p).to_u64()
+    if p + 4 + len > h.at_names { return .None }
+    .Some(pb_text(b[(p + 4)..(p + 4 + len)]))
+}
+
+priv fn row_of(h: PartHead, b: [u8], tx: u64, block: BlockSeen) -> rpc_chain.ToldRow {
+    let code = std.bytes.load_u16_le(b, h.at_codes + tx * 2).to_u64()
+    let signature: Option<codec.Signature> = try codec.Signature.from_slice(b, h.at_sigs + tx * 64)
+    let text: Option<str> = if code == 0 { .None } else if code == ERROR_ELSEWHERE { .Some("\"Unknown\"") } else { .Some(error_text(h, b, code)) }
+    let is_known = match text { .Some(t) => !t.is_empty(), .None => true }
+    rpc_chain.ToldRow {
+        signature: signature ?? codec.Signature.zero(), slot: block.slot, time: block.time.to_i64(), is_known, err_json: if is_known { move text } else { .None },
+        memo: memo_of(h, b, tx),
+    }
+}
+
+pub fn OldStore.row(s: OldStore, at: TxPlace) -> rpc_chain.ToldRow {
+    let h = s.parts[at.part].head
+    let b = s.parts[at.part].map.view_of()
+    row_of(h, b, at.tx, block_row(h, b, block_of_tx(h, b, at.tx)))
+}
+
+/// All transactions of a block as lines.
+pub fn OldStore.block_rows(s: OldStore, slot: u64) -> Vec<rpc_chain.ToldRow> {
+    let .Some((i, n)) = s.place_of_slot(slot) else { return [] }
+    let h = s.parts[i].head
+    let b = s.parts[i].map.view_of()
+    let block = block_row(h, b, n)
+    let out: Vec<rpc_chain.ToldRow> = Vec.with_capacity(block.txs)
+    for t in 0u64..block.txs { out.push(row_of(h, b, block.first_tx + t, block)) }
+    out
+}
+
+/// The signatures of a block's transactions.
+pub fn OldStore.signatures(s: OldStore, slot: u64) -> Vec<codec.Signature> {
+    let .Some((i, n)) = s.place_of_slot(slot) else { return [] }
+    let h = s.parts[i].head
+    let b = s.parts[i].map.view_of()
+    let block = block_row(h, b, n)
+    let out: Vec<codec.Signature> = Vec.with_capacity(block.txs)
+    for t in 0u64..block.txs {
+        let sig: Option<codec.Signature> = try codec.Signature.from_slice(b, h.at_sigs + (block.first_tx + t) * 64)
+        out.push(sig ?? codec.Signature.zero())
+    }
+    out
+}
+
+/// What there is, for whoever looks after it.
+pub fn OldStore.about(s: OldStore) -> codec.JsonValue {
+    let txs: u64 = 0
+    let blocks: u64 = 0
+    let bytes: u64 = 0
+    for i in 0u64..s.parts.len() { txs += s.parts[i].head.txs; blocks += s.parts[i].head.blocks; bytes += s.parts[i].head.end }
+    let (first, last) = s.span() ?? (0u64, 0u64)
+    .Object([("parts", .Uint(s.parts.len())), ("blocks", .Uint(blocks)), ("transactions", .Uint(txs)), ("bytes", .Uint(bytes)), ("firstSlot", .Uint(first)), ("lastSlot", .Uint(last))])
+}
+
+/// The numbers of an address's transactions in a part, below `under`, the newest first, `most` at most.
+priv fn txs_of_key(h: PartHead, b: [u8], number: u64, under: u64, most: u64) -> Vec<u64> {
+    let i = lower_bound(b, h.at_keys, KEY_ROW, h.keys, std.u64.mul_hi(number, h.keys), number, 0)
+    if i >= h.keys || std.bytes.load_u64_le(b, h.at_keys + i * KEY_ROW) != number { return [] }
+    let place = std.bytes.load_u64_le(b, h.at_keys + i * KEY_ROW + 8)
+    let count = place & 0xff_ffff
+    let p = h.at_lists + (place >> 24)
+    let out: Vec<u64> = []
+    if is_bit_list(count, h.txs) {
+        let t = std.num.min(under, h.txs)
+        while t > 0 && out.len() < most {
+            // Eight at a time where there is nothing.
+            if (t % 8) == 0 && b[p + t / 8 - 1] == 0u8 { t -= 8; continue }
+            t -= 1
+            if (b[p + t / 8] & (1u8 << (t % 8).to_u8())) != 0u8 { out.push(t) }
+        }
+        return out
+    }
+    let all: Vec<u64> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for k in 0u64..count {
+        let .Some(step) = pb_varint(b, mut p) else { break }
+        at = if k == 0 { step } else { at + step }
+        if at >= under { break }
+        all.push(at)
+    }
+    let k = all.len()
+    while k > 0 && out.len() < most { k -= 1; out.push(all[k]) }
+    out
+}
+
+/// The transactions of an address, the newest first. It begins behind `before`, and ends before `until` or where the next part is missing.
+pub fn OldStore.list(s: OldStore, address: codec.Key, before: Option<TxPlace>, until: Option<TxPlace>, limit: u64) -> Vec<rpc_chain.ToldRow> {
+    let number = key_number(address)
+    let out: Vec<rpc_chain.ToldRow> = []
+    let i = match before { .Some(p) => p.part + 1, .None => s.parts.len() }
+    while i > 0 && out.len() < limit {
+        i -= 1
+        if until is .Some(u) && u.part > i { break }
+        if i + 1 < s.parts.len() && !(before is .Some(p) && p.part == i) && s.parts[i].head.part + 1 != s.parts[i + 1].head.part { break }
+        let h = s.parts[i].head
+        let b = s.parts[i].map.view_of()
+        let under = if before is .Some(p) && p.part == i { p.tx } else { h.txs }
+        for tx in txs_of_key(h, b, number, under, limit - out.len()) {
+            if until is .Some(u) && u.part == i && tx <= u.tx { return out }
+            out.push(row_of(h, b, tx, block_row(h, b, block_of_tx(h, b, tx))))
+        }
+    }
+    out
+}
+
+priv fn told_tx(t: OpenTx) -> rpc_chain.ToldTx {
+    match t.did {
+        .Some(d) => rpc_chain.ToldTx {
+            raw: t.raw.clone(), loaded_writable: d.loaded_writable.clone(), loaded_readonly: d.loaded_readonly.clone(), effect: .Some(d.effect()),
+        },
+        .None => rpc_chain.ToldTx { raw: t.raw.clone(), loaded_writable: [], loaded_readonly: [], effect: .None },
+    }
+}
+
+/// Opens the group of a block and takes the block out of it, or one transaction of it.
+priv fn open_from(h: PartHead, b: [u8], block: BlockSeen, only: Option<u64>) -> OpenBlock fails { OldError } {
+    let g = h.at_groups + block.group * GROUP_ROW
+    let at = std.bytes.load_u64_le(b, g)
+    let packed = std.bytes.load_u32_le(b, g + 8).to_u64()
+    let plain = std.bytes.load_u32_le(b, g + 12).to_u64()
+    let keys = std.bytes.load_u32_le(b, g + 16).to_u64()
+    let first = std.bytes.load_u32_le(b, g + 20).to_u64()
+    if at + packed + keys * 3 > h.at_blocks { fail OldError.Torn { what: "a group stands outside of its part" } }
+    let opened: Option<Vec<u8>> = try pack.zstd_decompress_with_window(b[at..(at + packed)], plain + 1, 1u64 << 27)
+    let .Some(raw) = opened else { fail OldError.Torn { what: "a group does not open" } }
+    open_block(
+        raw.view_of(), b[(at + packed)..(at + packed + keys * 3)], b[h.at_names..(h.at_names + h.names * 32)], b[(h.at_sigs + first * 64)..(h.at_sigs + h.txs * 64)],
+        block.in_group, only,
+    )?
+}
+
+/// A transaction with all that is known about it, its slot and its time.
+pub fn OldStore.transaction(s: OldStore, at: TxPlace) -> (u64, i64, rpc_chain.ToldTx) fails { OldError } {
+    let h = s.parts[at.part].head
+    let b = s.parts[at.part].map.view_of()
+    let block = block_row(h, b, block_of_tx(h, b, at.tx))
+    let open = open_from(h, b, block, .Some(at.tx - block.first_tx))?
+    if open.txs.is_empty() { fail OldError.Torn { what: "a transaction is not where its table says" } }
+    (block.slot, block.time.to_i64(), told_tx(open.txs[0]))
+}
+
+/// All transactions of a block with all that is known about them.
+pub fn OldStore.transactions(s: OldStore, slot: u64) -> Vec<rpc_chain.ToldTx> fails { OldError } {
+    let .Some((i, n)) = s.place_of_slot(slot) else { return [] }
+    let h = s.parts[i].head
+    let b = s.parts[i].map.view_of()
+    let open = open_from(h, b, block_row(h, b, n), .None)?
+    let out: Vec<rpc_chain.ToldTx> = Vec.with_capacity(open.txs.len())
+    for t in open.txs { out.push(told_tx(t)) }
+    out
+}

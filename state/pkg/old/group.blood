@@ -1,0 +1,183 @@
+// A group is a few blocks in a row that are packed together and open alone.
+namespace old
+
+/// So many blocks at most stand in one group.
+pub const GROUP_BLOCKS: u64 = 8
+
+pub struct GroupJob {
+    pub seq: u64
+    pub part: u64
+    pub blocks: Vec<OldBlock>
+    /// This is the last group of its part.
+    pub ends_part: bool
+}
+
+pub struct BlockRow {
+    pub slot: u64
+    pub parent: u64
+    pub time: i64
+    pub height: u64
+    pub blockhash: codec.Key
+    pub txs: u64
+}
+
+pub struct GroupDone {
+    pub seq: u64
+    pub part: u64
+    pub ends_part: bool
+    pub next_at: u64
+    pub frame: Vec<u8>
+    pub plain: u64
+    pub blocks: Vec<BlockRow>
+    /// 64 bytes for each transaction, in the order of the chain.
+    pub sigs: Vec<u8>
+    /// Which transactions failed, counted from the group's first, and how.
+    pub failed: Vec<(u64, str)>
+    pub memos: Vec<(u64, str)>
+    /// The addresses of the group, each once. The packed rows name them by their place in this list.
+    pub keys: Vec<codec.Key>
+    /// `place of the address << 32 | transaction`, both counted from the group's beginning.
+    pub rows: Vec<u64>
+    /// Transactions whose signatures are wrong, and those that this program cannot read.
+    pub wrong: u64
+    pub unread: u64
+    /// Transactions that did not fit the rows, whole or in what they did. They are kept as they came.
+    pub whole: u64
+    /// Transactions that the entries name and the archive does not have (votes).
+    pub votes: u64
+    /// What went wrong while it was packed, or nothing.
+    pub fault: str
+}
+
+priv fn unpack_did(packed: [u8]) -> Option<Vec<u8>> {
+    if packed.is_empty() { return .Some([]) }
+    let out: Option<Vec<u8>> = try pack.zstd_decompress(packed, CAR_MOST_SECTION)
+    out
+}
+
+/// The smallest window that reaches over all of it.
+priv fn window_for(len: u64) -> u64 {
+    let w: u64 = 17
+    while w < 27 && (1u64 << w) < len { w += 1 }
+    w
+}
+
+pub fn pack_group(move job: GroupJob) -> GroupDone {
+    let taker = Taker.new()
+    take_group(job, mut taker)
+}
+
+/// Takes a group apart, packs it, opens it again and compares every transaction with what came in.
+pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
+    let g = GroupDone {
+        seq: job.seq, part: job.part, ends_part: job.ends_part, next_at: 0, frame: [], plain: 0, blocks: [], sigs: [], failed: [],
+        memos: [], keys: [], rows: [], wrong: 0, unread: 0, whole: 0, votes: 0, fault: "",
+    }
+    let sigs = std.bytes.Bytes.with_capacity(300_000)
+    let all: Vec<Option<OldDid>> = []
+    let late: Vec<(codec.Key, u64)> = []
+    let n: u64 = 0
+    for b in job.blocks {
+        g.next_at = b.next_at
+        let votes = if b.named > b.txs.len() { b.named - b.txs.len() } else { 0 }
+        g.votes += votes
+        g.blocks.push(BlockRow { slot: b.slot, parent: b.parent, time: b.time, height: b.height, blockhash: b.blockhash, txs: b.txs.len() })
+        let rewards = unpack_did(b.rewards.view_of()) ?? []
+        taker.begin_block(votes, b.txs.len(), rewards.view_of())
+        for t in b.txs {
+            let raw = t.raw.view_of()
+            let did = match unpack_did(t.did.view_of()) {
+                .Some(d) => d,
+                .None => { g.unread += 1; [] },
+            }
+            let checked: Option<codec.ParsedTx> = try send.verify_tx_signatures(raw)
+            let tx: Option<codec.ParsedTx> = if checked is .Some(_) { move checked } else {
+                let plain: Option<codec.ParsedTx> = try codec.parse_transaction(raw)
+                if plain is .Some(_) { g.wrong += 1 } else { g.unread += 1 }
+                move plain
+            }
+            let told = OldDid.read(did.view_of())
+            taker.take(t.place.to_u64(), raw, did.view_of(), told)
+            if tx is .Some(p) {
+                if p.signatures.is_empty() { sigs.push_bytes([0u8; 64]) } else { sigs.push_bytes(p.signatures[0].bytes) }
+                if told.err_json() is .Some(e) { g.failed.push((n, e)) }
+                if history.extract_memos(raw) is .Some(m) { g.memos.push((n, m)) }
+                for k in p.account_keys { late.push((k, n)) }
+                for k in told.loaded_writable { late.push((k, n)) }
+                for k in told.loaded_readonly { late.push((k, n)) }
+            } else {
+                sigs.push_bytes([0u8; 64])
+            }
+            all.push(if did.is_empty() { .None } else { .Some(move told) })
+            n += 1
+        }
+    }
+    for r in late { g.rows.push((taker.late_key(r.0) << 32) | r.1) }
+    g.keys = taker.keys.clone()
+    g.sigs = sigs.into_vec()
+    g.whole = taker.whole + taker.whole_did
+    let plain = taker.join()
+    g.plain = plain.len()
+    let small: Vec<u8> = Vec.with_capacity_u8(plain.len() / 3)
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: window_for(plain.len()), checksum: true, content_size: .Some(plain.len()) })
+    enc.push(plain.view_of(), mut small)
+    let done: Option<()> = try enc.finish_reuse(mut small)
+    if done is .None { g.fault = "a group could not be packed"; return g }
+    g.frame = move small
+    g.fault = compare_group(job, g, all)
+    g
+}
+
+/// Opens what was packed and compares it with what came in. Gives what is not the same, or nothing.
+priv fn compare_group(job: GroupJob, g: GroupDone, all: [Option<OldDid>]) -> str {
+    let opened: Option<Vec<u8>> = try pack.zstd_decompress_with_window(g.frame.view_of(), g.plain + 1, 1u64 << 27)
+    let .Some(plain) = opened else { return "a packed group does not open" }
+    let b = plain.view_of()
+    let giver = Giver.new(b, g.keys.len())
+    let numbers = std.bytes.Bytes.with_capacity(g.keys.len() * 3)
+    let names = std.bytes.Bytes.with_capacity(g.keys.len() * 32)
+    for i in 0u64..g.keys.len() {
+        numbers.push_u16_le((i & 65_535).to_u16())
+        numbers.push_byte((i >> 16).to_u8())
+        names.push_bytes(g.keys[i].bytes)
+    }
+    let n: u64 = 0
+    for block in job.blocks {
+        let head = giver.begin_block(b)
+        if head.txs != block.txs.len() { return "block ${block.slot} came back with another number of transactions" }
+        for i in 0u64..head.txs {
+            let sig = g.sigs.view_of()[(n * 64)..(n * 64 + 64)]
+            let .Some(t) = giver.next(b, numbers.view_of(), names.view_of(), sig, true) else { return "transaction $i of block ${block.slot} did not come back" }
+            if t.place != block.txs[i].place.to_u64() || !std.bytes.eq(t.raw.view_of(), block.txs[i].raw.view_of()) {
+                return "transaction $i of block ${block.slot} came back changed"
+            }
+            if t.did != all[n] { return "what transaction $i of block ${block.slot} did came back changed" }
+            n += 1
+        }
+    }
+    if giver.broken { "a packed group is broken" } else { "" }
+}
+
+/// A block as it comes out of a group.
+pub struct OpenBlock { pub votes: u64, pub rewards: Vec<u8>, pub txs: Vec<OpenTx> }
+
+/// Takes a block out of its unpacked group: `block` counts from the group's first. `sigs` has the first signatures of the whole group.
+/// `only` takes a single transaction of it, in the order in which they stand.
+pub fn open_block(plain: [u8], numbers: [u8], names: [u8], sigs: [u8], block: u64, only: Option<u64>) -> OpenBlock fails { OldError } {
+    let giver = Giver.new(plain, numbers.len() / 3)
+    let n: u64 = 0
+    for at in 0u64..(block + 1) {
+        let head = giver.begin_block(plain)
+        let out = OpenBlock { votes: head.votes, rewards: head.rewards.clone(), txs: [] }
+        for i in 0u64..head.txs {
+            if giver.broken || n * 64 + 64 > sigs.len() { fail OldError.Torn { what: "a group does not open as it was packed" } }
+            let want = at == block && (match only { .Some(w) => w == i, .None => true })
+            if giver.next(plain, numbers, names, sigs[(n * 64)..(n * 64 + 64)], want) is .Some(t) { out.txs.push(OpenTx { place: t.place, raw: t.raw.clone(), did: t.did }) }
+            n += 1
+            if want && only is .Some(_) { break }
+        }
+        if giver.broken { fail OldError.Torn { what: "a group does not open as it was packed" } }
+        if at == block { return out }
+    }
+    fail OldError.Torn { what: "a group has no such block" }
+}

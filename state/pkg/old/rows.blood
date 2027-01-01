@@ -1,0 +1,613 @@
+// A group is taken apart before it is packed: like stands beside like, and what can be told from what stood before is not written again.
+// `Taker` takes transactions apart, `Giver` puts them together. Both walk the same way and remember the same things.
+namespace old
+
+priv const R_SHAPE: u64 = 0 // counts and flags
+priv const R_KEYS: u64 = 1 // which addresses
+priv const R_RECENT: u64 = 2 // which recent blockhash
+priv const R_CALLS: u64 = 3 // the instructions: program, accounts, length
+priv const R_DATA: u64 = 4 // their data
+priv const R_INNER: u64 = 5 // what programs called
+priv const R_INNER_DATA: u64 = 6
+priv const R_SOL: u64 = 7 // how the SOL of each address changed, a byte for each
+priv const R_SOL_NUMBERS: u64 = 8
+priv const R_COINS: u64 = 9 // whose coins changed
+priv const R_COIN_CODES: u64 = 10
+priv const R_COIN_KEYS: u64 = 11
+priv const R_COIN_NUMBERS: u64 = 12
+priv const R_LINES: u64 = 13 // the kinds of the lines in the log
+priv const R_WORDS: u64 = 14 // texts that were not there before
+priv const R_EVENTS: u64 = 15 // what programs wrote into the log as bytes
+priv const R_NUMBERS: u64 = 16 // fee, units, cost
+priv const R_USED: u64 = 17 // units in the log
+priv const R_ERRORS: u64 = 18
+priv const R_SIGS: u64 = 19 // all signatures but the first
+priv const R_WHOLE: u64 = 20 // what does not fit, as it came
+priv const ROWS: u64 = 21
+
+priv const NO_NUMBER: u64 = 0xffff_ffff_ffff_ffff
+/// Differences of numbers below it always fit.
+priv const MOST_NUMBER: u64 = 0x3fff_ffff_ffff_ffff
+
+priv const DID_UNKNOWN: u64 = 1
+priv const DID_WHOLE: u64 = 2
+priv const DID_ERROR: u64 = 4
+priv const DID_CALLS: u64 = 8
+priv const DID_LOGS: u64 = 16
+priv const DID_RETURNED: u64 = 32
+priv const DID_UNITS: u64 = 64
+priv const DID_COST: u64 = 128
+
+priv const L_INVOKE: u8 = 1
+priv const L_SUCCESS: u8 = 2
+priv const L_USED: u8 = 3
+priv const L_LOG: u8 = 4 // and 5 if the text is new
+priv const L_DATA: u8 = 6
+priv const L_RAY: u8 = 7
+priv const L_RETURN: u8 = 8
+priv const L_FAILED: u8 = 9 // and 10
+priv const L_TEXT: u8 = 11 // and 12
+
+@derive(Copy)
+priv struct CoinSeen { mint: u64, owner: u64, program: u64, decimals: u64, amount: u64, known: bool }
+
+priv fn no_coin() -> CoinSeen { CoinSeen { mint: 0, owner: 0, program: 0, decimals: 0, amount: 0, known: false } }
+
+@derive(Copy)
+priv struct CallSpan { program: u8, accounts_at: u64, accounts: u64, data_at: u64, data: u64 }
+@derive(Copy)
+priv struct TableSpan { key_at: u64, w_at: u64, w: u64, r_at: u64, r: u64 }
+
+/// Where the parts of a transaction stand in its bytes. Form 1 has no version, 2 is version 0, 3 is version 1.
+priv struct TxShape {
+    form: u64
+    sigs_at: u64
+    sigs: u64
+    head_at: u64
+    keys_at: u64
+    keys: u64
+    recent_at: u64
+    mask: u64
+    settings_at: u64
+    settings: u64
+    calls: Vec<CallSpan>
+    tables: Vec<TableSpan>
+}
+
+/// A short number as Solana writes it, only in its shortest form.
+priv fn short_at(b: [u8], mut p: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0u64..3 {
+        if p >= b.len() { return .None }
+        let c = b[p].to_u64()
+        p += 1
+        n = n | ((c & 127) << (7 * i))
+        if c < 128 { return if (c == 0 && i > 0) || n > 65_535 { .None } else { .Some(n) } }
+    }
+    .None
+}
+
+priv fn put_short(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 { out.push_byte(((n & 127) | 128).to_u8()); n = n >> 7 }
+    out.push_byte(n.to_u8())
+}
+
+priv fn span(b: [u8], mut p: u64, n: u64) -> Option<u64> {
+    if p > b.len() || n > b.len() - p { return .None }
+    let at = p
+    p += n
+    .Some(at)
+}
+
+priv fn empty_shape() -> TxShape {
+    TxShape { form: 1, sigs_at: 0, sigs: 0, head_at: 0, keys_at: 0, keys: 0, recent_at: 0, mask: 0, settings_at: 0, settings: 0, calls: [], tables: [] }
+}
+
+/// `.None` if the bytes are no transaction in its one right form.
+priv fn tx_shape(b: [u8]) -> Option<TxShape> {
+    if b.is_empty() { return .None }
+    let s = empty_shape()
+    let p: u64 = 0
+    if b[0] == 0x81u8 {
+        if b.len() < 42 { return .None }
+        s.form = 3
+        s.head_at = 1
+        s.mask = std.bytes.load_u32_le(b, 4).to_u64()
+        s.recent_at = 8
+        s.sigs = b[1].to_u64()
+        let n = b[40].to_u64()
+        s.keys = b[41].to_u64()
+        p = 42
+        let .Some(keys_at) = span(b, mut p, s.keys * 32) else { return .None }
+        s.keys_at = keys_at
+        if s.mask > 31 { return .None }
+        if (s.mask & 1) != 0 { s.settings += 8 }
+        for i in 2u64..5 { if ((s.mask >> i) & 1) != 0 { s.settings += 4 } }
+        let .Some(settings_at) = span(b, mut p, s.settings) else { return .None }
+        s.settings_at = settings_at
+        let .Some(heads) = span(b, mut p, n * 4) else { return .None }
+        for i in 0u64..n {
+            let h = heads + i * 4
+            let accounts = b[h + 1].to_u64()
+            let data = std.bytes.load_u16_le(b, h + 2).to_u64()
+            let .Some(accounts_at) = span(b, mut p, accounts) else { return .None }
+            let .Some(data_at) = span(b, mut p, data) else { return .None }
+            s.calls.push(CallSpan { program: b[h], accounts_at, accounts, data_at, data })
+        }
+        let .Some(sigs_at) = span(b, mut p, s.sigs * 64) else { return .None }
+        s.sigs_at = sigs_at
+        return if p == b.len() && s.sigs > 0 { .Some(move s) } else { .None }
+    }
+    let .Some(sigs) = short_at(b, mut p) else { return .None }
+    let .Some(sigs_at) = span(b, mut p, sigs * 64) else { return .None }
+    s.sigs = sigs
+    s.sigs_at = sigs_at
+    if p >= b.len() || sigs == 0 { return .None }
+    if b[p] >= 128u8 {
+        if b[p] != 128u8 { return .None }
+        s.form = 2
+        p += 1
+    }
+    let .Some(head_at) = span(b, mut p, 3) else { return .None }
+    if b[head_at].to_u64() != sigs { return .None }
+    s.head_at = head_at
+    let .Some(keys) = short_at(b, mut p) else { return .None }
+    let .Some(keys_at) = span(b, mut p, keys * 32) else { return .None }
+    let .Some(recent_at) = span(b, mut p, 32) else { return .None }
+    let .Some(n) = short_at(b, mut p) else { return .None }
+    s.keys = keys
+    s.keys_at = keys_at
+    s.recent_at = recent_at
+    for _ in 0u64..n {
+        let .Some(program) = span(b, mut p, 1) else { return .None }
+        let .Some(accounts) = short_at(b, mut p) else { return .None }
+        let .Some(accounts_at) = span(b, mut p, accounts) else { return .None }
+        let .Some(data) = short_at(b, mut p) else { return .None }
+        let .Some(data_at) = span(b, mut p, data) else { return .None }
+        s.calls.push(CallSpan { program: b[program], accounts_at, accounts, data_at, data })
+    }
+    if s.form == 2 {
+        let .Some(tables) = short_at(b, mut p) else { return .None }
+        for _ in 0u64..tables {
+            let .Some(key_at) = span(b, mut p, 32) else { return .None }
+            let .Some(w) = short_at(b, mut p) else { return .None }
+            let .Some(w_at) = span(b, mut p, w) else { return .None }
+            let .Some(r) = short_at(b, mut p) else { return .None }
+            let .Some(r_at) = span(b, mut p, r) else { return .None }
+            s.tables.push(TableSpan { key_at, w_at, w, r_at, r })
+        }
+    }
+    if p == b.len() { .Some(move s) } else { .None }
+}
+
+priv fn key_at(b: [u8], at: u64) -> codec.Key {
+    let k: Option<codec.Key> = try codec.Key.from_slice(b, at)
+    k ?? codec.Key.zero()
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 { out.push_byte(((n & 127) | 128).to_u8()); n = n >> 7 }
+    out.push_byte(n.to_u8())
+}
+
+/// A difference with its sign, small ones in few bytes. Both numbers are below `MOST_NUMBER`.
+priv fn put_change(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    put_varint(mut out, if to >= from { (to - from) * 2 } else { (from - to) * 2 - 1 })
+}
+
+priv fn changed(from: u64, change: u64) -> u64 {
+    if (change & 1) == 0 { from.saturating_add(change / 2) } else { from.saturating_sub(change / 2 + 1) }
+}
+
+/// Two bytes, six for the few numbers that do not fit into them.
+priv fn put_small(mut out: std.bytes.Bytes, n: u64) {
+    if n < 65_535 { out.push_u16_le(n.to_u16()) } else { out.push_u16_le(65_535u16); out.push_u32_le(n.to_u32()) }
+}
+
+/// A number in a text, only as this program would write it.
+priv fn number_at(l: [u8], mut p: u64) -> Option<u64> {
+    let from = p
+    let n: u64 = 0
+    while p < l.len() && l[p] >= '0' && l[p] <= '9' {
+        if p - from >= 18 { return .None }
+        n = n * 10 + (l[p] - '0').to_u64()
+        p += 1
+    }
+    if p == from || (l[from] == '0' && p - from > 1) { .None } else { .Some(n) }
+}
+
+priv fn word_at(l: [u8], mut p: u64, word: str) -> bool {
+    if p + word.len() > l.len() { return false }
+    for i in 0u64..word.len() { if l[p + i] != word.byte(i) { return false } }
+    p += word.len()
+    true
+}
+
+/// The bytes of a base64 text, only if the text is how these bytes are always written.
+priv fn base64_of(text: [u8]) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() % 4 != 0 { return .None }
+    let s: Option<str> = try std.bytes.to_str(text)
+    let .Some(t) = s else { return .None }
+    let raw: Option<Vec<u8>> = try codec.base64_decode_strict(t)
+    let .Some(bytes) = raw else { return .None }
+    if codec.base64_encode(bytes.view_of()) == t { .Some(move bytes) } else { .None }
+}
+
+pub struct Taker {
+    rows: Vec<std.bytes.Bytes>
+    /// The addresses of the group, each once, in the order in which they come.
+    pub keys: Vec<codec.Key>
+    ids: Map<codec.Key, u64>
+    names: Map<str, u64>
+    texts: Map<str, u64>
+    text_count: u64
+    sol: Vec<u64>
+    coins: Vec<CoinSeen>
+    place: u64
+    /// Transactions that did not fit, and those of which only what they did does not fit.
+    pub whole: u64
+    pub whole_did: u64
+}
+
+pub fn Taker.new() -> Taker {
+    let rows: Vec<std.bytes.Bytes> = Vec.with_capacity(ROWS)
+    for _ in 0u64..ROWS { rows.push(std.bytes.Bytes.with_capacity(1_000_000)) }
+    Taker { rows: move rows, keys: [], ids: Map.new(), names: Map.new(), texts: Map.new(), text_count: 0, sol: [], coins: [], place: 0, whole: 0, whole_did: 0 }
+}
+
+priv fn Taker.put_key(mut t: Taker, row: u64, key: codec.Key) -> u64 {
+    match t.ids.get_cloned(key) {
+        .Some(id) => {
+            put_small(mut t.rows[row], id + 1)
+            id
+        },
+        .None => {
+            let id = t.keys.len()
+            t.ids.insert(key, id)
+            t.keys.push(key)
+            t.sol.push(NO_NUMBER)
+            t.coins.push(no_coin())
+            put_small(mut t.rows[row], 0)
+            id
+        },
+    }
+}
+
+/// An address that is given as text. It was looked at before: `is_name`.
+priv fn Taker.put_name(mut t: Taker, row: u64, name: str) -> u64 {
+    if t.names.get_cloned_str(name) is .Some(id) {
+        put_small(mut t.rows[row], id + 1)
+        return id
+    }
+    let key: Option<codec.Key> = try codec.key_from_base58(name)
+    let id = t.put_key(row, key ?? codec.Key.zero())
+    t.names.insert(name.clone(), id)
+    id
+}
+
+priv fn Taker.is_name(t: Taker, name: str) -> bool {
+    if t.names.get_cloned_str(name) is .Some(_) { return true }
+    let key: Option<codec.Key> = try codec.key_from_base58(name)
+    if key is .Some(k) { codec.key_to_base58(k) == name } else { false }
+}
+
+/// Begins a block of the group.
+pub fn Taker.begin_block(mut t: Taker, votes: u64, txs: u64, rewards: [u8]) {
+    t.place = 0
+    put_varint(mut t.rows[R_SHAPE], votes)
+    put_varint(mut t.rows[R_SHAPE], txs)
+    put_varint(mut t.rows[R_SHAPE], rewards.len())
+    t.rows[R_WHOLE].push_bytes(rewards)
+}
+
+/// Takes a transaction apart. Its first signature is kept elsewhere.
+pub fn Taker.take(mut t: Taker, place: u64, raw: [u8], did: [u8], told: OldDid) {
+    let shape = tx_shape(raw)
+    put_varint(mut t.rows[R_SHAPE], if place == t.place { 0 } else { place + 1 })
+    t.place = place + 1
+    let .Some(s) = shape else {
+        t.whole += 1
+        t.rows[R_SHAPE].push_byte(0u8)
+        put_varint(mut t.rows[R_SHAPE], raw.len())
+        t.rows[R_WHOLE].push_bytes(raw)
+        t.put_did(did, told, [], false)
+        return
+    }
+    t.rows[R_SHAPE].push_byte(s.form.to_u8())
+    t.rows[R_SHAPE].push_bytes(raw[s.head_at..(s.head_at + 3)])
+    put_varint(mut t.rows[R_SHAPE], s.keys)
+    put_varint(mut t.rows[R_SHAPE], s.calls.len())
+    if s.form == 2 { put_varint(mut t.rows[R_SHAPE], s.tables.len()) }
+    if s.form == 3 {
+        t.rows[R_SHAPE].push_byte(s.mask.to_u8())
+        t.rows[R_CALLS].push_bytes(raw[s.settings_at..(s.settings_at + s.settings)])
+    }
+    t.rows[R_SIGS].push_bytes(raw[(s.sigs_at + 64)..(s.sigs_at + s.sigs * 64)])
+    let full: Vec<u64> = Vec.with_capacity(s.keys + 16)
+    for i in 0u64..s.keys { full.push(t.put_key(R_KEYS, key_at(raw, s.keys_at + i * 32))) }
+    let _ = t.put_key(R_RECENT, key_at(raw, s.recent_at))
+    for c in s.calls {
+        t.rows[R_CALLS].push_byte(c.program)
+        put_varint(mut t.rows[R_CALLS], c.accounts)
+        put_varint(mut t.rows[R_CALLS], c.data)
+        t.rows[R_CALLS].push_bytes(raw[c.accounts_at..(c.accounts_at + c.accounts)])
+        t.rows[R_DATA].push_bytes(raw[c.data_at..(c.data_at + c.data)])
+    }
+    let w: u64 = 0
+    let r: u64 = 0
+    for c in s.tables {
+        let _ = t.put_key(R_KEYS, key_at(raw, c.key_at))
+        put_varint(mut t.rows[R_CALLS], c.w)
+        put_varint(mut t.rows[R_CALLS], c.r)
+        t.rows[R_CALLS].push_bytes(raw[c.w_at..(c.w_at + c.w)])
+        t.rows[R_CALLS].push_bytes(raw[c.r_at..(c.r_at + c.r)])
+        w += c.w
+        r += c.r
+    }
+    let fits = !did.is_empty() && told.loaded_writable.len() == w && told.loaded_readonly.len() == r && t.did_fits(s.keys + w + r, told)
+    if fits {
+        for k in told.loaded_writable { full.push(t.put_key(R_KEYS, k)) }
+        for k in told.loaded_readonly { full.push(t.put_key(R_KEYS, k)) }
+    }
+    t.put_did(did, told, full.view_of(), fits)
+}
+
+priv fn Taker.coins_fit(t: Taker, n: u64, coins: [OldCoin]) -> bool {
+    for c in coins {
+        let amount: Option<u64> = try std.num.parse_u64(c.amount)
+        let .Some(a) = amount else { return false }
+        if c.account >= n || c.account > 250 || c.decimals > 255 || codec.format_u64(a) != c.amount { return false }
+        if !t.is_name(c.mint) || !t.is_name(c.owner) || !t.is_name(c.program) { return false }
+    }
+    true
+}
+
+/// Whether the rows can hold all of it, so that nothing gets lost.
+priv fn Taker.did_fits(t: Taker, n: u64, d: OldDid) -> bool {
+    if d.sol_before.len() != n || d.sol_after.len() != n || d.fee > MOST_NUMBER { return false }
+    for x in d.sol_before { if x > MOST_NUMBER { return false } }
+    for x in d.sol_after { if x > MOST_NUMBER { return false } }
+    if !t.coins_fit(n, d.coins_before.view_of()) || !t.coins_fit(n, d.coins_after.view_of()) { return false }
+    if d.calls is .Some(groups) {
+        for g in groups {
+            if g.0 > 255 { return false }
+            for c in g.1 {
+                if c.program > 255 { return false }
+                if c.height is .Some(h) && h > 250 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn Taker.put_did(mut t: Taker, did: [u8], d: OldDid, full: [u64], fits: bool) {
+    if did.is_empty() {
+        put_varint(mut t.rows[R_SHAPE], DID_UNKNOWN)
+        return
+    }
+    if !fits {
+        t.whole_did += 1
+        put_varint(mut t.rows[R_SHAPE], DID_WHOLE)
+        put_varint(mut t.rows[R_SHAPE], did.len())
+        t.rows[R_WHOLE].push_bytes(did)
+        return
+    }
+    let flags: u64 = 0
+    if !d.err.is_empty() { flags = flags | DID_ERROR }
+    if d.calls is .Some(_) { flags = flags | DID_CALLS }
+    if d.logs is .Some(_) { flags = flags | DID_LOGS }
+    if d.returned is .Some(_) { flags = flags | DID_RETURNED }
+    if d.units is .Some(_) { flags = flags | DID_UNITS }
+    if d.cost is .Some(_) { flags = flags | DID_COST }
+    put_varint(mut t.rows[R_SHAPE], flags)
+    if !d.err.is_empty() {
+        put_varint(mut t.rows[R_ERRORS], d.err.len())
+        t.rows[R_ERRORS].push_bytes(d.err.view_of())
+    }
+    put_varint(mut t.rows[R_NUMBERS], d.fee)
+    if d.units is .Some(n) { put_varint(mut t.rows[R_NUMBERS], n) }
+    if d.cost is .Some(n) { put_varint(mut t.rows[R_NUMBERS], n) }
+    for i in 0u64..full.len() {
+        let id = full[i]
+        let before = d.sol_before[i]
+        let after = d.sol_after[i]
+        let last = t.sol[id]
+        let code: u64 = if last == before { 0 } else { 1 }
+        if last != before {
+            if last == NO_NUMBER { put_varint(mut t.rows[R_SOL_NUMBERS], before) } else { put_change(mut t.rows[R_SOL_NUMBERS], last, before) }
+        }
+        if after != before {
+            if before >= d.fee && after == before - d.fee { code += 4 } else {
+                code += 2
+                put_change(mut t.rows[R_SOL_NUMBERS], before, after)
+            }
+        }
+        t.rows[R_SOL].push_byte(code.to_u8())
+        t.sol[id] = after
+    }
+    put_varint(mut t.rows[R_SHAPE], d.coins_before.len())
+    put_varint(mut t.rows[R_SHAPE], d.coins_after.len())
+    for c in d.coins_before { t.put_coin(full, c, 255) }
+    for i in 0u64..d.coins_after.len() {
+        t.put_coin(full, d.coins_after[i], if i < d.coins_before.len() { d.coins_before[i].account } else { 255 })
+    }
+    if d.calls is .Some(groups) { t.put_calls(groups.view_of()) }
+    if d.logs is .Some(lines) { t.put_logs(lines.view_of()) }
+    if d.returned is .Some(r) {
+        let _ = t.put_key(R_KEYS, r.0)
+        put_varint(mut t.rows[R_SHAPE], r.1.len())
+        t.rows[R_EVENTS].push_bytes(r.1.view_of())
+    }
+}
+
+/// Code 0: as last time. 1: another amount. 2: an address of which nothing was known, or something else has changed. 3 more: another text.
+priv fn Taker.put_coin(mut t: Taker, full: [u64], c: OldCoin, expected: u64) {
+    t.rows[R_COINS].push_byte(if c.account == expected { 0u8 } else { (c.account + 1).to_u8() })
+    let told: Option<u64> = try std.num.parse_u64(c.amount)
+    let amount = told ?? 0
+    let id = full[c.account]
+    let seen = t.coins[id]
+    let same = seen.known && seen.decimals == c.decimals && t.names.get_cloned_str(c.mint) is .Some(m) && m == seen.mint
+        && t.names.get_cloned_str(c.owner) is .Some(o) && o == seen.owner && t.names.get_cloned_str(c.program) is .Some(p) && p == seen.program
+    let odd = !c.shown.is_empty() && c.shown != codec.format_ui_amount_string(amount, c.decimals.to_u8())
+    let more: u8 = if c.shown.is_empty() { 6u8 } else if odd { 3u8 } else { 0u8 }
+    if same && amount == seen.amount {
+        t.rows[R_COIN_CODES].push_byte(more)
+    } else if same && amount < MOST_NUMBER && seen.amount < MOST_NUMBER {
+        t.rows[R_COIN_CODES].push_byte(1u8 + more)
+        put_change(mut t.rows[R_COIN_NUMBERS], seen.amount, amount)
+        t.coins[id].amount = amount
+    } else {
+        t.rows[R_COIN_CODES].push_byte(2u8 + more)
+        t.rows[R_COIN_CODES].push_byte(c.decimals.to_u8())
+        let mint = t.put_name(R_COIN_KEYS, c.mint)
+        let owner = t.put_name(R_COIN_KEYS, c.owner)
+        let program = t.put_name(R_COIN_KEYS, c.program)
+        put_varint(mut t.rows[R_COIN_NUMBERS], amount)
+        t.coins[id] = CoinSeen { mint, owner, program, decimals: c.decimals, amount, known: true }
+    }
+    if odd {
+        put_varint(mut t.rows[R_WORDS], c.shown.len())
+        t.rows[R_WORDS].push_str(c.shown)
+    }
+}
+
+priv fn Taker.put_calls(mut t: Taker, groups: [(u64, Vec<OldCall>)]) {
+    put_varint(mut t.rows[R_INNER], groups.len())
+    for g in groups {
+        t.rows[R_INNER].push_byte(g.0.to_u8())
+        put_varint(mut t.rows[R_INNER], g.1.len())
+        for c in g.1 {
+            t.rows[R_INNER].push_byte(c.program.to_u8())
+            t.rows[R_INNER].push_byte(match c.height { .Some(h) => (h + 1).to_u8(), .None => 0u8 })
+            put_varint(mut t.rows[R_INNER], c.accounts.len())
+            put_varint(mut t.rows[R_INNER], c.data.len())
+            t.rows[R_INNER].push_bytes(c.accounts.view_of())
+            t.rows[R_INNER_DATA].push_bytes(c.data.view_of())
+        }
+    }
+}
+
+priv fn Taker.put_text(mut t: Taker, kind: u8, text: [u8]) {
+    if t.texts.lookup_bytes(text) is .Some(id) {
+        t.rows[R_LINES].push_byte(kind)
+        put_small(mut t.rows[R_LINES], id)
+        return
+    }
+    t.rows[R_LINES].push_byte(kind + 1u8)
+    put_varint(mut t.rows[R_WORDS], text.len())
+    t.rows[R_WORDS].push_bytes(text)
+    let s: Option<str> = try std.bytes.to_str(text)
+    if s is .Some(name) { t.texts.insert(name.clone(), t.text_count) }
+    t.text_count += 1
+}
+
+priv fn Taker.put_logs(mut t: Taker, lines: [str]) {
+    put_varint(mut t.rows[R_SHAPE], lines.len())
+    // The programs that are running: the address, and how many units were left when it began.
+    let stack: Vec<(u64, u64)> = []
+    let left: u64 = 0
+    for line in lines {
+        let text = std.bytes.of_str(line)
+        let l = text.view_of()
+        let p: u64 = 0
+        if !word_at(l, mut p, "Program ") { t.put_text(L_TEXT, l); continue }
+        let q = p
+        if word_at(l, mut q, "log: ") {
+            let r = q
+            if word_at(l, mut r, "ray_log: ") && base64_of(l[r..]) is .Some(bytes) {
+                t.rows[R_LINES].push_byte(L_RAY)
+                put_varint(mut t.rows[R_LINES], bytes.len())
+                t.rows[R_EVENTS].push_bytes(bytes.view_of())
+            } else { t.put_text(L_LOG, l[q..]) }
+            continue
+        }
+        if word_at(l, mut q, "data: ") {
+            if base64_of(l[q..]) is .Some(bytes) {
+                t.rows[R_LINES].push_byte(L_DATA)
+                put_varint(mut t.rows[R_LINES], bytes.len())
+                t.rows[R_EVENTS].push_bytes(bytes.view_of())
+            } else { t.put_text(L_TEXT, l) }
+            continue
+        }
+        let returns = word_at(l, mut q, "return: ")
+        let e = std.bytes.find_byte(l, q, l.len(), ' ')
+        let word: Option<str> = if e > q && e < l.len() { try std.bytes.to_str(l[q..e]) } else { .None }
+        let .Some(name) = word else { t.put_text(L_TEXT, l); continue }
+        let r = e + 1
+        if returns {
+            if t.is_name(name) && base64_of(l[r..]) is .Some(bytes) {
+                t.rows[R_LINES].push_byte(L_RETURN)
+                let _ = t.put_name(R_LINES, name)
+                put_varint(mut t.rows[R_LINES], bytes.len())
+                t.rows[R_EVENTS].push_bytes(bytes.view_of())
+            } else { t.put_text(L_TEXT, l) }
+            continue
+        }
+        if word_at(l, mut r, "invoke [") {
+            let depth = number_at(l, mut r)
+            if depth is .Some(d) && d == stack.len() + 1 && r + 1 == l.len() && l[r] == ']' && t.is_name(name) {
+                t.rows[R_LINES].push_byte(L_INVOKE)
+                stack.push((t.put_name(R_LINES, name), left))
+            } else { t.put_text(L_TEXT, l) }
+            continue
+        }
+        let running = if stack.is_empty() { false } else if t.names.get_cloned_str(name) is .Some(id) { stack[stack.len() - 1].0 == id } else { false }
+        if !running { t.put_text(L_TEXT, l); continue }
+        if word_at(l, mut r, "success") && r == l.len() {
+            t.rows[R_LINES].push_byte(L_SUCCESS)
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        r = e + 1
+        if word_at(l, mut r, "consumed ") {
+            let used = number_at(l, mut r)
+            let of = word_at(l, mut r, " of ")
+            let had: Option<u64> = if of { number_at(l, mut r) } else { .None }
+            if used is .Some(a) && had is .Some(b) && a <= b && word_at(l, mut r, " compute units") && r == l.len() {
+                t.rows[R_LINES].push_byte(L_USED)
+                put_change(mut t.rows[R_USED], stack[stack.len() - 1].1, b)
+                put_varint(mut t.rows[R_USED], a)
+                left = b - a
+            } else { t.put_text(L_TEXT, l) }
+            continue
+        }
+        r = e + 1
+        if word_at(l, mut r, "failed: ") {
+            t.put_text(L_FAILED, l[r..])
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        t.put_text(L_TEXT, l)
+    }
+}
+
+/// The number of an address, which gets one behind all others if it has none. Only after the last transaction.
+pub fn Taker.late_key(mut t: Taker, key: codec.Key) -> u64 {
+    if t.ids.get_cloned(key) is .Some(id) { return id }
+    let id = t.keys.len()
+    t.ids.insert(key, id)
+    t.keys.push(key)
+    id
+}
+
+/// How long each row is, and how long it is when it is packed alone.
+pub fn Taker.sizes(t: Taker) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in t.rows { let small: Option<Vec<u8>> = try pack.zstd_compress(r.view_of(), 3)
+        out.push((r.len(), match small { .Some(s) => s.len(), .None => 0 }))
+    }
+    out
+}
+
+/// All rows behind each other, their lengths in front.
+pub fn Taker.join(t: Taker) -> Vec<u8> {
+    let len: u64 = ROWS * 4
+    for r in t.rows { len += r.len() }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for r in t.rows { out.push_u32_le(r.len().to_u32()) }
+    for r in t.rows { out.push_bytes(r.view_of()) }
+    out.into_vec()
+}

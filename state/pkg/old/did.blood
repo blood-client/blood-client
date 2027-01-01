@@ -1,0 +1,248 @@
+// What a transaction did, as the archive keeps it: Solana's `TransactionStatusMeta`, a protobuf message.
+namespace old
+
+/// One field of a protobuf message: its number, its value if it is one, and where its bytes stand.
+priv struct PbField { no: u64, wire: u8, value: u64, from: u64, to: u64 }
+
+priv fn pb_varint(b: [u8], mut p: u64) -> Option<u64> {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while p < b.len() && shift < 70 {
+        let c = b[p].to_u64()
+        p += 1
+        if shift < 64 { n = n | ((c & 127) << shift) }
+        if c < 128 { return .Some(n) }
+        shift += 7
+    }
+    .None
+}
+
+/// The next field. `.None` at the end, or where the message makes no sense: then `p` does not stand at the end.
+priv fn pb_next(b: [u8], mut p: u64) -> Option<PbField> {
+    if p >= b.len() { return .None }
+    let .Some(key) = pb_varint(b, mut p) else { return .None }
+    let wire = (key & 7).to_u8()
+    let no = key >> 3
+    if wire == 0u8 {
+        let .Some(v) = pb_varint(b, mut p) else { return .None }
+        return .Some(PbField { no, wire, value: v, from: p, to: p })
+    }
+    let len: u64 = if wire == 1u8 { 8 } else if wire == 5u8 { 4 } else if wire == 2u8 {
+        let .Some(n) = pb_varint(b, mut p) else { return .None }
+        n
+    } else { return .None }
+    if len > b.len() - p { return .None }
+    let from = p
+    p += len
+    .Some(PbField { no, wire, value: 0, from, to: from + len })
+}
+
+@derive(Eq)
+pub struct OldCoin { pub account: u64, pub mint: str, pub owner: str, pub program: str, pub amount: str, pub decimals: u64, pub shown: str }
+@derive(Eq)
+pub struct OldCall { pub program: u64, pub accounts: Vec<u8>, pub data: Vec<u8>, pub height: Option<u64> }
+
+/// What a transaction did, field by field. What the archive does not say stays away.
+@derive(Eq)
+pub struct OldDid {
+    pub err: Vec<u8>
+    pub fee: u64
+    pub sol_before: Vec<u64>
+    pub sol_after: Vec<u64>
+    pub coins_before: Vec<OldCoin>
+    pub coins_after: Vec<OldCoin>
+    pub calls: Option<Vec<(u64, Vec<OldCall>)>>
+    pub logs: Option<Vec<str>>
+    pub loaded_writable: Vec<codec.Key>
+    pub loaded_readonly: Vec<codec.Key>
+    pub returned: Option<(codec.Key, Vec<u8>)>
+    pub units: Option<u64>
+    pub cost: Option<u64>
+}
+
+priv fn pb_text(raw: [u8]) -> str {
+    match try std.bytes.to_str(raw) {
+        .Ok(s) => s.clone(),
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(raw.len())
+            for b in raw { if b >= 0x20u8 && b < 0x7fu8 { out.push_byte(b) } else { out.push_byte('?') } }
+            std.bytes.Bytes.into_str(move out) ?? ""
+        },
+    }
+}
+
+priv fn pb_numbers(b: [u8], f: PbField, mut out: Vec<u64>) {
+    if f.wire == 0u8 { out.push(f.value); return }
+    let p = f.from
+    let part = b[..f.to]
+    while p < f.to {
+        let .Some(n) = pb_varint(part, mut p) else { return }
+        out.push(n)
+    }
+}
+
+priv fn read_coin(b: [u8]) -> OldCoin {
+    let c = OldCoin { account: 0, mint: "", owner: "", program: "", amount: "0", decimals: 0, shown: "" }
+    let p: u64 = 0
+    while pb_next(b, mut p) is .Some(f) {
+        if f.no == 1 { c.account = f.value }
+        else if f.no == 2 { c.mint = pb_text(b[f.from..f.to]) }
+        else if f.no == 4 { c.owner = pb_text(b[f.from..f.to]) }
+        else if f.no == 5 { c.program = pb_text(b[f.from..f.to]) }
+        else if f.no == 3 {
+            let u = b[f.from..f.to]
+            let q: u64 = 0
+            while pb_next(u, mut q) is .Some(g) {
+                if g.no == 2 { c.decimals = g.value }
+                else if g.no == 3 { c.amount = pb_text(u[g.from..g.to]) }
+                else if g.no == 4 { c.shown = pb_text(u[g.from..g.to]) }
+            }
+        }
+    }
+    c
+}
+
+priv fn read_calls(b: [u8]) -> (u64, Vec<OldCall>) {
+    let index: u64 = 0
+    let calls: Vec<OldCall> = []
+    let p: u64 = 0
+    while pb_next(b, mut p) is .Some(f) {
+        if f.no == 1 { index = f.value }
+        else if f.no == 2 {
+            let u = b[f.from..f.to]
+            let c = OldCall { program: 0, accounts: [], data: [], height: .None }
+            let q: u64 = 0
+            while pb_next(u, mut q) is .Some(g) {
+                if g.no == 1 { c.program = g.value }
+                else if g.no == 2 { c.accounts = u[g.from..g.to].to_vec() }
+                else if g.no == 3 { c.data = u[g.from..g.to].to_vec() }
+                else if g.no == 4 { c.height = .Some(g.value) }
+            }
+            calls.push(move c)
+        }
+    }
+    (index, move calls)
+}
+
+pub fn OldDid.read(b: [u8]) -> OldDid {
+    let d = OldDid {
+        err: [], fee: 0, sol_before: [], sol_after: [], coins_before: [], coins_after: [], calls: .None, logs: .None,
+        loaded_writable: [], loaded_readonly: [], returned: .None, units: .None, cost: .None,
+    }
+    let calls: Vec<(u64, Vec<OldCall>)> = []
+    let logs: Vec<str> = []
+    let has_calls = true
+    let has_logs = true
+    let p: u64 = 0
+    while pb_next(b, mut p) is .Some(f) {
+        let part = b[f.from..f.to]
+        if f.no == 1 {
+            let q: u64 = 0
+            while pb_next(part, mut q) is .Some(g) { if g.no == 1 { d.err = part[g.from..g.to].to_vec() } }
+        } else if f.no == 2 { d.fee = f.value }
+        else if f.no == 3 { pb_numbers(b, f, mut d.sol_before) }
+        else if f.no == 4 { pb_numbers(b, f, mut d.sol_after) }
+        else if f.no == 5 { calls.push(read_calls(part)) }
+        else if f.no == 6 { logs.push(pb_text(part)) }
+        else if f.no == 7 { d.coins_before.push(read_coin(part)) }
+        else if f.no == 8 { d.coins_after.push(read_coin(part)) }
+        else if f.no == 10 { has_calls = f.value == 0 }
+        else if f.no == 11 { has_logs = f.value == 0 }
+        else if f.no == 12 || f.no == 13 {
+            let key: Option<codec.Key> = try codec.Key.from_slice(part, 0)
+            if key is .Some(k) { if f.no == 12 { d.loaded_writable.push(k) } else { d.loaded_readonly.push(k) } }
+        } else if f.no == 14 {
+            let who: Option<codec.Key> = .None
+            let data: Vec<u8> = []
+            let q: u64 = 0
+            while pb_next(part, mut q) is .Some(g) {
+                if g.no == 1 { who = try codec.Key.from_slice(part, g.from) } else if g.no == 2 { data = part[g.from..g.to].to_vec() }
+            }
+            if who is .Some(k) { d.returned = .Some((k, move data)) }
+        } else if f.no == 16 { d.units = .Some(f.value) }
+        else if f.no == 17 { d.cost = .Some(f.value) }
+    }
+    if has_calls { d.calls = .Some(move calls) }
+    if has_logs { d.logs = .Some(move logs) }
+    d
+}
+
+priv fn coins_json(coins: [OldCoin]) -> str {
+    if coins.is_empty() { return "" }
+    let arr: Vec<codec.JsonValue> = []
+    for c in coins {
+        let amount: Option<u64> = try std.num.parse_u64(c.amount)
+        let shown: codec.JsonValue = .Null
+        if amount is .Some(n) && n > 0 && c.decimals <= 19 {
+            let div: u64 = 1
+            for _ in 0u64..c.decimals { div = div * 10 }
+            shown = .Float(n.to_f64() / div.to_f64())
+        }
+        let text = if c.shown.is_empty() { codec.format_ui_amount_string(amount ?? 0, c.decimals.to_u8()) } else { c.shown.clone() }
+        let fields: Vec<(str, codec.JsonValue)> = [("accountIndex", .Uint(c.account)), ("mint", .Str(c.mint.clone()))]
+        if !c.owner.is_empty() { fields.push(("owner", .Str(c.owner.clone()))) }
+        if !c.program.is_empty() { fields.push(("programId", .Str(c.program.clone()))) }
+        fields.push(("uiTokenAmount", .Object([
+            ("amount", .Str(c.amount.clone())),
+            ("decimals", .Uint(c.decimals)),
+            ("uiAmount", move shown),
+            ("uiAmountString", .Str(move text)),
+        ])))
+        arr.push(.Object(move fields))
+    }
+    codec.json_to_str(.Array(move arr))
+}
+
+/// The error as Solana's RPC says it, or nothing if it worked. An error that this program does not know is told as such.
+pub fn OldDid.err_json(d: OldDid) -> Option<str> {
+    if d.err.is_empty() { return .None }
+    let p: u64 = 0
+    let told: Option<str> = try bank.decode_transaction_error_json(d.err.view_of(), mut p)
+    .Some(told ?? "\"Unknown\"")
+}
+
+/// The form in which the database's own answers take it.
+pub fn OldDid.effect(d: OldDid) -> history.TxEffect {
+    let inner: Option<str> = .None
+    if d.calls is .Some(groups) {
+        let arr: Vec<codec.JsonValue> = []
+        for g in groups {
+            let ixs: Vec<codec.JsonValue> = []
+            for c in g.1 {
+                let accounts: Vec<codec.JsonValue> = []
+                for a in c.accounts { accounts.push(.Uint(a.to_u64())) }
+                let height: codec.JsonValue = match c.height { .Some(h) => .Uint(h), .None => .Null }
+                ixs.push(.Object([
+                    ("programIdIndex", .Uint(c.program)),
+                    ("accounts", .Array(move accounts)),
+                    ("data", .Str(codec.base58_encode(c.data.view_of()))),
+                    ("stackHeight", move height),
+                ]))
+            }
+            arr.push(.Object([("index", .Uint(g.0)), ("instructions", .Array(move ixs))]))
+        }
+        inner = .Some(codec.json_to_str(.Array(move arr)))
+    }
+    let returned: Option<str> = .None
+    if d.returned is .Some(r) {
+        returned = .Some(codec.json_to_str(.Object([
+            ("programId", .Str(codec.key_to_base58(r.0))),
+            ("data", .Array([.Str(codec.base64_encode(r.1.view_of())), .Str("base64")])),
+        ])))
+    }
+    let logs: Option<Vec<str>> = .None
+    if d.logs is .Some(lines) { logs = .Some(lines.clone()) }
+    history.TxEffect {
+        fee: d.fee,
+        err_json: d.err_json(),
+        pre_balances: d.sol_before.clone(),
+        post_balances: d.sol_after.clone(),
+        pre_token_balances_json: coins_json(d.coins_before.view_of()),
+        post_token_balances_json: coins_json(d.coins_after.view_of()),
+        log_messages: move logs,
+        inner_instructions_json: move inner,
+        compute_units: d.units,
+        return_data_json: move returned,
+        verified: true,
+    }
+}

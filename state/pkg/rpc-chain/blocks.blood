@@ -8,13 +8,13 @@ priv const SAMPLE_SECS: i64 = 60
 priv const SAMPLE_SLOTS: u64 = 16_384
 priv const BLOCK_DETAILS_ALLOWED: [str; 4] = ["full", "signatures", "accounts", "none"]
 
-priv struct BlockForm {
+struct BlockForm {
     commitment: CommitmentLevel
     details: str
     transactions: TxForm
 }
 
-priv fn BlockForm.read(params: codec.JsonValue) -> BlockForm fails { ChainRpcError } {
+fn BlockForm.read(params: codec.JsonValue) -> BlockForm fails { ChainRpcError } {
     let commitment = commitment_param(params, 1)?
     let config = json_at_cloned(params, 1)
     let details = word_param(

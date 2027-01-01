@@ -1,0 +1,389 @@
+// The way back: puts the transactions of a group together again, in the order in which they were taken apart.
+namespace old
+
+pub struct Giver {
+    at: Vec<u64>
+    end: Vec<u64>
+    sol: Vec<u64>
+    coins: Vec<CoinSeen>
+    texts: Vec<(u64, u64)>
+    seen: u64
+    place: u64
+    /// The rows say something that cannot be: nothing that came out of them counts.
+    pub broken: bool
+}
+
+/// One transaction as it comes out of a group. Of a few nobody knows what they did.
+pub struct OpenTx { pub place: u64, pub raw: Vec<u8>, pub did: Option<OldDid> }
+
+/// What stands before the transactions of a block.
+pub struct OpenHead { pub votes: u64, pub rewards: Vec<u8>, pub txs: u64 }
+
+/// An address of a group. `numbers` has three bytes for each of them, its place in `names`, where each has 32 bytes.
+priv fn name_at(numbers: [u8], names: [u8], id: u64) -> codec.Key {
+    let p = id * 3
+    if p + 3 > numbers.len() { return codec.Key.zero() }
+    let at = (std.bytes.load_u16_le(numbers, p).to_u64() | (numbers[p + 2].to_u64() << 16)) * 32
+    if at + 32 > names.len() { return codec.Key.zero() }
+    key_at(names, at)
+}
+
+pub fn Giver.new(plain: [u8], keys: u64) -> Giver {
+    let g = Giver { at: [], end: [], sol: Vec.filled(keys + 1, NO_NUMBER), coins: Vec.filled(keys + 1, no_coin()), texts: [], seen: 0, place: 0, broken: false }
+    let p = ROWS * 4
+    if plain.len() < p { g.broken = true }
+    for i in 0u64..ROWS {
+        let len: u64 = if g.broken { 0 } else { std.bytes.load_u32_le(plain, i * 4).to_u64() }
+        g.at.push(p)
+        if len > plain.len() - std.num.min(p, plain.len()) { g.broken = true; g.end.push(p); continue }
+        p += len
+        g.end.push(p)
+    }
+    g
+}
+
+priv fn Giver.byte(mut g: Giver, b: [u8], row: u64) -> u64 {
+    let p = g.at[row]
+    if p >= g.end[row] { g.broken = true; return 0 }
+    g.at[row] = p + 1
+    b[p].to_u64()
+}
+
+priv fn Giver.varint(mut g: Giver, b: [u8], row: u64) -> u64 {
+    let p = g.at[row]
+    let end = g.end[row]
+    let n: u64 = 0
+    let shift: u64 = 0
+    while p < end && shift < 64 {
+        let c = b[p].to_u64()
+        p += 1
+        n = n | ((c & 127) << shift)
+        if c < 128 { g.at[row] = p; return n }
+        shift += 7
+    }
+    g.broken = true
+    0
+}
+
+priv fn Giver.small(mut g: Giver, b: [u8], row: u64) -> u64 {
+    let p = g.at[row]
+    if p + 2 > g.end[row] { g.broken = true; return 0 }
+    let n = std.bytes.load_u16_le(b, p).to_u64()
+    if n < 65_535 { g.at[row] = p + 2; return n }
+    if p + 6 > g.end[row] { g.broken = true; return 0 }
+    g.at[row] = p + 6
+    std.bytes.load_u32_le(b, p + 2).to_u64()
+}
+
+/// The number of an address in the group's list.
+priv fn Giver.key(mut g: Giver, b: [u8], row: u64) -> u64 {
+    let n = g.small(b, row)
+    let id = if n == 0 { g.seen } else { n - 1 }
+    if n == 0 { g.seen += 1 }
+    if id + 1 >= g.sol.len() { g.broken = true; return 0 }
+    id
+}
+
+/// Where the next `n` bytes of a row begin. If there are not so many, the rows are broken and it is an empty piece.
+priv fn Giver.piece(mut g: Giver, row: u64, n: u64) -> (u64, u64) {
+    let p = g.at[row]
+    if n > g.end[row] - p { g.broken = true; return (p, p) }
+    g.at[row] = p + n
+    (p, p + n)
+}
+
+pub fn Giver.begin_block(mut g: Giver, b: [u8]) -> OpenHead {
+    g.place = 0
+    let votes = g.varint(b, R_SHAPE)
+    let txs = g.varint(b, R_SHAPE)
+    let len = g.varint(b, R_SHAPE)
+    let (from, to) = g.piece(R_WHOLE, len)
+    OpenHead { votes, rewards: b[from..to].to_vec(), txs }
+}
+
+/// The next transaction. If it is not wanted, this only goes past it and remembers what the later ones need.
+pub fn Giver.next(mut g: Giver, b: [u8], numbers: [u8], names: [u8], sig: [u8], want: bool) -> Option<OpenTx> {
+    let p = g.varint(b, R_SHAPE)
+    let place = if p == 0 { g.place } else { p - 1 }
+    g.place = place + 1
+    let form = g.byte(b, R_SHAPE)
+    let out = std.bytes.Bytes.with_capacity(if want { 1_400 } else { 0 })
+    if form == 0 {
+        let len = g.varint(b, R_SHAPE)
+        let (from, to) = g.piece(R_WHOLE, len)
+        if want { out.push_bytes(b[from..to]) }
+        let did = g.did(b, numbers, names, [], 0, 0, want)
+        return if want { .Some(OpenTx { place, raw: out.into_vec(), did: move did }) } else { .None }
+    }
+    let (head, _) = g.piece(R_SHAPE, 3)
+    let count = g.varint(b, R_SHAPE)
+    let calls = g.varint(b, R_SHAPE)
+    let tables = if form == 2 { g.varint(b, R_SHAPE) } else { 0 }
+    let mask = if form == 3 { g.byte(b, R_SHAPE) } else { 0 }
+    if g.broken || count > 256 || calls > 65_535 || tables > 256 || form > 3 || sig.len() != 64 { g.broken = true; return .None }
+    let settings: u64 = if (mask & 1) != 0 { 8 } else { 0 }
+    for i in 2u64..5 { if ((mask >> i) & 1) != 0 { settings += 4 } }
+    let (set_from, set_to) = g.piece(R_CALLS, settings)
+    let sigs = b[head].to_u64()
+    if sigs == 0 { g.broken = true; return .None }
+    let (sig_from, sig_to) = g.piece(R_SIGS, (sigs - 1) * 64)
+    let full: Vec<u64> = Vec.with_capacity(count + 16)
+    for _ in 0u64..count { full.push(g.key(b, R_KEYS)) }
+    let recent = g.key(b, R_RECENT)
+    if want {
+        if form == 3 {
+            out.push_byte(0x81u8)
+            out.push_bytes(b[head..(head + 3)])
+            out.push_u32_le(mask.to_u32())
+            out.push_bytes(name_at(numbers, names, recent).bytes)
+            out.push_byte(calls.to_u8())
+            out.push_byte(count.to_u8())
+        } else {
+            put_short(mut out, sigs)
+            out.push_bytes(sig)
+            out.push_bytes(b[sig_from..sig_to])
+            if form == 2 { out.push_byte(128u8) }
+            out.push_bytes(b[head..(head + 3)])
+            put_short(mut out, count)
+        }
+        for k in full { out.push_bytes(name_at(numbers, names, k).bytes) }
+        if form == 3 { out.push_bytes(b[set_from..set_to]) } else {
+            out.push_bytes(name_at(numbers, names, recent).bytes)
+            put_short(mut out, calls)
+        }
+    }
+    let bodies = std.bytes.Bytes.new()
+    for _ in 0u64..calls {
+        let program = g.byte(b, R_CALLS)
+        let accounts = g.varint(b, R_CALLS)
+        let data = g.varint(b, R_CALLS)
+        let (a_from, a_to) = g.piece(R_CALLS, accounts)
+        let (d_from, d_to) = g.piece(R_DATA, data)
+        if !want { continue }
+        out.push_byte(program.to_u8())
+        if form == 3 {
+            out.push_byte((accounts & 255).to_u8())
+            out.push_u16_le((data & 65_535).to_u16())
+            bodies.push_bytes(b[a_from..a_to])
+            bodies.push_bytes(b[d_from..d_to])
+        } else {
+            put_short(mut out, accounts)
+            out.push_bytes(b[a_from..a_to])
+            put_short(mut out, data)
+            out.push_bytes(b[d_from..d_to])
+        }
+    }
+    if want && form == 3 {
+        out.push_bytes(bodies.view_of())
+        out.push_bytes(sig)
+        out.push_bytes(b[sig_from..sig_to])
+    }
+    if want && form == 2 { put_short(mut out, tables) }
+    let all_w: u64 = 0
+    let all_r: u64 = 0
+    for _ in 0u64..tables {
+        let table = g.key(b, R_KEYS)
+        let w = g.varint(b, R_CALLS)
+        let r = g.varint(b, R_CALLS)
+        let (w_from, w_to) = g.piece(R_CALLS, w)
+        let (r_from, r_to) = g.piece(R_CALLS, r)
+        if g.broken { return .None }
+        all_w += w
+        all_r += r
+        if want {
+            out.push_bytes(name_at(numbers, names, table).bytes)
+            put_short(mut out, w)
+            out.push_bytes(b[w_from..w_to])
+            put_short(mut out, r)
+            out.push_bytes(b[r_from..r_to])
+        }
+    }
+    let did = g.did(b, numbers, names, full, all_w, all_r, want)
+    if g.broken || !want { return .None }
+    .Some(OpenTx { place, raw: out.into_vec(), did: move did })
+}
+
+priv fn empty_did() -> OldDid {
+    OldDid {
+        err: [], fee: 0, sol_before: [], sol_after: [], coins_before: [], coins_after: [], calls: .None, logs: .None,
+        loaded_writable: [], loaded_readonly: [], returned: .None, units: .None, cost: .None,
+    }
+}
+
+priv fn Giver.did(mut g: Giver, b: [u8], numbers: [u8], names: [u8], move full: Vec<u64>, w: u64, r: u64, want: bool) -> Option<OldDid> {
+    let flags = g.varint(b, R_SHAPE)
+    if flags == DID_UNKNOWN || g.broken { return .None }
+    if flags == DID_WHOLE {
+        let len = g.varint(b, R_SHAPE)
+        let (from, to) = g.piece(R_WHOLE, len)
+        return if want { .Some(OldDid.read(b[from..to])) } else { .None }
+    }
+    let d = empty_did()
+    for i in 0u64..(w + r) {
+        let id = g.key(b, R_KEYS)
+        full.push(id)
+        if want && !g.broken { if i < w { d.loaded_writable.push(name_at(numbers, names, id)) } else { d.loaded_readonly.push(name_at(numbers, names, id)) } }
+    }
+    if (flags & DID_ERROR) != 0 {
+        let len = g.varint(b, R_ERRORS)
+        let (from, to) = g.piece(R_ERRORS, len)
+        if want { d.err = b[from..to].to_vec() }
+    }
+    d.fee = g.varint(b, R_NUMBERS)
+    if (flags & DID_UNITS) != 0 { d.units = .Some(g.varint(b, R_NUMBERS)) }
+    if (flags & DID_COST) != 0 { d.cost = .Some(g.varint(b, R_NUMBERS)) }
+    for i in 0u64..full.len() {
+        let id = full[i]
+        let code = g.byte(b, R_SOL)
+        let before = g.sol[id]
+        if (code & 1) != 0 {
+            let n = g.varint(b, R_SOL_NUMBERS)
+            before = if before == NO_NUMBER { n } else { changed(before, n) }
+        }
+        let after = if (code & 6) == 4 { before.saturating_sub(d.fee) } else if (code & 6) == 2 { changed(before, g.varint(b, R_SOL_NUMBERS)) } else { before }
+        g.sol[id] = after
+        if want { d.sol_before.push(before); d.sol_after.push(after) }
+    }
+    let coins_before = g.varint(b, R_SHAPE)
+    let coins_after = g.varint(b, R_SHAPE)
+    if g.broken { return .None }
+    let accounts: Vec<u64> = []
+    for _ in 0u64..coins_before {
+        let (account, coin) = g.coin(b, numbers, names, full.view_of(), 255, want)
+        accounts.push(account)
+        if coin is .Some(c) { d.coins_before.push(c.clone()) }
+        if g.broken { return .None }
+    }
+    for i in 0u64..coins_after {
+        let (_, coin) = g.coin(b, numbers, names, full.view_of(), if i < accounts.len() { accounts[i] } else { 255 }, want)
+        if coin is .Some(c) { d.coins_after.push(c.clone()) }
+        if g.broken { return .None }
+    }
+    if (flags & DID_CALLS) != 0 {
+        let groups: Vec<(u64, Vec<OldCall>)> = []
+        let n = g.varint(b, R_INNER)
+        for _ in 0u64..n {
+            let index = g.byte(b, R_INNER)
+            let count = g.varint(b, R_INNER)
+            let calls: Vec<OldCall> = []
+            for _ in 0u64..count {
+                let program = g.byte(b, R_INNER)
+                let height = g.byte(b, R_INNER)
+                let accounts_len = g.varint(b, R_INNER)
+                let data_len = g.varint(b, R_INNER)
+                let (a_from, a_to) = g.piece(R_INNER, accounts_len)
+                let (d_from, d_to) = g.piece(R_INNER_DATA, data_len)
+                if g.broken { return .None }
+                if want {
+                    calls.push(OldCall {
+                        program, accounts: b[a_from..a_to].to_vec(), data: b[d_from..d_to].to_vec(), height: if height == 0 { .None } else { .Some(height - 1) },
+                    })
+                }
+            }
+            if want { groups.push((index, move calls)) }
+        }
+        d.calls = .Some(move groups)
+    }
+    if (flags & DID_LOGS) != 0 { d.logs = .Some(g.logs(b, numbers, names, want)) }
+    if (flags & DID_RETURNED) != 0 {
+        let id = g.key(b, R_KEYS)
+        let len = g.varint(b, R_SHAPE)
+        let (from, to) = g.piece(R_EVENTS, len)
+        if want && !g.broken { d.returned = .Some((name_at(numbers, names, id), b[from..to].to_vec())) }
+    }
+    if want && !g.broken { .Some(move d) } else { .None }
+}
+
+priv fn Giver.coin(mut g: Giver, b: [u8], numbers: [u8], names: [u8], full: [u64], expected: u64, want: bool) -> (u64, Option<OldCoin>) {
+    let a = g.byte(b, R_COINS)
+    let account = if a == 0 { expected } else { a - 1 }
+    let code = g.byte(b, R_COIN_CODES)
+    if account >= full.len() || code > 8 { g.broken = true; return (0, .None) }
+    let id = full[account]
+    let c = g.coins[id]
+    if code % 3 == 1 { c.amount = changed(c.amount, g.varint(b, R_COIN_NUMBERS)) }
+    if code % 3 == 2 {
+        let decimals = g.byte(b, R_COIN_CODES)
+        let mint = g.key(b, R_COIN_KEYS)
+        let owner = g.key(b, R_COIN_KEYS)
+        let program = g.key(b, R_COIN_KEYS)
+        c = CoinSeen { mint, owner, program, decimals, amount: g.varint(b, R_COIN_NUMBERS), known: true }
+    }
+    g.coins[id] = c
+    let text: (u64, u64) = (0, 0)
+    if code / 3 == 1 {
+        let len = g.varint(b, R_WORDS)
+        text = g.piece(R_WORDS, len)
+    }
+    if !want || g.broken { return (account, .None) }
+    let shown = if code / 3 == 2 { "" } else if code / 3 == 1 { pb_text(b[text.0..text.1]) } else { codec.format_ui_amount_string(c.amount, c.decimals.to_u8()) }
+    (account, .Some(OldCoin {
+        account, mint: codec.key_to_base58(name_at(numbers, names, c.mint)), owner: codec.key_to_base58(name_at(numbers, names, c.owner)), program: codec.key_to_base58(name_at(numbers, names, c.program)),
+        amount: codec.format_u64(c.amount), decimals: c.decimals, shown: move shown,
+    }))
+}
+
+/// A text of the log: one that was there before, or the next new one.
+priv fn Giver.text(mut g: Giver, b: [u8], is_new: bool) -> (u64, u64) {
+    if is_new {
+        let len = g.varint(b, R_WORDS)
+        let t = g.piece(R_WORDS, len)
+        g.texts.push(t)
+        return t
+    }
+    let id = g.small(b, R_LINES)
+    if id >= g.texts.len() { g.broken = true; return (0, 0) }
+    g.texts[id]
+}
+
+priv fn Giver.logs(mut g: Giver, b: [u8], numbers: [u8], names: [u8], want: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let count = g.varint(b, R_SHAPE)
+    let stack: Vec<(u64, u64)> = []
+    let left: u64 = 0
+    for _ in 0u64..count {
+        let kind = g.byte(b, R_LINES).to_u8()
+        let out = std.bytes.Bytes.with_capacity(if want { 128 } else { 0 })
+        if kind == L_INVOKE {
+            let id = g.key(b, R_LINES)
+            stack.push((id, left))
+            if want && !g.broken {
+                out.push_str("Program "); out.push_str(codec.key_to_base58(name_at(numbers, names, id))); out.push_str(" invoke ["); out.push_u64(stack.len()); out.push_str("]")
+            }
+        } else if kind == L_SUCCESS || kind == L_USED || kind == L_FAILED || kind == L_FAILED + 1u8 {
+            if stack.is_empty() { g.broken = true; return lines }
+            let (id, had) = stack[stack.len() - 1]
+            if want && !g.broken { out.push_str("Program "); out.push_str(codec.key_to_base58(name_at(numbers, names, id))) }
+            if kind == L_USED {
+                let of = changed(had, g.varint(b, R_USED))
+                let used = g.varint(b, R_USED)
+                left = of.saturating_sub(used)
+                if want { out.push_str(" consumed "); out.push_u64(used); out.push_str(" of "); out.push_u64(of); out.push_str(" compute units") }
+            } else {
+                stack.truncate(stack.len() - 1)
+                if kind == L_SUCCESS { out.push_str(" success") } else {
+                    let (from, to) = g.text(b, kind != L_FAILED)
+                    if want { out.push_str(" failed: "); out.push_bytes(b[from..to]) }
+                }
+            }
+        } else if kind == L_LOG || kind == L_LOG + 1u8 || kind == L_TEXT || kind == L_TEXT + 1u8 {
+            let (from, to) = g.text(b, kind == L_LOG + 1u8 || kind == L_TEXT + 1u8)
+            if want {
+                if kind < L_TEXT { out.push_str("Program log: ") }
+                out.push_bytes(b[from..to])
+            }
+        } else if kind == L_DATA || kind == L_RAY || kind == L_RETURN {
+            let id = if kind == L_RETURN { g.key(b, R_LINES) } else { 0 }
+            let len = g.varint(b, R_LINES)
+            let (from, to) = g.piece(R_EVENTS, len)
+            if want && !g.broken {
+                out.push_str(if kind == L_DATA { "Program data: " } else if kind == L_RAY { "Program log: ray_log: " } else { "Program return: " })
+                if kind == L_RETURN { out.push_str(codec.key_to_base58(name_at(numbers, names, id))); out.push_str(" ") }
+                out.push_str(codec.base64_encode(b[from..to]))
+            }
+        } else { g.broken = true }
+        if g.broken { return lines }
+        if want { lines.push(std.bytes.Bytes.into_str(move out) ?? "") }
+    }
+    lines
+}

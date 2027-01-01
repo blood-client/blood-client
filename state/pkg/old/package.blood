@@ -1,0 +1,14 @@
+Package {
+    name: "old"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "codec", source: .Path { path: "../codec" } }
+        Dep { name: "pack", source: .Path { path: "../pack" } }
+        Dep { name: "hash", source: .Path { path: "../hash" } }
+        Dep { name: "bank", source: .Path { path: "../bank" } }
+        Dep { name: "history", source: .Path { path: "../history" } }
+        Dep { name: "send", source: .Path { path: "../send" } }
+        Dep { name: "http", source: .Path { path: "../http" } }
+        Dep { name: "rpc_chain", source: .Path { path: "../rpc-chain" } }
+    ]
+}

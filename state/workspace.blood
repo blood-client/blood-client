@@ -20,6 +20,7 @@ Workspace {
         "pkg/compressed",
         "pkg/proof",
         "pkg/breakers",
+        "pkg/old",
         "app",
     ]
     toolchain: "0.0.28"

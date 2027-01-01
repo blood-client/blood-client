@@ -1,0 +1,336 @@
+// The server of the old blocks. It stands in front of the database beside it: what it has in its parts it answers itself, with the same words as the
+// database, and everything else it hands on as it came. So the newest blocks come from there, the old ones from here, and a list runs through both.
+namespace old
+
+priv const MAX_BODY: u64 = 4_194_304
+priv const LOOK_EVERY_NS: u64 = 10_000_000_000
+priv const WAITING: u64 = 1_024
+/// Whoever asks us waits two seconds.
+priv const BESIDE_MS: u64 = 1_800
+priv const REST_ROWS: u64 = 50
+priv const REST_MOST_ROWS: u64 = 1_000
+priv const INTERNAL: i64 = -32_603
+
+pub struct ServePlan {
+    pub store: str
+    pub port: u16
+    /// The address of the database beside us, empty if there is none.
+    pub beside: str
+    pub workers: u64
+}
+
+priv linear struct Worker { rx: std.sync.Receiver<std.os.Fd>, store: str, beside: str }
+
+pub fn serve(plan: ServePlan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { http.HttpError } {
+    let server = http.HttpServer.bind_tcp("127.0.0.1", plan.port, MAX_BODY)?
+    let queue = std.sync.Channel.new<std.os.Fd>(WAITING)
+    let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+    for i in 0u64..plan.workers {
+        let arg = Worker { rx: queue.with_receiver { r => r.share() }, store: plan.store.clone(), beside: plan.beside.clone() }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("old-$i"), stack_bytes: .None }, worker) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                let Worker { rx, store: _, beside: _ } = move back
+                rx.release()
+            },
+        }
+    }
+    let sink = queue.sink()
+    std.sys.Stdio.eprintln("the old blocks are at 127.0.0.1:${server.port}, ${plan.workers} workers, beside: ${if plan.beside.is_empty() { "nobody" } else { plan.beside }}")
+    loop {
+        match try server.accept_blocking() {
+            .Ok(fd) => match sink.send(move fd) {
+                .Ok(_) => {},
+                .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); break },
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+    sink.close()
+    sink.release()
+    std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) }
+    threads.drain_with { move t => let _ = t.join() }
+    server.close()
+}
+
+priv fn worker(move arg: Worker) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let Worker { rx, store, beside } = move arg
+    let s = OldStore.open(store)
+    let other = rpc_chain.HistoryOlderClient.with_timeout_ms(beside, BESIDE_MS)
+    let looked: u64 = 0
+    let answered: u64 = 0
+    loop {
+        let .Ok(fd) = try rx.recv() else { break }
+        let now = std.sys.Clock.now()
+        if looked == 0 || now - looked > LOOK_EVERY_NS { let _ = s.refresh(); looked = now }
+        let inbox = std.bytes.Bytes.with_capacity(4_096)
+        let got: Option<Option<http.HttpRequest>> = try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", MAX_BODY)
+        if got is .Some(.Some(req)) {
+            let resp = answer(s, other, req)
+            let _ = try http.write_all_fd(fd, http.encode_http_response(resp, false).view_of())
+            answered += 1
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    rx.release()
+    s.close()
+    answered
+}
+
+priv fn field(v: codec.JsonValue, name: str) -> codec.JsonValue { rpc_chain.json_get_cloned(v, name) ?? .Null }
+
+priv fn word(v: codec.JsonValue, name: str) -> str { match field(v, name) { .Str(s) => s.clone(), _ => "" } }
+
+priv fn number(v: codec.JsonValue, name: str) -> u64 { field(v, name).as_u64() ?? 0 }
+
+priv fn json_response(status: u16, v: codec.JsonValue) -> http.HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    codec.json_write(v, mut out)
+    http.HttpResponse.json(status, out.into_vec())
+}
+
+priv fn refusal(status: u16, why: str) -> http.HttpResponse { json_response(status, .Object([("error", .Str(why.clone()))])) }
+
+priv fn rpc_response(id: codec.JsonValue, t: Result<codec.JsonValue, rpc_chain.ChainRpcError>) -> http.HttpResponse {
+    let fields: Vec<(str, codec.JsonValue)> = [("jsonrpc", .Str("2.0")), ("id", rpc_chain.json_clone(id))]
+    match t {
+        .Ok(v) => fields.push(("result", rpc_chain.json_clone(v))),
+        .Err(e) => {
+            let about: Vec<(str, codec.JsonValue)> = [("code", .Int(e.code)), ("message", .Str(e.message.clone()))]
+            if e.data is .Some(d) { about.push(("data", rpc_chain.json_clone(d))) }
+            fields.push(("error", .Object(move about)))
+        },
+    }
+    json_response(200u16, .Object(move fields))
+}
+
+pub fn answer(s: OldStore, beside: rpc_chain.HistoryOlderClient, req: http.HttpRequest) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if req.method == "POST" {
+        let read: Option<codec.JsonValue> = try codec.json_parse(req.body.view_of())
+        let asked = read ?? .Null
+        let method = word(asked, "method")
+        if !method.is_empty() {
+            let params = field(asked, "params")
+            if told_rpc(s, beside, method, params) is .Some(t) { return rpc_response(field(asked, "id"), t) }
+            if !beside.is_enabled() { return rpc_response(field(asked, "id"), not_here(s, method, params)) }
+        }
+    } else if req.method == "GET" {
+        if told_rest(s, beside, req.path, req.query) is .Some(r) { return r }
+    }
+    if !beside.is_enabled() { return refusal(404u16, "not found") }
+    hand_on(beside, req)
+}
+
+priv fn hand_on(beside: rpc_chain.HistoryOlderClient, req: http.HttpRequest) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    let path = if req.query.is_empty() { req.path.clone() } else { "${req.path}?${req.query}" }
+    let headers: Vec<(str, str)> = if req.body.is_empty() { [] } else { [("Content-Type", "application/json")] }
+    match try beside.http_exchange(req.method, path, req.body.view_of(), headers.view_of(), req.path) {
+        .Ok(r) => http.HttpResponse.json(r.status, r.body),
+        .Err(e) => refusal(e.http_status(), e.message()),
+    }
+}
+
+/// What is said about a question that only the database beside us could answer, when there is none.
+priv fn not_here(s: OldStore, method: str, params: codec.JsonValue) -> Result<codec.JsonValue, rpc_chain.ChainRpcError> {
+    if method == "getTransaction" { return .Ok(.Null) }
+    if method == "getBlock" || method == "getBlockTime" {
+        let slot = (rpc_chain.json_at_cloned(params, 0) ?? .Null).as_u64() ?? 0
+        if s.span() is .Some(span) && slot < span.0 {
+            return .Err(rpc_chain.ChainRpcError.new(rpc_chain.ERR_BLOCK_CLEANED_UP, "Block $slot cleaned up, does not exist on node. First available block: ${span.0}"))
+        }
+        return .Err(rpc_chain.block_not_available_err(slot))
+    }
+    .Err(rpc_chain.ChainRpcError.new(rpc_chain.ERR_METHOD_NOT_FOUND, "Method not found"))
+}
+
+/// The answer to a question about what is in the parts. `.None`: ask the database beside us.
+priv fn told_rpc(s: OldStore, beside: rpc_chain.HistoryOlderClient, method: str, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if method == "getFirstAvailableBlock" {
+        let .Some(span) = s.span() else { return .None }
+        return .Some(.Ok(.Uint(span.0)))
+    }
+    if method == "getTransaction" {
+        let sig = match try rpc_chain.told_transaction_asked(params) { .Ok(x) => x, .Err(e) => return .Some(.Err(move e)) }
+        let .Some(at) = s.find(sig) else { return .None }
+        return match try s.transaction(at) {
+            .Ok(t) => .Some(outcome(try rpc_chain.told_transaction(params, t.0, t.1, t.2))),
+            .Err(e) => { std.sys.Stdio.eprintln("a transaction cannot be read: ${e.message()}"); .None },
+        }
+    }
+    if method == "getBlockTime" {
+        let .Some(slot) = (rpc_chain.json_at_cloned(params, 0) ?? .Null).as_u64() else { return .None }
+        if !s.has_slot(slot) { return .None }
+        let .Some(b) = s.block(slot) else { return .Some(.Err(skipped(slot))) }
+        return .Some(.Ok(if b.time > 0 { .Uint(b.time) } else { .Null }))
+    }
+    if method == "getBlock" {
+        let (slot, wants) = match try rpc_chain.told_block_asked(params) { .Ok(x) => x, .Err(e) => return .Some(.Err(move e)) }
+        if !s.has_slot(slot) { return .None }
+        let .Some(b) = s.block(slot) else { return .Some(.Err(skipped(slot))) }
+        let signatures = s.signatures(slot)
+        let txs: Vec<rpc_chain.ToldTx> = []
+        if wants {
+            match try s.transactions(slot) {
+                .Ok(list) => { txs = move list },
+                .Err(e) => { std.sys.Stdio.eprintln("block $slot cannot be read: ${e.message()}"); return .None },
+            }
+        }
+        return .Some(outcome(try rpc_chain.told_block(params, s.head(b), signatures.view_of(), txs.view_of())))
+    }
+    if method == "getSignatureStatuses" { return told_statuses(s, beside, params) }
+    if method == "getSignaturesForAddress" {
+        let asked = match try rpc_chain.parse_sigs_for_addr_params(params) { .Ok(a) => a, .Err(e) => return .Some(.Err(move e)) }
+        let .Some(span) = s.span() else { return .None }
+        let before = place_of(s, asked.before)
+        let until = place_of(s, asked.until)
+        let list: Vec<codec.JsonValue> = []
+        let goes_on = true
+        if before is .None {
+            if beside.is_enabled() {
+                let config = rpc_chain.json_at_cloned(params, 1) ?? .Object([])
+                let form: codec.JsonValue = if until is .Some(_) { without(config, "until") } else { move config }
+                let got = match try beside.call_jsonrpc("getSignaturesForAddress", .Array([.Str(codec.key_to_base58(asked.addr)), move form])) {
+                    .Ok(o) => o.result,
+                    .Err(e) => return .Some(.Err(move e)),
+                }
+                if got is .Array(rows) { goes_on = newer_rows(rows, span.1, mut list) }
+                if goes_on && until is .None && knows(beside, asked.until) { goes_on = false }
+            } else if asked.before is .Some(_) {
+                return .Some(.Err(rpc_chain.ChainRpcError.params("The transaction of before is not recorded here")))
+            }
+        }
+        if goes_on && list.len() < asked.limit {
+            for r in s.list(asked.addr, before, until, asked.limit - list.len()) { list.push(r.rpc_json()) }
+        }
+        return .Some(.Ok(.Array(move list)))
+    }
+    .None
+}
+
+priv fn outcome(move r: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>) -> Result<codec.JsonValue, rpc_chain.ChainRpcError> {
+    match move r { .Ok(o) => .Ok(move o.result), .Err(e) => .Err(move e) }
+}
+
+priv fn skipped(slot: u64) -> rpc_chain.ChainRpcError {
+    rpc_chain.ChainRpcError.new(rpc_chain.ERR_SLOT_SKIPPED, "Slot $slot was skipped, or missing due to ledger jump to recent snapshot")
+}
+
+priv fn place_of(s: OldStore, sig: Option<codec.Signature>) -> Option<TxPlace> { match sig { .Some(x) => s.find(x), .None => .None } }
+
+priv fn without(config: codec.JsonValue, name: str) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = []
+    if config is .Object(all) { for f in all { if f.0 != name { fields.push((f.0.clone(), rpc_chain.json_clone(f.1))) } } }
+    .Object(move fields)
+}
+
+/// Takes the lines that are newer than what we have ourselves. Whether the list goes on with ours.
+priv fn newer_rows(rows: Vec<codec.JsonValue>, last_slot: u64, mut list: Vec<codec.JsonValue>) -> bool {
+    for r in rows {
+        if number(r, "slot") <= last_slot { break }
+        list.push(rpc_chain.json_clone(r))
+    }
+    true
+}
+
+/// Whether the database beside us has this transaction. Then a list that is to end there has ended.
+priv fn knows(beside: rpc_chain.HistoryOlderClient, sig: Option<codec.Signature>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(x) = sig else { return false }
+    let params: codec.JsonValue = .Array([.Array([.Str(codec.sig_to_base58(x))]), .Object([("searchTransactionHistory", .Bool(true))])])
+    let got: Option<rpc_chain.ChainRpcOutcome> = try beside.call_jsonrpc("getSignatureStatuses", params)
+    let .Some(o) = got else { return false }
+    match rpc_chain.json_at_cloned(field(o.result, "value"), 0) { .Some(.Object(_)) => true, _ => false }
+}
+
+priv fn told_statuses(s: OldStore, beside: rpc_chain.HistoryOlderClient, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll } {
+    let config = rpc_chain.json_at_cloned(params, 1) ?? .Null
+    if field(config, "searchTransactionHistory").as_bool() != .Some(true) { return .None }
+    let .Some(.Array(asked)) = rpc_chain.json_at_cloned(params, 0) else { return .None }
+    let .Some(span) = s.span() else { return .None }
+    let ours: Vec<codec.JsonValue> = Vec.with_capacity(asked.len())
+    let found: u64 = 0
+    for a in asked {
+        let sig: Option<codec.Signature> = match a { .Str(t) => try codec.sig_from_base58(t), _ => .None }
+        match place_of(s, sig) {
+            .Some(at) => { ours.push(s.row(at).status_json()); found += 1 },
+            .None => ours.push(.Null),
+        }
+    }
+    if found == 0 { return .None }
+    let slot = span.1
+    if found < ours.len() && beside.is_enabled() {
+        let got = match try beside.call_jsonrpc("getSignatureStatuses", params) { .Ok(o) => o.result, .Err(e) => return .Some(.Err(move e)) }
+        slot = std.num.max(slot, number(field(got, "context"), "slot"))
+        if field(got, "value") is .Array(theirs) && theirs.len() == ours.len() {
+            for i in 0u64..ours.len() { if ours[i] is .Null { ours[i] = rpc_chain.json_clone(theirs[i]) } }
+        }
+    }
+    .Some(.Ok(.Object([("context", .Object([("slot", .Uint(slot))])), ("value", .Array(move ours))])))
+}
+
+priv fn behind(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) { return .None }
+    let rest = path.replace(prefix, "")
+    if rest.is_empty() || rest.contains("/") { .None } else { .Some(rest) }
+}
+
+priv fn asked_signature(query: str, name: str) -> Result<Option<codec.Signature>, str> {
+    let text = http.query_param_decoded(query, name) ?? ""
+    if text.trim().is_empty() { return .Ok(.None) }
+    let sig: Option<codec.Signature> = try codec.sig_from_base58(text.trim())
+    match sig { .Some(x) => .Ok(.Some(x)), .None => .Err("invalid $name signature") }
+}
+
+priv fn told_rest(s: OldStore, beside: rpc_chain.HistoryOlderClient, path: str, query: str) -> Option<http.HttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if path == "/old/state" { return .Some(json_response(200u16, s.about())) }
+    if behind(path, "/state/tx/") is .Some(text) {
+        let sig: Option<codec.Signature> = try codec.sig_from_base58(text)
+        let .Some(at) = place_of(s, sig) else { return .None }
+        return match try s.transaction(at) {
+            .Ok(t) => .Some(json_response(200u16, rpc_chain.told_rest_tx(t.0, t.1, t.2))),
+            .Err(e) => { std.sys.Stdio.eprintln("a transaction cannot be read: ${e.message()}"); .None },
+        }
+    }
+    if behind(path, "/state/block/") is .Some(text) {
+        let slot: Option<u64> = try std.num.parse_u64(text)
+        let .Some(n) = slot else { return .None }
+        if !s.has_slot(n) { return .None }
+        let .Some(b) = s.block(n) else { return .Some(refusal(404u16, "block not found")) }
+        return .Some(json_response(200u16, rpc_chain.told_rest_block(s.head(b), s.block_rows(n).view_of(), 0)))
+    }
+    let .Some(text) = behind(path, "/state/signatures/") else { return .None }
+    let .Some(span) = s.span() else { return .None }
+    let key: Option<codec.Key> = try codec.key_from_base58(text)
+    let .Some(address) = key else { return .Some(refusal(400u16, "invalid Solana address")) }
+    let told: Option<u64> = try std.num.parse_u64((http.query_param(query, "limit") ?? "").trim())
+    let limit = std.num.min(told ?? REST_ROWS, REST_MOST_ROWS)
+    let asked_before = match asked_signature(query, "before") { .Ok(x) => x, .Err(why) => return .Some(refusal(400u16, why)) }
+    let asked_until = match asked_signature(query, "until") { .Ok(x) => x, .Err(why) => return .Some(refusal(400u16, why)) }
+    let before = place_of(s, asked_before)
+    let until = place_of(s, asked_until)
+    let list: Vec<codec.JsonValue> = []
+    let newest = span.1
+    let goes_on = true
+    if before is .None {
+        if beside.is_enabled() {
+            let to = "$path?limit=$limit"
+            if asked_before is .Some(x) { to = "$to&before=${codec.sig_to_base58(x)}" }
+            if until is .None && asked_until is .Some(x) { to = "$to&until=${codec.sig_to_base58(x)}" }
+            let got = match try beside.get_rest(to, "/state/signatures") { .Ok(r) => r, .Err(e) => return .Some(refusal(e.http_status(), e.message())) }
+            if got.status != 200u16 { return .Some(http.HttpResponse.json(got.status, got.body)) }
+            let read: Option<codec.JsonValue> = try codec.json_parse(got.body.view_of())
+            let page = read ?? .Null
+            newest = std.num.max(newest, number(page, "slot"))
+            if field(page, "signatures") is .Array(rows) { goes_on = newer_rows(rows, span.1, mut list) }
+            if goes_on && until is .None && knows(beside, asked_until) { goes_on = false }
+        } else if asked_before is .Some(_) {
+            return .Some(refusal(400u16, "The transaction of before is not recorded here"))
+        }
+    }
+    if goes_on && list.len() < limit {
+        for r in s.list(address, before, until, limit - list.len()) { list.push(r.rest_json()) }
+    }
+    .Some(json_response(200u16, .Object([
+        ("slot", .Uint(newest)), ("complete", .Bool(false)), ("indexedSince", .Uint(span.0)), ("signatures", .Array(move list)),
+    ])))
+}

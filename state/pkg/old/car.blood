@@ -1,0 +1,273 @@
+// Reads the public archive of old blocks. For each epoch it is one long file (CARv1): a row of sections, each with its length, its name
+// (the hash of what it holds) and a value in DAG-CBOR. The transactions, entries and rewards of a block stand before the block itself.
+namespace old
+
+pub enum OldError {
+    /// The file says something that cannot be. `at` counts from the beginning of the epoch's file.
+    Broken { at: u64, what: str }
+    Disk { what: str }
+    Torn { what: str }
+}
+
+pub fn OldError.message(e: OldError) -> str {
+    match e {
+        .Broken { at, what } => "$what at byte $at of the archive",
+        .Disk { what } => "the disk says: $what",
+        .Torn { what } => "$what",
+    }
+}
+
+pub struct OldTx {
+    /// Its place in the block. Places can be missing: votes of older years are left out of it.
+    pub place: u32
+    pub raw: Vec<u8>
+    /// What it did: Solana's `TransactionStatusMeta` as protobuf, packed with zstd as the archive has it. Empty if nobody knows.
+    pub did: Vec<u8>
+}
+
+pub struct OldBlock {
+    pub slot: u64
+    pub parent: u64
+    pub time: i64
+    pub height: u64
+    pub blockhash: codec.Key
+    pub txs: Vec<OldTx>
+    /// Protobuf `Rewards`, packed with zstd.
+    pub rewards: Vec<u8>
+    /// How many transactions the entries of the block name.
+    pub named: u64
+    /// Where the next section begins.
+    pub next_at: u64
+}
+
+/// A piece of something that was too long for one section.
+priv struct Frame {
+    data: Vec<u8>
+    next: Vec<codec.Key>
+}
+
+/// What has been read of the block that is not whole yet.
+pub struct CarState {
+    priv frames: Map<codec.Key, Frame>
+    priv txs: Vec<OldTx>
+    priv rewards: Vec<u8>
+    priv last_hash: codec.Key
+    priv named: u64
+    /// Transactions whose pieces were not all there.
+    pub lost: u64
+}
+
+pub fn CarState.new() -> CarState {
+    CarState { frames: Map.new(), txs: [], rewards: [], last_hash: codec.Key.zero(), named: 0, lost: 0 }
+}
+
+priv const CAR_MOST_SECTION: u64 = 64_000_000
+priv const CAR_MOST_DEPTH: u64 = 64
+
+/// The head of a CBOR value: its kind, its number, and where the rest begins. Kind 255 if it is not whole.
+priv fn cbor_head(b: [u8], p: u64) -> (u8, u64, u64) {
+    if p >= b.len() { return (255u8, 0, p) }
+    let kind = b[p] >> 5u8
+    let low = (b[p] & 31u8).to_u64()
+    if low < 24 { return (kind, low, p + 1) }
+    let more: u64 = if low == 24 { 1 } else if low == 25 { 2 } else if low == 26 { 4 } else if low == 27 { 8 } else { return (255u8, 0, p) }
+    if p + 1 + more > b.len() { return (255u8, 0, p) }
+    let n: u64 = 0
+    for i in 0u64..more { n = (n << 8) | b[p + 1 + i].to_u64() }
+    (kind, n, p + 1 + more)
+}
+
+/// The place behind a value, or `.None` if it is not whole.
+priv fn cbor_skip(b: [u8], p: u64, depth: u64) -> Option<u64> {
+    if depth > CAR_MOST_DEPTH { return .None }
+    let (kind, n, q) = cbor_head(b, p)
+    if kind == 255u8 { return .None }
+    if kind == 2u8 || kind == 3u8 { return if n <= b.len() - q { .Some(q + n) } else { .None } }
+    if kind == 4u8 {
+        let at = q
+        for _ in 0u64..n {
+            let .Some(next) = cbor_skip(b, at, depth + 1) else { return .None }
+            at = next
+        }
+        return .Some(at)
+    }
+    if kind == 6u8 { return cbor_skip(b, q, depth + 1) }
+    if kind == 5u8 { return .None }
+    .Some(q)
+}
+
+/// A number, or nothing where the archive says `null`.
+priv fn cbor_num(b: [u8], p: u64) -> Option<(u64, u64)> {
+    let (kind, n, q) = cbor_head(b, p)
+    if kind == 0u8 { .Some((n, q)) } else if kind == 7u8 && n == 22 { .Some((0, q)) } else { .None }
+}
+
+/// A data frame `[6, hash, index, total, data, next]`, and the place behind it.
+priv fn read_frame(b: [u8], p: u64) -> Option<(Frame, u64)> {
+    let (kind, fields, q) = cbor_head(b, p)
+    if kind != 4u8 || fields < 5 { return .None }
+    let .Some((what, h)) = cbor_num(b, q) else { return .None }
+    if what != 6 { return .None }
+    let .Some(i) = cbor_skip(b, h, 0) else { return .None }
+    let .Some(t) = cbor_skip(b, i, 0) else { return .None }
+    let .Some(d) = cbor_skip(b, t, 0) else { return .None }
+    let (dk, len, from) = cbor_head(b, d)
+    if dk != 2u8 || len > b.len() - from { return .None }
+    let data = b[from..(from + len)].to_vec()
+    let at = from + len
+    let next: Vec<codec.Key> = []
+    for f in 5u64..fields {
+        let (nk, n, nq) = cbor_head(b, at)
+        if f == 5 && nk == 4u8 {
+            let c = nq
+            for _ in 0u64..n {
+                let (tk, _, tq) = cbor_head(b, c)
+                if tk != 6u8 { return .None }
+                let (bk, bn, bq) = cbor_head(b, tq)
+                if bk != 2u8 || bn < 32 || bn > b.len() - bq { return .None }
+                let name: Option<codec.Key> = try codec.Key.from_slice(b, bq + bn - 32)
+                let .Some(k) = name else { return .None }
+                next.push(k)
+                c = bq + bn
+            }
+            at = c
+        } else {
+            let .Some(e) = cbor_skip(b, at, 0) else { return .None }
+            at = e
+        }
+    }
+    .Some((Frame { data: move data, next: move next }, at))
+}
+
+/// Puts together what was cut into several sections.
+priv fn whole_frame(mut st: CarState, move first: Frame) -> Option<Vec<u8>> {
+    let Frame { data: out, next: next } = move first
+    if next.is_empty() { return .Some(move out) }
+    // The names still to be looked up, the next one last.
+    let open: Vec<codec.Key> = []
+    for i in 0u64..next.len() { open.push(next[next.len() - 1 - i]) }
+    while !open.is_empty() {
+        let name = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let .Some(f) = st.frames.remove(name) else { return .None }
+        if out.len() + f.data.len() > CAR_MOST_SECTION { return .None }
+        for x in f.data { out.push(x) }
+        for i in 0u64..f.next.len() { open.push(f.next[f.next.len() - 1 - i]) }
+    }
+    .Some(move out)
+}
+
+/// The length of the section that begins at `p`, and where it begins behind its length.
+priv fn section_at(b: [u8], p: u64) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    let q = p
+    let shift: u64 = 0
+    while q < b.len() && shift < 63 {
+        let c = b[q].to_u64()
+        n = n | ((c & 127) << shift)
+        q += 1
+        if c < 128 { return .Some((n, q)) }
+        shift += 7
+    }
+    // No length is that long: whoever asked refuses it then.
+    if shift >= 63 { .Some((std.u64.MAX, q)) } else { .None }
+}
+
+/// Takes the sections out of `b` from `pos` on until a block is whole. `.None`: more bytes are needed, and `pos` stands before the
+/// first section that is not whole. `base` is where `b` begins in the epoch's file.
+pub fn car_next(b: [u8], mut pos: u64, base: u64, mut st: CarState) -> Option<OldBlock> fails { OldError } {
+    loop {
+        let .Some((n, q)) = section_at(b, pos) else { return .None }
+        if n > CAR_MOST_SECTION { fail OldError.Broken { at: base + pos, what: "a section of $n bytes" } }
+        if n > b.len() - q { return .None }
+        let sec = b[q..(q + n)]
+        let at = base + pos
+        if at == 0 {
+            // The head of the whole file has no name.
+            pos = q + n
+            continue
+        }
+        if n < 38 || sec[0] != 1u8 || sec[1] != 0x71u8 || sec[2] != 0x12u8 || sec[3] != 0x20u8 {
+            fail OldError.Broken { at, what: "a section without a name" }
+        }
+        let (kind, fields, p0) = cbor_head(sec, 36)
+        let .Some((what, p1)) = cbor_num(sec, p0) else { fail OldError.Broken { at, what: "a section of no kind" } }
+        if kind != 4u8 { fail OldError.Broken { at, what: "a section that is no row" } }
+        if what == 0 {
+            let got = take_tx(sec, p1, fields, mut st)
+            if !got { fail OldError.Broken { at, what: "a transaction that cannot be read" } }
+        } else if what == 1 {
+            // [1, hashes, hash, transactions]
+            let .Some(h) = cbor_skip(sec, p1, 0) else { fail OldError.Broken { at, what: "an entry that cannot be read" } }
+            let (hk, hn, hq) = cbor_head(sec, h)
+            if hk != 2u8 || hn != 32 || hq + 32 > n { fail OldError.Broken { at, what: "an entry without a hash" } }
+            let hash: Option<codec.Key> = try codec.Key.from_slice(sec, hq)
+            if hash is .Some(k) { st.last_hash = k }
+            let (tk, count, _) = cbor_head(sec, hq + 32)
+            if tk == 4u8 { st.named += count }
+        } else if what == 2 {
+            let .Some(block) = take_block(sec, p1, base + q + n, mut st) else { fail OldError.Broken { at, what: "a block that cannot be read" } }
+            pos = q + n
+            return .Some(move block)
+        } else if what == 5 {
+            // [5, slot, frame]
+            let .Some(f) = cbor_skip(sec, p1, 0) else { fail OldError.Broken { at, what: "rewards that cannot be read" } }
+            let .Some((frame, _)) = read_frame(sec, f) else { fail OldError.Broken { at, what: "rewards that cannot be read" } }
+            st.rewards = whole_frame(mut st, move frame) ?? []
+        } else if what == 6 {
+            let .Some((frame, _)) = read_frame(sec, 36) else { fail OldError.Broken { at, what: "a piece that cannot be read" } }
+            let name: Option<codec.Key> = try codec.Key.from_slice(sec, 4)
+            if name is .Some(k) { let _ = st.frames.insert(k, move frame) }
+        }
+        pos = q + n
+    }
+}
+
+/// `[0, frame of the transaction, frame of what it did, slot, place]`
+priv fn take_tx(sec: [u8], p: u64, fields: u64, mut st: CarState) -> bool {
+    let .Some((raw_frame, a)) = read_frame(sec, p) else { return false }
+    let .Some((did_frame, c)) = read_frame(sec, a) else { return false }
+    let .Some(d) = cbor_skip(sec, c, 0) else { return false }
+    let place: u64 = st.txs.len()
+    if fields > 4 {
+        let (k, n, _) = cbor_head(sec, d)
+        if k == 0u8 { place = n }
+    }
+    let raw = whole_frame(mut st, move raw_frame)
+    let did = whole_frame(mut st, move did_frame)
+    if raw is .Some(r) && did is .Some(m) {
+        st.txs.push(OldTx { place: place.to_u32(), raw: r.clone(), did: m.clone() })
+    } else {
+        st.lost += 1
+    }
+    true
+}
+
+/// `[2, slot, shredding, entries, [parent, time, height], rewards]`
+priv fn take_block(sec: [u8], p: u64, next_at: u64, mut st: CarState) -> Option<OldBlock> {
+    let .Some((slot, a)) = cbor_num(sec, p) else { return .None }
+    let .Some(c) = cbor_skip(sec, a, 0) else { return .None }
+    let .Some(d) = cbor_skip(sec, c, 0) else { return .None }
+    let (k, n, q) = cbor_head(sec, d)
+    if k != 4u8 || n < 2 { return .None }
+    let .Some((parent, t)) = cbor_num(sec, q) else { return .None }
+    let .Some((time, h)) = cbor_num(sec, t) else { return .None }
+    let height: u64 = 0
+    if n > 2 {
+        if cbor_num(sec, h) is .Some((v, _)) { height = v }
+    }
+    st.frames = Map.new()
+    let named = st.named
+    st.named = 0
+    .Some(OldBlock {
+        slot,
+        parent,
+        time: time.to_i64(),
+        height,
+        blockhash: st.last_hash,
+        txs: std.mem.replace(mut st.txs, []),
+        rewards: std.mem.replace(mut st.rewards, []),
+        named,
+        next_at,
+    })
+}

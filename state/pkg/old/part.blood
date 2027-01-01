@@ -1,0 +1,317 @@
+// A part holds the blocks of 4,000 slots in one file: the groups, and behind them the tables that find a block, a signature and an address.
+//   head (512 bytes) | groups | blocks (80) | groups (24) | signatures (64) | their index (8) | how they ended (2) | errors | memos | addresses (32) | their index (16) | their lists
+// Behind each packed group stand the numbers of its addresses, three bytes for each.
+namespace old
+
+/// An epoch of 432,000 slots has 108 parts.
+pub const PART_SLOTS: u64 = 4_000
+pub const EPOCH_SLOTS: u64 = 432_000
+pub const HEAD_BYTES: u64 = 512
+priv const HEAD_MAGIC: u64 = 0x3130_3030_444c_4f42u64 // "BOLD0001"
+
+/// The numbers at the beginning of a part.
+pub struct PartHead {
+    pub part: u64
+    pub blocks: u64
+    pub groups: u64
+    pub txs: u64
+    /// Addresses that a transaction names, and all that the groups need: with those of logs and coins, and the blockhashes.
+    pub keys: u64
+    pub names: u64
+    pub memos: u64
+    pub errors: u64
+    pub at_blocks: u64
+    pub at_groups: u64
+    pub at_sigs: u64
+    pub at_sig_index: u64
+    pub at_codes: u64
+    pub at_errors: u64
+    pub at_memos: u64
+    pub at_names: u64
+    pub at_keys: u64
+    pub at_lists: u64
+    pub end: u64
+    /// Where the epoch's file goes on behind this part.
+    pub next_at: u64
+    pub first_slot: u64
+    pub last_slot: u64
+    pub plain: u64
+    pub wrong: u64
+    pub unread: u64
+    pub votes: u64
+    pub whole: u64
+}
+
+priv fn head_numbers(h: PartHead) -> Vec<u64> {
+    [HEAD_MAGIC, h.part, h.blocks, h.groups, h.txs, h.keys, h.memos, h.errors, h.at_blocks, h.at_groups, h.at_sigs, h.at_sig_index, h.at_codes, h.at_errors,
+        h.at_memos, h.at_keys, h.at_lists, h.end, h.next_at, h.first_slot, h.last_slot, h.plain, h.wrong, h.unread, h.votes, h.whole, h.names, h.at_names]
+}
+
+pub fn PartHead.write(h: PartHead) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEAD_BYTES)
+    for n in head_numbers(h) { out.push_u64_le(n) }
+    while out.len() < HEAD_BYTES - 32 { out.push_byte(0u8) }
+    let sum = hash.sha256(out.view_of())
+    out.push_bytes(sum)
+    out.into_vec()
+}
+
+pub fn PartHead.read(raw: [u8]) -> Option<PartHead> {
+    if raw.len() < HEAD_BYTES || std.bytes.load_u64_le(raw, 0) != HEAD_MAGIC { return .None }
+    let sum = hash.sha256(raw[..(HEAD_BYTES - 32)])
+    for i in 0u64..32 { if sum[i] != raw[HEAD_BYTES - 32 + i] { return .None } }
+    let n: Vec<u64> = []
+    for i in 0u64..28 { n.push(std.bytes.load_u64_le(raw, i * 8)) }
+    .Some(PartHead {
+        part: n[1], blocks: n[2], groups: n[3], txs: n[4], keys: n[5], memos: n[6], errors: n[7], at_blocks: n[8], at_groups: n[9], at_sigs: n[10], at_sig_index: n[11],
+        at_codes: n[12], at_errors: n[13], at_memos: n[14], at_keys: n[15], at_lists: n[16], end: n[17], next_at: n[18], first_slot: n[19], last_slot: n[20], plain: n[21],
+        wrong: n[22], unread: n[23], votes: n[24], whole: n[25], names: n[26], at_names: n[27],
+    })
+}
+
+/// The number under which an address stands in a part's table. Nobody can choose an address that shares it with another one.
+pub fn key_number(k: codec.Key) -> u64 {
+    std.bytes.load_u64_be(hash.sha256(k.bytes), 0)
+}
+
+/// The first five bytes of a signature, for its index.
+pub fn sig_number(sig: [u8]) -> u64 {
+    std.bytes.load_u64_be(sig, 0) >> 24
+}
+
+/// A list of transactions is written as one bit for each transaction of the part if that is shorter than their distances.
+priv fn is_bit_list(count: u64, txs: u64) -> bool { count * 8 >= txs }
+
+/// A part that is being written.
+pub struct PartDraft {
+    pub path: str
+    part: u64
+    at: u64
+    blocks: std.bytes.Bytes
+    block_count: u64
+    groups: std.bytes.Bytes
+    group_count: u64
+    sigs: std.bytes.Bytes
+    sig_rows: Vec<u64>
+    codes: Vec<u8>
+    error_numbers: Map<str, u64>
+    error_texts: Vec<str>
+    memo_rows: std.bytes.Bytes
+    memo_texts: std.bytes.Bytes
+    memo_count: u64
+    ids: Map<codec.Key, u64>
+    keys: Vec<codec.Key>
+    rows: Vec<u64>
+    txs: u64
+    next_at: u64
+    first_slot: u64
+    last_slot: u64
+    plain: u64
+    wrong: u64
+    unread: u64
+    votes: u64
+    whole: u64
+    block_in_group: u64
+}
+
+pub fn part_path(dir: str, part: u64) -> str { "$dir/$part.old" }
+
+priv fn write_piece(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { OldError } {
+    let how: std.sys.OpenHow = .ReadWriteCreate
+    let fd = std.sys.Fs.open(path, how) catch { e => fail OldError.Disk { what: "${e}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..]) catch { e => fail OldError.Disk { what: "${e}" } }
+        if n == 0 { fail OldError.Disk { what: "nothing more goes into $path" } }
+        done += n
+    }
+}
+
+pub fn PartDraft.begin(dir: str, part: u64) -> PartDraft needs { std.sys.Fs } fails { OldError } {
+    let path = "${part_path(dir, part)}.part"
+    if (std.sys.Fs.exists(path) catch { _ => false }) { std.sys.Fs.remove(path) catch { e => fail OldError.Disk { what: "${e}" } } }
+    PartDraft {
+        path, part, at: HEAD_BYTES, blocks: std.bytes.Bytes.new(), block_count: 0, groups: std.bytes.Bytes.new(), group_count: 0, sigs: std.bytes.Bytes.with_capacity(130_000_000),
+        sig_rows: [], codes: [], error_numbers: Map.new(), error_texts: [], memo_rows: std.bytes.Bytes.new(), memo_texts: std.bytes.Bytes.new(), memo_count: 0,
+        ids: Map.new(), keys: [], rows: Vec.with_capacity(64_000_000), txs: 0, next_at: 0, first_slot: 0, last_slot: 0, plain: 0, wrong: 0, unread: 0, votes: 0, whole: 0, block_in_group: 0,
+    }
+}
+
+pub fn PartDraft.add(mut d: PartDraft, g: GroupDone) needs { std.sys.Fs } fails { OldError } {
+    if !g.fault.is_empty() { fail OldError.Torn { what: g.fault.clone() } }
+    write_piece(d.path, d.at, g.frame.view_of())?
+    let first = d.txs
+    let at_tx = first
+    d.block_in_group = 0
+    for b in g.blocks {
+        d.blocks.push_u64_le(b.slot); d.blocks.push_u64_le(b.parent); d.blocks.push_u64_le(b.time.to_u64()); d.blocks.push_u64_le(b.height)
+        d.blocks.push_bytes(b.blockhash.bytes)
+        d.blocks.push_u32_le(at_tx.to_u32()); d.blocks.push_u32_le(b.txs.to_u32()); d.blocks.push_u32_le(d.group_count.to_u32()); d.blocks.push_u32_le(d.block_in_group.to_u32())
+        d.block_in_group += 1
+        at_tx += b.txs
+        if d.block_count == 0 { d.first_slot = b.slot }
+        d.last_slot = b.slot
+        d.block_count += 1
+    }
+    d.groups.push_u64_le(d.at); d.groups.push_u32_le(g.frame.len().to_u32()); d.groups.push_u32_le(g.plain.to_u32())
+    d.groups.push_u32_le(g.keys.len().to_u32()); d.groups.push_u32_le(first.to_u32())
+    d.group_count += 1
+    d.at += g.frame.len()
+    let sigs = g.sigs.view_of()
+    let n = sigs.len() / 64
+    d.sigs.push_bytes(sigs)
+    for i in 0u64..n {
+        d.sig_rows.push((sig_number(sigs[(i * 64)..(i * 64 + 64)]) << 24) | (first + i))
+        d.codes.push(0u8); d.codes.push(0u8)
+    }
+    for f in g.failed {
+        let code: u64 = match d.error_numbers.get_cloned(f.1) {
+            .Some(c) => c,
+            .None => {
+                // 65,535 stands for every error that has no number of its own any more. The transaction itself still tells it.
+                let c: u64 = if d.error_texts.len() < 65_533 { d.error_texts.len() + 1 } else { 65_535 }
+                if c < 65_535 {
+                    let _ = d.error_numbers.insert(f.1.clone(), c)
+                    d.error_texts.push(f.1.clone())
+                }
+                c
+            },
+        }
+        d.codes[(first + f.0) * 2] = (code & 255).to_u8()
+        d.codes[(first + f.0) * 2 + 1] = (code >> 8).to_u8()
+    }
+    for m in g.memos {
+        d.memo_rows.push_u32_le((first + m.0).to_u32()); d.memo_rows.push_u32_le(d.memo_texts.len().to_u32())
+        d.memo_texts.push_u32_le(m.1.len().to_u32()); d.memo_texts.push_str(m.1)
+        d.memo_count += 1
+    }
+    let own: Vec<u64> = Vec.with_capacity(g.keys.len())
+    for k in g.keys {
+        let id: u64 = match d.ids.get_cloned(k) {
+            .Some(i) => i,
+            .None => {
+                let i = d.keys.len()
+                let _ = d.ids.insert(k, i)
+                d.keys.push(k)
+                i
+            },
+        }
+        own.push(id)
+    }
+    let numbers = std.bytes.Bytes.with_capacity(own.len() * 3)
+    for id in own {
+        if id > 0xff_ffff { fail OldError.Torn { what: "part ${d.part} has too many addresses" } }
+        numbers.push_u16_le((id & 65_535).to_u16()); numbers.push_byte((id >> 16).to_u8())
+    }
+    write_piece(d.path, d.at, numbers.view_of())?
+    d.at += numbers.len()
+    for r in g.rows { d.rows.push((own[r >> 32] << 32) | (first + (r & 0xffff_ffff))) }
+    d.txs += n
+    d.next_at = g.next_at
+    d.plain += g.plain
+    d.wrong += g.wrong
+    d.unread += g.unread
+    d.votes += g.votes
+    d.whole += g.whole
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 { out.push_byte(((n & 127) | 128).to_u8()); n = n >> 7 }
+    out.push_byte(n.to_u8())
+}
+
+priv struct KeyRow { number: u64, place: u64 }
+
+/// Writes the tables behind the groups and gives the file its name. Only then it counts.
+pub fn PartDraft.finish(move draft: PartDraft, dir: str) -> PartHead needs { std.sys.Fs } fails { OldError } {
+    let d = move draft
+    let part = d.part
+    d.sig_rows.sort_u64()
+    d.rows.sort_u64()
+    let lists = std.bytes.Bytes.with_capacity(d.rows.len() * 2)
+    let table: Vec<KeyRow> = Vec.with_capacity(d.keys.len())
+    let i: u64 = 0
+    while i < d.rows.len() {
+        let id = d.rows[i] >> 32
+        let j = i
+        while j < d.rows.len() && (d.rows[j] >> 32) == id { j += 1 }
+        let at = lists.len()
+        // An address that a transaction names twice stands once in its list.
+        let count: u64 = 0
+        let last: u64 = 0xffff_ffff
+        for k in i..j {
+            let tx = d.rows[k] & 0xffff_ffff
+            if tx != last { count += 1; last = tx }
+        }
+        if is_bit_list(count, d.txs) {
+            let bits: Vec<u8> = Vec.filled(d.txs / 8 + 1, 0u8)
+            for k in i..j {
+                let tx = d.rows[k] & 0xffff_ffff
+                bits[tx / 8] = bits[tx / 8] | (1u8 << (tx % 8).to_u8())
+            }
+            lists.push_bytes(bits.view_of())
+        } else {
+            let before: u64 = 0
+            let begun = false
+            for k in i..j {
+                let tx = d.rows[k] & 0xffff_ffff
+                if begun && tx == before { continue }
+                push_varint(mut lists, if begun { tx - before } else { tx })
+                before = tx
+                begun = true
+            }
+        }
+        table.push(KeyRow { number: key_number(d.keys[id]), place: (at << 24) | count })
+        i = j
+    }
+    table.sort_unstable_by { a, b => if a.number < b.number { std.Ordering.Less } else if a.number > b.number { std.Ordering.Greater } else { std.Ordering.Equal } }
+
+    let h = PartHead {
+        part, blocks: d.block_count, groups: d.group_count, txs: d.txs, keys: table.len(), names: d.keys.len(), memos: d.memo_count, errors: d.error_texts.len(),
+        at_blocks: 0, at_groups: 0, at_sigs: 0, at_sig_index: 0, at_codes: 0, at_errors: 0, at_memos: 0, at_names: 0, at_keys: 0, at_lists: 0, end: 0,
+        next_at: d.next_at, first_slot: d.first_slot, last_slot: d.last_slot, plain: d.plain, wrong: d.wrong, unread: d.unread, votes: d.votes, whole: d.whole,
+    }
+    let at = d.at
+    h.at_blocks = at
+    write_piece(d.path, at, d.blocks.view_of())?; at += d.blocks.len()
+    h.at_groups = at
+    write_piece(d.path, at, d.groups.view_of())?; at += d.groups.len()
+    h.at_sigs = at
+    write_piece(d.path, at, d.sigs.view_of())?; at += d.sigs.len()
+    h.at_sig_index = at
+    let index = std.bytes.Bytes.with_capacity(d.sig_rows.len() * 8)
+    for r in d.sig_rows { index.push_u64_le(r) }
+    write_piece(d.path, at, index.view_of())?; at += index.len()
+    h.at_codes = at
+    write_piece(d.path, at, d.codes.view_of())?; at += d.codes.len()
+    h.at_errors = at
+    let errors = std.bytes.Bytes.new()
+    for e in d.error_texts { errors.push_u32_le(e.len().to_u32()); errors.push_str(e) }
+    write_piece(d.path, at, errors.view_of())?; at += errors.len()
+    h.at_memos = at
+    write_piece(d.path, at, d.memo_rows.view_of())?; at += d.memo_rows.len()
+    write_piece(d.path, at, d.memo_texts.view_of())?; at += d.memo_texts.len()
+    h.at_names = at
+    let names = std.bytes.Bytes.with_capacity(d.keys.len() * 32)
+    for k in d.keys { names.push_bytes(k.bytes) }
+    write_piece(d.path, at, names.view_of())?; at += names.len()
+    h.at_keys = at
+    let keys = std.bytes.Bytes.with_capacity(table.len() * 16)
+    for r in table { keys.push_u64_le(r.number); keys.push_u64_le(r.place) }
+    write_piece(d.path, at, keys.view_of())?; at += keys.len()
+    h.at_lists = at
+    write_piece(d.path, at, lists.view_of())?; at += lists.len()
+    h.end = at
+    write_piece(d.path, 0, h.write().view_of())?
+    sync_file(d.path)?
+    std.sys.Fs.rename(d.path, part_path(dir, part)) catch { e => fail OldError.Disk { what: "${e}" } }
+    h
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { OldError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { e => fail OldError.Disk { what: "${e}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail OldError.Disk { what: "${e}" } }
+}

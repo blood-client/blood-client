@@ -36,6 +36,7 @@ Measured on 31 December 2026 and 1 January 2027, on one server with 16 cores and
 | [`pkg/accounts`](pkg/accounts) | The accounts: sorted files, a log of what has changed, and the running sum |
 | [`pkg/index`](pkg/index) | The lists: by owner, by delegate, by program, by coin, and by an address inside an account |
 | [`pkg/history`](pkg/history) | Blocks, transactions and the lists of an address, in volumes of 100,000 slots |
+| [`pkg/old`](pkg/old) | Blocks from before the first own one: a program of its own that reads them out of the public archive, makes them small, and answers for them |
 | [`pkg/snapshot`](pkg/snapshot), [`pkg/bank`](pkg/bank) | Reading a validator's snapshots, and the facts about the chain in them |
 | [`pkg/tap`](pkg/tap) | Blocks from the node, the slot at which an account is exact, and the check of what the engine says |
 | [`pkg/rpc-accounts`](pkg/rpc-accounts), [`pkg/rpc-chain`](pkg/rpc-chain), [`pkg/send`](pkg/send) | The methods of the RPC |
@@ -70,7 +71,7 @@ Three tests ask the system how much an ordinary user may still write, and fail w
 | `REPLAY_URL` | The door of the full replay beside it (`svm full-replay-live`), if one runs. Accounts that the last blocks have written come from there, proven by the bank hash of the block, and the results of transactions while the engine is away |
 | `SNAPSHOT_AUTO`, `SNAPSHOT_PEERS`, `SNAPSHOT_LAYER_DIR` | Whether it fetches updates by itself, from which validators, and into which folder |
 | `HISTORY_FREE_GB` | So much of the disk stays free. When there is less, the oldest volume goes. 200 unless set |
-| `HISTORY_OLDER_URL` | A second server of this kind, which is asked for blocks from before this one began |
+| `HISTORY_OLDER_URL` | Who is asked for blocks from before this one began: `blood-old serve`, or a second server of this kind |
 | `BLOOD_RPC_RATE_LIMIT_RPS` | Questions a second for one address. 500 unless set |
 | `BLOOD_PROOF_SIGNER_KEY_FILE` | The key that signs receipts for accounts |
 

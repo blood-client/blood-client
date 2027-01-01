@@ -1,0 +1,207 @@
+/// Answers about blocks and transactions of which everything is known already, as in the store of old blocks (`pkg/old`): nothing has to be
+/// looked up in the accounts, the addresses out of tables come with the transaction.
+namespace rpc_chain
+
+/// A transaction of the chain with all that is known about it.
+pub struct ToldTx {
+    pub raw: Vec<u8>
+    pub loaded_writable: Vec<codec.Key>
+    pub loaded_readonly: Vec<codec.Key>
+    /// What it did. Of a few old transactions nobody knows it.
+    pub effect: Option<history.TxEffect>
+}
+
+pub struct ToldHead {
+    pub slot: u64
+    pub parent: u64
+    pub time: i64
+    pub height: u64
+    pub blockhash: codec.Key
+    pub previous: codec.Key
+}
+
+/// One line in a list of transactions. `is_known` is false where nobody knows how it ended.
+pub struct ToldRow {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub time: i64
+    pub is_known: bool
+    pub err_json: Option<str>
+    pub memo: Option<str>
+}
+
+priv fn ToldTx.resolved(t: ToldTx) -> Option<ResolvedTx> {
+    let got: Option<codec.ParsedTx> = try codec.parse_transaction(t.raw.view_of())
+    let .Some(parsed) = move got else { return .None }
+    let named: u64 = 0
+    for table in parsed.address_table_lookups { named += table.writable_indexes.len() + table.readonly_indexes.len() }
+    let keys = parsed.account_keys.clone()
+    for k in t.loaded_writable { keys.push(k) }
+    for k in t.loaded_readonly { keys.push(k) }
+    let is_whole = named == t.loaded_writable.len() + t.loaded_readonly.len()
+    .Some(finish_resolve_tx(move parsed, move keys, t.loaded_writable.len(), t.loaded_readonly.len(), is_whole))
+}
+
+priv fn ToldTx.state(t: ToldTx) -> history.TxResultState {
+    match t.effect {
+        .Some(e) => match e.err_json { .Some(j) => .Err { err_json: j.clone() }, .None => .Ok },
+        .None => .Unknown,
+    }
+}
+
+priv fn time_json(time: i64) -> codec.JsonValue { if time > 0 { .Int(time) } else { .Null } }
+
+/// The signature that `getTransaction` asks for. Fails as the method itself does if the question is no good one.
+pub fn told_transaction_asked(params: codec.JsonValue) -> codec.Signature fails { ChainRpcError } {
+    let (sig, _, _) = parse_get_transaction_params(params)?
+    sig
+}
+
+/// `getTransaction` of a transaction that is known already.
+pub fn told_transaction(params: codec.JsonValue, slot: u64, time: i64, t: ToldTx) -> ChainRpcOutcome fails { ChainRpcError } {
+    let (_, _, form) = parse_get_transaction_params(params)?
+    let written = format_tx_full_resolved(form, t.raw.view_of(), t.resolved(), t.state(), t.effect)?
+    let out = assemble_get_transaction_outcome(slot, .None, .Some(time), move written)
+    ChainRpcOutcome { result: move out.result, blood: .None }
+}
+
+/// The slot that `getBlock` asks for, and whether it wants the transactions themselves.
+pub fn told_block_asked(params: codec.JsonValue) -> (u64, bool) fails { ChainRpcError } {
+    let slot = slot_param(params, 0u64, "slot must be a non-negative integer")?
+    let form = BlockForm.read(params)?
+    (slot, form.details != "none" && form.details != "signatures")
+}
+
+/// `getBlock` of a block that is known already. `signatures` are those of all its transactions; `txs` may stay empty if nobody wants them.
+pub fn told_block(params: codec.JsonValue, head: ToldHead, signatures: [codec.Signature], txs: [ToldTx]) -> ChainRpcOutcome fails { ChainRpcError } {
+    let form = BlockForm.read(params)?
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("blockHeight", .Uint(head.height)),
+        ("blockTime", time_json(head.time)),
+        ("blockhash", .Str(codec.key_to_base58(head.blockhash))),
+        ("parentSlot", .Uint(head.parent)),
+        ("previousBlockhash", .Str(codec.key_to_base58(head.previous))),
+    ]
+    if form.details == "signatures" {
+        let list: Vec<codec.JsonValue> = Vec.with_capacity(signatures.len())
+        for s in signatures { list.push(.Str(codec.sig_to_base58(s))) }
+        fields.push(("signatures", .Array(move list)))
+    } else if form.details != "none" {
+        let list: Vec<codec.JsonValue> = Vec.with_capacity(txs.len())
+        for t in txs {
+            list.push(if form.details == "accounts" {
+                format_tx_accounts_resolved(form.transactions, t.raw.view_of(), t.resolved(), t.state(), t.effect)?
+            } else {
+                format_tx_full_resolved(form.transactions, t.raw.view_of(), t.resolved(), t.state(), t.effect)?
+            })
+        }
+        fields.push(("transactions", .Array(move list)))
+    }
+    ChainRpcOutcome { result: .Object(move fields), blood: .None }
+}
+
+/// A line of `getSignaturesForAddress`. Every old block is final.
+pub fn ToldRow.rpc_json(r: ToldRow) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("signature", .Str(codec.sig_to_base58(r.signature))),
+        ("slot", .Uint(r.slot)),
+        ("memo", json_opt_str(r.memo)),
+        ("blockTime", time_json(r.time)),
+        ("confirmationStatus", .Str("finalized")),
+    ]
+    if r.is_known { fields.push(("err", err_option_to_json(r.err_json))) }
+    .Object(move fields)
+}
+
+/// An entry of `getSignatureStatuses`.
+pub fn ToldRow.status_json(r: ToldRow) -> codec.JsonValue {
+    let err = err_option_to_json(r.err_json)
+    let status: codec.JsonValue = if r.err_json is .Some(_) { .Object([("Err", json_clone(err))]) } else { .Object([("Ok", .Null)]) }
+    .Object([
+        ("slot", .Uint(r.slot)),
+        ("confirmations", .Null),
+        ("err", move err),
+        ("status", move status),
+        ("confirmationStatus", .Str("finalized")),
+    ])
+}
+
+priv fn ToldRow.status_word(r: ToldRow) -> str {
+    tx_exec_status_str(r.is_known, match r.err_json { .Some(s) => .Some(s.clone()), .None => .None })
+}
+
+/// A line of `GET /state/signatures/:address`.
+pub fn ToldRow.rest_json(r: ToldRow) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("signature", .Str(codec.sig_to_base58(r.signature))),
+        ("slot", .Uint(r.slot)),
+        ("execVerified", .Bool(r.is_known)),
+        ("status", .Str(r.status_word())),
+    ]
+    if r.is_known { fields.push(("err", err_option_to_json(r.err_json))) }
+    fields.push(("memo", json_opt_str(r.memo)))
+    fields.push(("blockTime", .Int(r.time)))
+    fields.push(("confirmationStatus", .Str("finalized")))
+    .Object(move fields)
+}
+
+/// `GET /state/block/:slot` of a block that is known already. `votes` are those of its transactions that only vote and are not kept.
+pub fn told_rest_block(head: ToldHead, rows: [ToldRow], votes: u64) -> codec.JsonValue {
+    let signatures: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+    let txs: Vec<codec.JsonValue> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let sig = codec.sig_to_base58(r.signature)
+        signatures.push(.Str(sig.clone()))
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(move sig)),
+            ("execVerified", .Bool(r.is_known)),
+            ("status", .Str(r.status_word())),
+        ]
+        if r.is_known { fields.push(("err", err_option_to_json(r.err_json))) }
+        txs.push(.Object(move fields))
+    }
+    .Object([
+        ("found", .Bool(true)),
+        ("slot", .Uint(head.slot)),
+        ("blockhash", .Str(codec.key_to_base58(head.blockhash))),
+        ("parentSlot", .Uint(head.parent)),
+        ("blockTime", .Int(head.time)),
+        ("txCount", .Uint(rows.len() + votes)),
+        ("signatures", .Array(move signatures)),
+        ("transactions", .Array(move txs)),
+    ])
+}
+
+/// `GET /state/tx/:sig` of a transaction that is known already.
+pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx) -> codec.JsonValue {
+    let is_known = t.effect is .Some(_)
+    let err: Option<str> = match t.effect {
+        .Some(e) => match e.err_json { .Some(j) => .Some(j.clone()), .None => .None },
+        .None => .None,
+    }
+    let signers: Vec<codec.JsonValue> = []
+    let programs: Vec<codec.JsonValue> = []
+    let fee: u64 = codec.SIGNATURE_FEE_LAMPORTS
+    let got: Option<codec.ParsedTx> = try codec.parse_transaction(t.raw.view_of())
+    if got is .Some(parsed) {
+        let (told, _) = codec.tx_compute_budget_fee(parsed)
+        fee = told
+        for k in codec.tx_signers(parsed) { signers.push(.Str(codec.key_to_base58(k))) }
+        for k in codec.tx_invoked_programs(parsed) { programs.push(.Str(codec.key_to_base58(k))) }
+    }
+    if t.effect is .Some(e) { fee = e.fee }
+    let word = tx_exec_status_str(is_known, match err { .Some(s) => .Some(s.clone()), .None => .None })
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("found", .Bool(true)),
+        ("slot", .Uint(slot)),
+        ("blockTime", .Int(time)),
+        ("fee", .Uint(fee)),
+        ("execVerified", .Bool(is_known)),
+        ("status", .Str(move word)),
+    ]
+    if is_known { fields.push(("err", err_option_to_json(err))) }
+    fields.push(("rawBase64", .Str(codec.base64_encode(t.raw.view_of()))))
+    fields.push(("signers", .Array(move signers)))
+    fields.push(("programs", .Array(move programs)))
+    .Object(move fields)
+}

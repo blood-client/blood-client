@@ -1,0 +1,123 @@
+namespace old
+
+priv fn arg_u64(args: [str], i: u64, fallback: u64) -> u64 {
+    if i >= args.len() { return fallback }
+    let n: Option<u64> = try std.num.parse_u64(args[i])
+    n ?? fallback
+}
+
+/// How small groups of real blocks become, and how fast. Reads the beginning of a piece of the archive.
+priv fn measure(path: str, blocks: u64, most: u64, skip: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let all = std.bytes.Bytes.with_capacity(300_000_000)
+    let _ = std.sys.Fs.read_at(fd, 0, 290_000_000, mut all)?
+    let b = all.view_of()
+    let st = CarState.new()
+    let pos: u64 = 0
+    let job = GroupJob { seq: 0, part: 0, blocks: [], ends_part: false }
+    let sums: Vec<(u64, u64)> = Vec.filled(ROWS, (0u64, 0u64))
+    let txs: u64 = 0
+    let plain: u64 = 0
+    let small: u64 = 0
+    let keys: u64 = 0
+    let groups: u64 = 0
+    let ns: u64 = 0
+    let seen: u64 = 0
+    while groups < most {
+        let got: Option<Option<OldBlock>> = try car_next(b, mut pos, 0, mut st)
+        let .Some(.Some(block)) = move got else { break }
+        seen += 1
+        if seen <= skip { continue }
+        job.blocks.push(move block)
+        if job.blocks.len() < blocks { continue }
+        let t0 = std.sys.Clock.now()
+        let taker = Taker.new()
+        let g = take_group(job, mut taker)
+        ns += std.sys.Clock.now() - t0
+        if !g.fault.is_empty() { std.sys.Stdio.eprintln("FAULT: ${g.fault}") }
+        let s = taker.sizes()
+        for i in 0u64..ROWS { sums[i] = (sums[i].0 + s[i].0, sums[i].1 + s[i].1) }
+        txs += g.sigs.len() / 64
+        plain += g.plain
+        small += g.frame.len()
+        keys += g.keys.len()
+        groups += 1
+        std.sys.Stdio.eprintln("group $groups: ${g.sigs.len() / 64} transactions, ${g.plain} -> ${g.frame.len()}, ${g.keys.len()} addresses, ${taker.whole} + ${taker.whole_did} kept whole, ${g.wrong} wrong, ${g.unread} unread")
+        job.blocks = []
+    }
+    if txs == 0 { return }
+    std.sys.Stdio.eprintln("groups of ${blocks}: $txs transactions, each ${plain / txs} -> ${small / txs} bytes, ${keys * 3 / txs} for the numbers of its addresses; ${ns / txs / 1000} us each")
+    for i in 0u64..ROWS { std.sys.Stdio.eprintln("row $i: ${sums[i].0 * 10 / txs} -> ${sums[i].1 * 10 / txs} tenths") }
+}
+
+/// For looking at a store by hand: a slot, a signature, or an address.
+priv fn ask(s: OldStore, q: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let slot: Option<u64> = try std.num.parse_u64(q)
+    let sig: Option<codec.Signature> = try codec.sig_from_base58(q)
+    let key: Option<codec.Key> = try codec.key_from_base58(q)
+    if slot is .Some(n) {
+        if s.block(n) is .Some(b) {
+            codec.json_write(rpc_chain.told_rest_block(s.head(b), s.block_rows(n).view_of(), 0), mut out)
+        }
+    } else if sig is .Some(x) {
+        if s.find(x) is .Some(at) {
+            let got: Option<(u64, i64, rpc_chain.ToldTx)> = try s.transaction(at)
+            if got is .Some(t) {
+                let params: codec.JsonValue = .Array([.Str(q.clone()), .Object([("maxSupportedTransactionVersion", .Uint(1))])])
+                match try rpc_chain.told_transaction(params, t.0, t.1, t.2) {
+                    .Ok(o) => codec.json_write(o.result, mut out),
+                    .Err(e) => out.push_str(e.message),
+                }
+            } else { out.push_str("its group does not open") }
+        }
+    } else if key is .Some(k) {
+        for r in s.list(k, .None, .None, 10) { codec.json_write(r.rpc_json(), mut out); out.push_str("\n") }
+    }
+    let ns = std.sys.Clock.now() - t0
+    std.sys.Stdio.eprintln("$q: ${ns / 1000} us, ${out.len()} bytes: ${pb_text(out.view_of()[..std.num.min(out.len(), 3000)])}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let a = args.view_of()
+        if a.len() > 1 && a[0] == "measure" {
+            let _ = try measure(a[1], arg_u64(a, 2, 8), arg_u64(a, 3, 4), arg_u64(a, 4, 0))
+            return 0u8
+        }
+        if a.len() > 2 && a[0] == "serve" {
+            let plan = ServePlan { store: a[1].clone(), port: arg_u64(a, 2, 8_191).to_u16(), beside: if a.len() > 3 { a[3].clone() } else { "" }, workers: arg_u64(a, 4, 16) }
+            return match try serve(plan) {
+                .Ok(_) => 0u8,
+                .Err(_) => { std.sys.Stdio.eprintln("the port ${plan.port} cannot be opened"); 1u8 },
+            }
+        }
+        if a.len() > 2 && a[0] == "ask" {
+            let s = OldStore.open(a[1])
+            let n = s.refresh()
+            std.sys.Stdio.eprintln("$n parts")
+            for q in a[2..] { ask(s, q) }
+            s.close()
+            return 0u8
+        }
+        if a.len() > 4 && a[0] == "read" {
+            let epoch = arg_u64(a, 3, 0)
+            let plan = ReadPlan {
+                raw: a[1].clone(), store: a[2].clone(), epoch, workers: arg_u64(a, 4, 4), keeps: a.len() > 5 && a[5] == "keep",
+                from_piece: arg_u64(a, 6, 0), pieces: arg_u64(a, 7, 1_000_000),
+            }
+            return match try read_epoch(plan) {
+                .Ok(_) => { std.sys.Stdio.eprintln("epoch $epoch is read"); 0u8 },
+                .Err(e) => { std.sys.Stdio.eprintln("epoch $epoch: ${e.message()}"); 1u8 },
+            }
+        }
+        std.sys.Stdio.eprintln("blood-old read <pieces> <parts> <epoch> <workers> [keep|give] [<from piece>] [<so many pieces>]")
+        std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>]")
+        std.sys.Stdio.eprintln("blood-old ask <parts> <slot, signature or address> ...")
+        std.sys.Stdio.eprintln("blood-old measure <file> <blocks> <groups> <blocks to leave out>")
+        2u8
+    }
+}
