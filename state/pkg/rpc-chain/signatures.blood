@@ -52,8 +52,17 @@ priv fn OpenUnverified.refuse_unless(o: OpenUnverified, fine: bool) -> Option<co
     }
 }
 
+/// The newest block that a list of signatures goes to: how everything in it ended is known, and it is final, so nothing that stands in a list
+/// is ever taken back. Where nobody tells which blocks are final, the first has to do.
+priv fn listed_up_to(slot: u64, settled: u64, finalized: u64, ctx: ChainContext) -> u64 {
+    let known = std.num.min(slot, settled)
+    if ctx.votor_finalized_slot > 0u64 { std.num.min(known, finalized) } else { known }
+}
+
+/// A transaction whose block is not final yet is `processed`, also if it is proven already how it ended: the block can still be left behind. Finality is
+/// one block away, so there is nothing in between to call `confirmed`.
 pub fn confirmation_status_str(slot: u64, finalized: u64) -> str {
-    if slot <= finalized { "finalized" } else { "confirmed" }
+    if slot <= finalized { "finalized" } else { "processed" }
 }
 
 // ============================================================================
@@ -393,7 +402,7 @@ pub fn rpc_get_signatures_for_address(
         let settled = hist.settled_slot()
         if hist.tip_slot() > 0 {
             at = AnswerSlot {
-                slot: std.num.min(at.slot, settled),
+                slot: listed_up_to(at.slot, settled, finalized, ctx),
                 finalized: at.finalized,
                 min_context_slot: at.min_context_slot,
             }
@@ -560,7 +569,7 @@ pub fn prepare_get_signatures_for_address_offlock(
         let settled = hist.settled_slot()
         if hist.tip_slot() > 0 {
             at = AnswerSlot {
-                slot: std.num.min(at.slot, settled),
+                slot: listed_up_to(at.slot, settled, finalized, ctx),
                 finalized: at.finalized,
                 min_context_slot: at.min_context_slot,
             }

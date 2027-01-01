@@ -403,6 +403,16 @@ pub fn ResultsRow.ending(row: ResultsRow, rank: u32) -> TxResultState {
     }
 }
 
+/// Puts another text in the place of a known error. What went fine stays fine and what failed stays failed.
+pub fn ResultsRow.correct_error(mut row: ResultsRow, rank: u32, err_json: str) -> bool {
+    if !row_is_known(row, rank) || (failed_find(row.failed, rank) is .None) {
+        return false
+    }
+    let eidx: u16 = row.intern_error(err_json)
+    failed_upsert(mut row.failed, rank, eidx)
+    true
+}
+
 /// Checks whether every stored non-vote rank in `stored_ranks` is resolved (either confirmed or
 /// permanently disputed-locked after `>= RESULTS_MOST_PEERS` contradictions).
 pub fn ResultsRow.is_block_resolved(row: ResultsRow, stored_ranks: Vec<u32>) -> bool {
@@ -864,12 +874,38 @@ struct DeadlineLagEntry {
     held_slot: u64
 }
 
+/// A block whose endings the full replay has told. Its bank hash is the chain's, and that hash proves every balance: so also which
+/// transactions failed, but not the words of an error. So the validators are still asked about it, a second one if the first
+/// writes another error.
+struct ProvenBlock {
+    blockhash: codec.Key
+    /// Who has been heard about it.
+    heard: Vec<str>
+    /// The errors that were written otherwise.
+    others: Vec<(u32, str)>
+}
+
+/// What a validator has written about a block that the full replay had told before.
+@derive(Copy, Eq)
+pub struct ProvenCheck {
+    /// Whether this block was still waiting for a validator.
+    pub was_wanted: bool = false
+    /// Endings it gives the other way round: fine for a failed one or failed for a fine one. The bank hash speaks against it.
+    pub turned: u64 = 0u64
+    /// Errors that it writes otherwise.
+    pub other_error: u64 = 0u64
+    /// Errors that two validators write the same way, and that stand as they write them from now on.
+    pub corrected: u64 = 0u64
+}
+
 pub struct ResultsState {
     pub rows: Vec<ResultsRow>
     pub row_index: std.Map<u64, u64> // slot -> index in `rows`
     pub slot_txs: std.Map<u64, Vec<TxSigRank>>
     priv slot_txs_blockhash: std.Map<u64, codec.Key>
     pending: Vec<PendingBlockQuorum>
+    /// Blocks that the full replay has told and no validator has been held against yet.
+    proven: std.Map<u64, ProvenBlock>
     deadline_queue: Vec<DeadlineLagEntry>
     pub head_start_slots: u64
     pub dirty: bool
@@ -884,6 +920,7 @@ pub fn ResultsState.new() -> ResultsState {
         slot_txs: std.Map.new<u64, Vec<TxSigRank>>(),
         slot_txs_blockhash: std.Map.new<u64, codec.Key>(),
         pending: [],
+        proven: std.Map.new<u64, ProvenBlock>(),
         deadline_queue: [],
         head_start_slots: DEADLINE_HEAD_START_SLOTS,
         dirty: false,
@@ -1594,29 +1631,192 @@ pub fn ResultsState.record_peer_block(
     }
     results_mark_dirty(mut rs, slot)
 
-    if rs.row_index.get_cloned(slot) is .Some(ridx) {
-        let all_done: bool = match rs.slot_txs.get_view(slot) {
-            .Some(txs) => {
-                let done: bool = true
-                let ti: u64 = 0u64
-                while ti < txs.len() {
-                    if !rs.rows[ridx].is_rank_finalized(txs[ti].rank) {
-                        done = false
-                        break
-                    }
-                    ti = ti + 1u64
+    if settle_block_if_all_known(mut rs, slot) {
+        // Nobody is waited for any more, so the votes can go.
+        try { let _ = rs.pending.remove(b_idx)? } catch { std.NotFound => {} }
+    }
+    true
+}
+
+/// Marks the block as settled if the ending of everything in it is known.
+priv fn settle_block_if_all_known(mut rs: ResultsState, slot: u64) -> bool {
+    let ridx: u64 = match rs.row_index.get_cloned(slot) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let all_done: bool = match rs.slot_txs.get_view(slot) {
+        .Some(txs) => {
+            let done: bool = true
+            let ti: u64 = 0u64
+            while ti < txs.len() {
+                if !rs.rows[ridx].is_rank_finalized(txs[ti].rank) {
+                    done = false
+                    break
                 }
-                done
-            },
-            .None => false,
+                ti = ti + 1u64
+            }
+            done
+        },
+        .None => false,
+    }
+    if all_done {
+        rs.rows[ridx].stored_settled = true
+    }
+    all_done
+}
+
+/// The endings of a block as the full replay tells them, only once its bank hash is the chain's: they hold at once, without a validator. What was
+/// known before stays as it is. Gives whether something is settled that was not, as `record_peer_block` does.
+pub fn ResultsState.record_proven_block(
+    mut rs: ResultsState,
+    chain: ChainState,
+    slot: u64,
+    blockhash: codec.Key,
+    told: [ToldEnding],
+) -> bool {
+    if told.is_empty() {
+        return false
+    }
+    let crow: ChainRow = match chain.canonical_row(slot) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if crow.blockhash != blockhash {
+        return false
+    }
+    if rs.row_index.get_cloned(slot) is .Some(ridx) {
+        if rs.rows[ridx].blockhash == blockhash && rs.rows[ridx].stored_settled {
+            return false
         }
-        if all_done {
-            // Nobody is waited for any more, so the votes can go.
-            rs.rows[ridx].stored_settled = true
-            try { let _ = rs.pending.remove(b_idx)? } catch { std.NotFound => {} }
+    }
+    let changed: bool = false
+    let n: u64 = 0u64
+    while n < told.len() {
+        let rk: u32 = told[n].rank
+        let here: u64 = n
+        n = n + 1u64
+        if rk >= RESULTS_MAX_TRACKED_TXS {
+            continue
+        }
+        let min_txs: u32 = rk + 1u32
+        let eff_txs: u32 = if crow.total_tx_count > min_txs { crow.total_tx_count } else { min_txs }
+        let idx: u64 = ensure_results_row_idx(mut rs, slot, blockhash, eff_txs)
+        if rs.rows[idx].is_rank_finalized(rk) {
+            continue
+        }
+        rs.rows[idx].set_confirmed(rk, clone_opt_str(told[here].err_json))
+        changed = true
+    }
+    if !changed {
+        return false
+    }
+    rs.has_verified = true
+    results_mark_dirty(mut rs, slot)
+    rs.proven.insert(slot, ProvenBlock { blockhash, heard: [], others: [] })
+
+    if settle_block_if_all_known(mut rs, slot) {
+        let i: u64 = 0u64
+        while i < rs.pending.len() {
+            if rs.pending[i].slot == slot && rs.pending[i].blockhash == blockhash {
+                try { let _ = rs.pending.remove(i)? } catch { std.NotFound => {} }
+                break
+            }
+            i = i + 1u64
         }
     }
     true
+}
+
+/// Whether a validator is still to be asked about a block that the full replay has told.
+pub fn ResultsState.wants_check(rs: ResultsState, slot: u64, blockhash: codec.Key) -> bool {
+    match rs.proven.get_view(slot) {
+        .Some(p) => p.blockhash == blockhash,
+        .None => false,
+    }
+}
+
+/// Holds what a validator writes about a block against what the full replay has told. One that writes the same is enough. If it writes another
+/// error, a second one is asked, and the error that both write stands from then on. An ending is never turned round: some validators write
+/// "fine" next to everything, and the bank hash has proven it.
+pub fn ResultsState.check_proven_block(
+    mut rs: ResultsState,
+    peer_id: str,
+    slot: u64,
+    blockhash: codec.Key,
+    told: [ToldEnding],
+) -> ProvenCheck {
+    let got: ProvenCheck = ProvenCheck {}
+    let norm_peer: str = normalize_peer_id(peer_id)
+    if norm_peer.len() == 0u64 || told.is_empty() || !rs.wants_check(slot, blockhash) {
+        return got
+    }
+    let ridx: u64 = match rs.row_index.get_cloned(slot) {
+        .Some(i) => i,
+        .None => return got,
+    }
+    if rs.rows[ridx].blockhash != blockhash {
+        return got
+    }
+    let heard: Vec<str> = []
+    let before: Vec<(u32, str)> = []
+    if rs.proven.get_view(slot) is .Some(p) {
+        for h in p.heard {
+            if h == norm_peer {
+                return got
+            }
+            heard.push(h.clone())
+        }
+        for o in p.others {
+            before.push((o.0, o.1.clone()))
+        }
+    }
+    got.was_wanted = true
+
+    let others: Vec<(u32, str)> = []
+    for t in told {
+        match rs.rows[ridx].ending(t.rank) {
+            .Unknown => {},
+            .Ok => {
+                if t.err_json is .Some(_) {
+                    got.turned += 1u64
+                }
+            },
+            .Err { err_json } => match t.err_json {
+                .None => {
+                    got.turned += 1u64
+                },
+                .Some(e) => {
+                    if e != err_json {
+                        others.push((t.rank, e.clone()))
+                    }
+                },
+            },
+        }
+    }
+    got.other_error = others.len()
+
+    for o in others {
+        for b in before {
+            if b.0 == o.0 && b.1 == o.1 {
+                if rs.rows[ridx].correct_error(o.0, o.1) {
+                    got.corrected += 1u64
+                }
+                break
+            }
+        }
+    }
+    if got.corrected > 0u64 {
+        results_mark_dirty(mut rs, slot)
+    }
+
+    // One is enough if it writes the same, and after two nothing more is to be learned.
+    if others.is_empty() || !heard.is_empty() {
+        let _ = rs.proven.remove(slot)
+    } else {
+        heard.push(norm_peer)
+        rs.proven.insert(slot, ProvenBlock { blockhash, heard: move heard, others: move others })
+    }
+    got
 }
 
 /// Looks up the confirmed transaction result for `(slot, blockhash, rank)`.
@@ -1783,6 +1983,16 @@ pub fn ResultsState.recompute_settled_and_deadline(
                 try { let _ = rs.pending.remove(pi)? } catch { std.NotFound => break }
             } else {
                 pi = pi + 1u64
+            }
+        }
+        if rs.proven.len() > RESULTS_TOLD_SLOTS + 64u64 {
+            let pkeys: Vec<u64> = rs.proven.keys()
+            let pki: u64 = 0u64
+            while pki < pkeys.len() {
+                if pkeys[pki] < cutoff {
+                    let _ = rs.proven.remove(pkeys[pki])
+                }
+                pki = pki + 1u64
             }
         }
         // Amortize sweep every 64 blocks while keeping `slot_txs` strictly <= RESULTS_TOLD_SLOTS + 64!

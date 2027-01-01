@@ -154,22 +154,83 @@ pub struct EngineEndpoint {
     pub base_path: str
 }
 
-/// So long the full replay tells the results after the engine did not answer. An engine that has just been started does not know every balance yet.
-pub const STAND_IN_AFTER_ERROR_MS: u64 = 180_000u64
-/// So long if the engine is only behind.
-pub const STAND_IN_AFTER_LAG_MS: u64 = 30_000u64
-/// The engine is behind if it has been asked so often for the next block, and that many slots are here already.
-pub const STAND_IN_LAG_ASKED: u64 = 3u64
+// The full replay comes first. It tells nothing about a block before its own bank hash is the one that stands in the block, so what it tells is
+// proven and holds at once. Our engine stands in for it while it does not answer or is behind.
+
+/// The replay tells a block about 60 ms after the last piece of it has arrived, so it is asked for the next one this often.
+pub const REPLAY_NEXT_BLOCK_MS: u64 = 20u64
+/// It runs beside us: it answers at once or not at all.
+pub const REPLAY_CONNECT_TIMEOUT_MS: u64 = 500u64
+pub const REPLAY_IO_TIMEOUT_MS: u64 = 1_500u64
+/// The replay is behind if that many slots are here already, and it has had nothing new for so long. Its slowest block took 356 ms.
 pub const STAND_IN_LAG_SLOTS: u64 = 5u64
-/// The replay keeps its results only while somebody asks for them: it is asked this often when nobody needs it.
+pub const STAND_IN_LAG_MS: u64 = 600u64
+/// How often it is looked at whether a replay that was behind has caught up.
+pub const REPLAY_LOOK_MS: u64 = 1_000u64
+/// A replay that does not answer is left alone for so long, each time twice as long as before.
+pub const REPLAY_FIRST_PAUSE_MS: u64 = 5_000u64
+pub const REPLAY_MOST_PAUSE_MS: u64 = 60_000u64
+/// Engine and replay keep their results only while somebody asks for them: the engine is asked this often when nobody needs it.
 pub const STAND_IN_WARM_MS: u64 = 60_000u64
-/// A replay that does not answer either is left alone for so long.
-pub const STAND_IN_AGAIN_MS: u64 = 10_000u64
+
+/// Who is asked for the results.
+priv struct ResultsTurn {
+    /// The engine is asked.
+    is_engine: bool
+    /// From when on the replay is looked at again.
+    look_again_ns: u64
+    /// How long it is left alone when it does not answer.
+    pause_ms: u64
+    /// Since when it has been behind, or 0.
+    behind_since_ns: u64
+}
+
+priv fn ResultsTurn.new(has_replay: bool) -> ResultsTurn {
+    ResultsTurn { is_engine: !has_replay, look_again_ns: 0u64, pause_ms: REPLAY_FIRST_PAUSE_MS, behind_since_ns: 0u64 }
+}
+
+/// The replay answers, but the engine is further.
+priv fn ResultsTurn.replay_is_behind(mut t: ResultsTurn, now_ns: u64) {
+    t.is_engine = true
+    t.behind_since_ns = 0u64
+    t.look_again_ns = now_ns.saturating_add(REPLAY_LOOK_MS * 1_000_000u64)
+}
+
+/// The replay does not answer, or not in a way that can be read.
+priv fn ResultsTurn.replay_is_gone(mut t: ResultsTurn, now_ns: u64) {
+    t.is_engine = true
+    t.behind_since_ns = 0u64
+    t.look_again_ns = now_ns.saturating_add(t.pause_ms.saturating_mul(1_000_000u64))
+    t.pause_ms = std.num.min(t.pause_ms.saturating_mul(2u64), REPLAY_MOST_PAUSE_MS)
+}
+
+priv fn ResultsTurn.replay_is_back(mut t: ResultsTurn) {
+    t.is_engine = false
+    t.behind_since_ns = 0u64
+    t.pause_ms = REPLAY_FIRST_PAUSE_MS
+}
+
+/// The replay is beside us, so it is asked more often and waited for less long.
+priv fn eng_replay_timing(timing: EngineListenerTiming) -> EngineListenerTiming {
+    let t = timing
+    t.next_block_ms = REPLAY_NEXT_BLOCK_MS
+    t.connect_timeout_ms = std.num.min(timing.connect_timeout_ms, REPLAY_CONNECT_TIMEOUT_MS)
+    t.io_timeout_ms = std.num.min(timing.io_timeout_ms, REPLAY_IO_TIMEOUT_MS)
+    t
+}
 
 /// The version byte of an answer with results. The replay's has to be 2, for its accounts stand in Solana's order.
 priv fn eng_bres_version(raw: [u8]) -> u8 {
     if raw.len() < ENG_BRES_MIN_FRAME_BYTES { return 0u8 }
     raw[ENG_BRES_AHEAD_LEN + 4u64]
+}
+
+/// Whether this is the block that comes right after `newest`, or `newest` itself. A replay that has just been started has none of the blocks before.
+priv fn eng_bres_follows(raw: [u8], newest: u64) -> bool {
+    if raw.len() < ENG_BRES_MIN_FRAME_BYTES { return false }
+    let slot = std.bytes.load_u64_le(raw, ENG_BRES_AHEAD_LEN + 5u64)
+    let parent = std.bytes.load_u64_le(raw, ENG_BRES_AHEAD_LEN + 13u64)
+    slot >= newest && parent <= newest
 }
 
 /// Returns the exact request target `<base_path>/market/results/<slot>`.
@@ -2102,6 +2163,18 @@ priv fn eng_paid_is_in_doubt(
     exact_lam != .Some(sum)
 }
 
+/// A told block, held against the one that is recorded here.
+priv struct HeardBlock {
+    slot: u64
+    blockhash: codec.Key
+    blk: history.StoredBlockRecord
+    /// The transactions whose balances can be told too.
+    ran: Vec<tap.RanTx>
+    /// How every transaction ended that the full replay has told, also where an address table is still missing. Empty for the engine's word.
+    endings: Vec<history.ToldEnding>
+}
+
+/// `is_proven`: the full replay has told it. Then no account is in doubt, for its bank hash is the chain's.
 priv fn read_just_run_offlock_view_inner(
     j: tap.JustRun,
     stores_cell: evloop.PublishedCell<StoreViews>,
@@ -2109,7 +2182,8 @@ priv fn read_just_run_offlock_view_inner(
     exact: tap.ExactState,
     registry: tap.RuntimePayeeRegistry,
     cached_rev_shared: Option<bool>,
-) -> Option<(u64, codec.Key, history.StoredBlockRecord, Vec<tap.RanTx>)> needs { std.sys.Fs } fails { tap.TapError } {
+    is_proven: bool,
+) -> Option<HeardBlock> needs { std.sys.Fs } fails { tap.TapError } {
     if validate_bres_frame_bounds(j.raw.view_of()) is .Err(_) {
         fail tap.TapError.Truncated
     }
@@ -2121,7 +2195,7 @@ priv fn read_just_run_offlock_view_inner(
     let sv_ref = stores_cell.load()
     defer std.sync.Shared.release(move sv_ref)
 
-    let ran = sv_ref.with { sv =>
+    let (ran, endings) = sv_ref.with { sv =>
         let is_shared = match cached_rev_shared {
             .Some(b) => b,
             .None => match try sv.acct_view.get(tap.BLOCK_REVENUE_SHARING_FEATURE) {
@@ -2141,9 +2215,17 @@ priv fn read_just_run_offlock_view_inner(
         dec_cache.insert(codec.WRAPPED_SOL_MINT, 9u8)
 
         let out: Vec<tap.RanTx> = Vec.with_capacity(told.len())
+        let ends: Vec<history.ToldEnding> = Vec.with_capacity(if is_proven { blk.txs.len() } else { 0u64 })
         for ti in 0u64..blk.txs.len() {
             let tx = blk.txs[ti]
             let .Some(raw_eff) = told.remove(tx.signature) else { continue }
+            if is_proven {
+                ends.push(history.ToldEnding {
+                    rank: tx.rank,
+                    sig_prefix: eng_sig_prefix20(tx.signature),
+                    err_json: eng_clone_opt_str(raw_eff.err),
+                })
+            }
             let .Some((parsed, all_keys, loaded_w, loaded_r)) =
                 eng_resolve_tx_keys_view(tx.raw_tx.view_of(), sv.acct_view, hist_lock, mut alt_cache)
             else {
@@ -2157,6 +2239,7 @@ priv fn read_just_run_offlock_view_inner(
             }
             let in_doubt = false
             for ki in 0u64..all_keys.len() {
+                if is_proven { break }
                 if eng_paid_is_in_doubt(
                     mut votes_cache,
                     also_votes,
@@ -2207,10 +2290,10 @@ priv fn read_just_run_offlock_view_inner(
                 effect: move eff,
             })
         }
-        move out
+        (move out, move ends)
     }
     let bh = blk.blockhash
-    .Some((j.slot, bh, move blk, move ran))
+    .Some(HeardBlock { slot: j.slot, blockhash: bh, blk: move blk, ran: move ran, endings: move endings })
 }
 
 /// Parses and validates a `tap.JustRun` engine block 100% OFF `stores_lock` and OFF `hist_lock`
@@ -2223,7 +2306,13 @@ pub fn read_just_run_offlock_view(
     exact: tap.ExactState,
     registry: tap.RuntimePayeeRegistry,
 ) -> Option<(u64, codec.Key, history.StoredBlockRecord, Vec<tap.RanTx>)> needs { std.sys.Fs } fails { tap.TapError } {
-    read_just_run_offlock_view_inner(j, stores_cell, hist_lock, exact, registry, .None)?
+    match read_just_run_offlock_view_inner(j, stores_cell, hist_lock, exact, registry, .None, false)? {
+        .Some(heard) => {
+            let HeardBlock { slot, blockhash, blk, ran, endings: _ } = move heard
+            .Some((slot, blockhash, move blk, move ran))
+        },
+        .None => .None,
+    }
 }
 
 /// Validates untrusted `BRES` bounds BEFORE invoking `tap.JustRun.read` directly against an
@@ -2377,9 +2466,10 @@ priv fn apply_engine_just_run_offlock_inner(
     cached_rev_shared: Option<bool>,
     notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
     stats: Option<EngineListenerStats>,
+    is_proven: bool,
 ) -> EngineBlockApplyOutcome needs { std.sys.Fs } {
-    // Never submit retracted `ENGINE_WITNESS_ID` votes or first words.
-    if waiting_lock is .Some(wl) {
+    // Never submit retracted `ENGINE_WITNESS_ID` votes or first words. What the engine takes back says nothing against the full replay.
+    if !is_proven && waiting_lock is .Some(wl) {
         let is_ret = wl.with_mutex { w => w.is_retracted(j.slot) }
         if is_ret {
             return .Applied {
@@ -2400,6 +2490,7 @@ priv fn apply_engine_just_run_offlock_inner(
             mv.exact,
             registry,
             cached_rev_shared,
+            is_proven,
         )
     }
     std.sync.Shared.release(move exact_copy)
@@ -2407,12 +2498,13 @@ priv fn apply_engine_just_run_offlock_inner(
         .Ok(o) => move o,
         .Err(_) => return .Invalid { msg: "malformed BRES frame" },
     }
-    let .Some((slot, blockhash, blk, ran_list)) = move heard_opt else {
+    let .Some(heard) = move heard_opt else {
         return .NotRecordedYet
     }
+    let HeardBlock { slot, blockhash, blk, ran: ran_list, endings } = move heard
 
     // Re-check retraction right before submitting `ENGINE_WITNESS_ID` witness votes.
-    if waiting_lock is .Some(wl) {
+    if !is_proven && waiting_lock is .Some(wl) {
         let is_ret = wl.with_mutex { w => w.is_retracted(slot) }
         if is_ret {
             return .Applied {
@@ -2435,7 +2527,7 @@ priv fn apply_engine_just_run_offlock_inner(
     }
 
     // 2. Sub-millisecond RAM-only `hist_lock`: check for 2-peer contradictions + record
-    //    `ENGINE_WITNESS_ID` vote so 1 agreeing peer immediately settles the block.
+    //    `ENGINE_WITNESS_ID` vote so 1 agreeing peer immediately settles the block. The word of the full replay settles it alone.
     let (contradict_flags, newly_settled, settled_s, deadline_s, tip_s, first_s) =
         hist_lock.with_mutex { mut hist =>
             let flags: Vec<bool> = Vec.with_capacity(ran_list.len())
@@ -2444,7 +2536,15 @@ priv fn apply_engine_just_run_offlock_inner(
                 let bad = match rs {
                     .Unknown => false,
                     .Ok => !tap.is_same_err_json(.None, eng_clone_opt_str(ran_list[i].effect.err)),
-                    .Err { err_json } => !tap.is_same_err_json(.Some(err_json), eng_clone_opt_str(ran_list[i].effect.err)),
+                    .Err { err_json } => {
+                        if is_proven && ran_list[i].effect.err is .Some(_) {
+                            // Two validators have written this error before. Their words for it stand.
+                            ran_list[i].effect.err = .Some(err_json.clone())
+                            false
+                        } else {
+                            !tap.is_same_err_json(.Some(err_json), eng_clone_opt_str(ran_list[i].effect.err))
+                        }
+                    },
                 }
                 flags.push(bad)
             }
@@ -2459,7 +2559,9 @@ priv fn apply_engine_just_run_offlock_inner(
                     })
                 }
             }
-            let settled_now = if !clean_votes.is_empty() {
+            let settled_now = if is_proven {
+                hist.record_proven_block(slot, blockhash, endings.view_of())
+            } else if !clean_votes.is_empty() {
                 hist.record_peer_block(ENGINE_WITNESS_ID, slot, blockhash, clean_votes.view_of())
             } else {
                 false
@@ -2505,7 +2607,7 @@ priv fn apply_engine_just_run_offlock_inner(
     }
 
     let txs_heard = clean_ran.len()
-    if contradicted {
+    if contradicted && !is_proven {
         // Persist 2-peer contradiction in `waiting_lock` so the next `wrong_from == 0` frame
         // cannot reset `engine_wrong = false` 200 ms later!
         if waiting_lock is .Some(wl) {
@@ -2527,7 +2629,7 @@ priv fn apply_engine_just_run_offlock_inner(
     } else {
         // 3. Sub-millisecond `first_words_lock`: record validated first words & packed effects!
         let _ = first_words_lock.with_mutex { mut fw =>
-            try fw.put_block_words(slot, blockhash, clean_ran.view_of())
+            try fw.put_block_words(slot, blockhash, clean_ran.view_of(), is_proven)
         }
     }
 
@@ -2541,7 +2643,7 @@ priv fn apply_engine_just_run_offlock_inner(
     // 4. Build & emit non-blocking young-tx stream notifications 100% OFF every lock!
     //    Skipped completely when `notify_tx is .None`.
     if notify_tx is .Some(tx) {
-        if contradicted {
+        if contradicted && !is_proven {
             let _ = tx.try_send(EngineResultsNotify.EngineTrustChanged {
                 engine_wrong: true,
                 retracted_from: slot,
@@ -2611,6 +2713,7 @@ pub fn apply_engine_just_run_offlock(
         .None,
         notify_tx,
         stats,
+        false,
     )
 }
 
@@ -3602,6 +3705,10 @@ priv fn judge_engine_results_on_layer_inner(
 
             if whole_opt is .Some(eff) {
                 eff.place = tx.rank
+                // The full replay has proven that it failed. If two validators write the error otherwise, their words stand.
+                if frame_order == tap.BresOrder.Solana && (eff.err is .Some(_)) && (peer_err_opt is .Some(_)) {
+                    eff.err = eng_clone_opt_str(peer_err_opt)
+                }
                 let changes: Vec<tap.Change> = Vec.with_capacity(all_keys.len())
                 for ki in 0u64..all_keys.len() {
                     let st = tap.Stand.sol(eff.before[ki])
@@ -5132,8 +5239,17 @@ priv fn engine_judge_entry(
     stats.snapshot().windows_judged
 }
 
+/// A told block that is not recorded here yet.
+priv struct PendingWord {
+    blockhash: codec.Key
+    raw: Vec<u8>
+    /// The full replay has told it.
+    is_proven: bool
+}
+
+/// Forgets what the engine has taken back. What the full replay has told stays.
 priv fn eng_prune_pending_from(
-    mut pending: Map<u64, (codec.Key, Vec<u8>)>,
+    mut pending: Map<u64, PendingWord>,
     wrong_from: u64,
 ) {
     if wrong_from == 0u64 || pending.is_empty() {
@@ -5141,7 +5257,9 @@ priv fn eng_prune_pending_from(
     }
     let drop_s: Vec<u64> = []
     for s in pending.keys_view() {
-        if s >= wrong_from { drop_s.push(s) }
+        if s >= wrong_from {
+            if pending.get_view(s) is .Some(p) && !p.is_proven { drop_s.push(s) }
+        }
     }
     for s in drop_s {
         let _ = pending.remove(s)
@@ -5245,13 +5363,13 @@ priv fn engine_listener_entry(
     let consec_404_tip: u64 = 0u64
     let consec_404_count: u64 = 0u64
     let pending_trig_slot: Option<u64> = .None
-    let pending_unrecorded: Map<u64, (codec.Key, Vec<u8>)> = Map.new()
+    let pending_unrecorded: Map<u64, PendingWord> = Map.new()
     let payee_cache = EngCachedPayeeState.new()
-    // Until when the full replay is asked in place of the engine, and from when on it may be.
-    let stand_in_until_ns: u64 = 0u64
-    let stand_in_from_ns: u64 = 0u64
+    let replay_timing = eng_replay_timing(timing)
+    let has_replay = replay_ep is .Some(_)
+    let turn = ResultsTurn.new(has_replay)
     let warmed_ns: u64 = 0u64
-    let was_stand_in = false
+    let told_by_engine: Option<bool> = .None
 
     while !stop_flag.is_stopped() {
         // 1. Drain any newly recorded block triggers from `tap-writer` (merged with any woke slot).
@@ -5291,16 +5409,15 @@ priv fn engine_listener_entry(
                     let _ = pending_unrecorded.remove(ps)
                     continue
                 }
-                let is_ret = waiting_lock.with_mutex { w => w.is_retracted(ps) }
+                let (frame_bh, is_proven) = match pending_unrecorded.get_view(ps) {
+                    .Some(p) => (p.blockhash, p.is_proven),
+                    .None => continue,
+                }
+                let is_ret = !is_proven && waiting_lock.with_mutex { w => w.is_retracted(ps) }
                 if is_ret {
                     let _ = pending_unrecorded.remove(ps)
                     continue
                 }
-                let frame_bh_opt: Option<codec.Key> = match pending_unrecorded.get_view(ps) {
-                    .Some(pair) => .Some(pair.0),
-                    .None => .None,
-                }
-                let .Some(frame_bh) = frame_bh_opt else { continue }
                 let chain_meta = hist_lock.with_mutex { h => h.block_meta_at(ps) }
                 let .Some((_, chain_bh, _)) = chain_meta else {
                     // Canonical block not recorded yet -> leave in `pending_unrecorded`.
@@ -5311,8 +5428,9 @@ priv fn engine_listener_entry(
                     let _ = pending_unrecorded.remove(ps)
                     continue
                 }
-                if pending_unrecorded.remove(ps) is .Some((_, raw_bs)) {
-                    let jr = tap.JustRun.new(ps, move raw_bs)
+                if pending_unrecorded.remove(ps) is .Some(word) {
+                    let PendingWord { blockhash: _, raw, is_proven: _ } = move word
+                    let jr = tap.JustRun.new(ps, move raw)
                     let res = apply_engine_just_run_offlock_inner(
                         jr,
                         stores_cell,
@@ -5326,6 +5444,7 @@ priv fn engine_listener_entry(
                         .Some(payee_cache.is_revenue_shared),
                         notify_tx,
                         stats_opt,
+                        is_proven,
                     )
                     let _ = res
                 }
@@ -5367,25 +5486,42 @@ priv fn engine_listener_entry(
         let _ = stats.max_batch_width.update_max(width)
 
         let asked_ns = std.sys.Clock.now()
-        let has_replay = replay_ep is .Some(_) && asked_ns >= stand_in_from_ns
-        let is_stand_in = has_replay && asked_ns < stand_in_until_ns
-        if is_stand_in != was_stand_in {
-            let who = if is_stand_in { "the full replay" } else { "our engine" }
-            std.sys.Stdio.eprintln("engine-listener: ${who} tells the results after slot ${newest}")
-            was_stand_in = is_stand_in
-        }
-        if has_replay && !is_stand_in && asked_ns.saturating_sub(warmed_ns) >= STAND_IN_WARM_MS * 1_000_000u64 {
-            warmed_ns = asked_ns
+        if turn.is_engine && asked_ns >= turn.look_again_ns {
             if replay_ep is .Some(rep) {
-                let _ = fetch_engine_results_one_nonblocking(rep, newest.saturating_add(1_000_000u64), "", timing, stop_flag)
+                // Asked for the first block after the one before `newest`: a replay that has caught up has that one.
+                match fetch_engine_results_one_nonblocking(rep, newest.saturating_sub(1u64), "", replay_timing, stop_flag) {
+                    .Found { block } => {
+                        if eng_bres_version(block.raw.view_of()) != 2u8 {
+                            turn.replay_is_gone(asked_ns)
+                        } else if eng_bres_follows(block.raw.view_of(), newest) {
+                            turn.replay_is_back()
+                            at_once = 1u64
+                        } else {
+                            turn.replay_is_behind(asked_ns)
+                        }
+                    },
+                    .NotFound => turn.replay_is_behind(asked_ns),
+                    .Error { .. } => turn.replay_is_gone(asked_ns),
+                    .Stopped => break,
+                }
             }
         }
-        let asked_ep = if is_stand_in { replay_ep ?? ep } else { ep }
+        let is_proven = !turn.is_engine
+        if has_replay && told_by_engine != .Some(turn.is_engine) {
+            let who = if turn.is_engine { "our engine" } else { "the full replay" }
+            std.sys.Stdio.eprintln("engine-listener: ${who} tells the results after slot ${newest}")
+            told_by_engine = .Some(turn.is_engine)
+        }
+        if is_proven && asked_ns.saturating_sub(warmed_ns) >= STAND_IN_WARM_MS * 1_000_000u64 {
+            warmed_ns = asked_ns
+            let _ = fetch_engine_results_one_nonblocking(ep, newest.saturating_add(1_000_000u64), send_key, replay_timing, stop_flag)
+        }
+        let asked_ep = if is_proven { replay_ep ?? ep } else { ep }
         let answers = fetch_engine_results_batch_parallel(
             asked_ep,
             ask_slots.view_of(),
-            if is_stand_in { "" } else { send_key },
-            timing,
+            if is_proven { "" } else { send_key },
+            if is_proven { replay_timing } else { timing },
             stop_flag,
         )
         if stop_flag.is_stopped() { break }
@@ -5398,9 +5534,18 @@ priv fn engine_listener_entry(
             if stop_flag.is_stopped() { break }
             match move ans {
                 .Found { block } => {
-                    if is_stand_in && eng_bres_version(block.raw.view_of()) != 2u8 {
-                        stand_in_from_ns = std.sys.Clock.now().saturating_add(STAND_IN_AFTER_ERROR_MS * 1_000_000u64)
-                        break
+                    if is_proven {
+                        if eng_bres_version(block.raw.view_of()) != 2u8 {
+                            turn.replay_is_gone(std.sys.Clock.now())
+                            break
+                        }
+                        if block.head.slot > newest && !eng_bres_follows(block.raw.view_of(), newest) {
+                            // Blocks are missing in between. The engine may have them.
+                            turn.replay_is_behind(std.sys.Clock.now())
+                            break
+                        }
+                        turn.pause_ms = REPLAY_FIRST_PAUSE_MS
+                        turn.behind_since_ns = 0u64
                     }
                     total_fetched += 1u64
                     let _ = stats.blocks_fetched.inc()
@@ -5468,6 +5613,7 @@ priv fn engine_listener_entry(
                             .Some(payee_cache.is_revenue_shared),
                             notify_tx,
                             stats_opt,
+                            is_proven,
                         )
                         if app_out is .NotRecordedYet {
                             if frame_bh_opt is .Some(fbh) {
@@ -5482,7 +5628,7 @@ priv fn engine_listener_entry(
                                     }
                                 }
                                 if pending_unrecorded.len() < ENG_PENDING_RETRY_CAP {
-                                    pending_unrecorded.insert(head.slot, (fbh, move raw_copy))
+                                    pending_unrecorded.insert(head.slot, PendingWord { blockhash: fbh, raw: move raw_copy, is_proven })
                                 }
                             }
                         }
@@ -5501,22 +5647,21 @@ priv fn engine_listener_entry(
                         consec_404_count = 1u64
                     }
                     consec_404_tip = tip_slot
-                    if consec_404_count >= STAND_IN_LAG_ASKED && tip_slot >= newest.saturating_add(STAND_IN_LAG_SLOTS) {
-                        // Whoever is asked is behind: the other one is next.
+                    if is_proven && tip_slot >= newest.saturating_add(STAND_IN_LAG_SLOTS) {
                         let now_ns = std.sys.Clock.now()
-                        if is_stand_in {
-                            stand_in_from_ns = now_ns.saturating_add(STAND_IN_AGAIN_MS * 1_000_000u64)
-                            consec_404_count = 0u64
-                            break
-                        }
-                        if has_replay {
-                            stand_in_until_ns = now_ns.saturating_add(STAND_IN_AFTER_LAG_MS * 1_000_000u64)
+                        if turn.behind_since_ns == 0u64 {
+                            turn.behind_since_ns = now_ns
+                        } else if now_ns.saturating_sub(turn.behind_since_ns) >= STAND_IN_LAG_MS * 1_000_000u64 {
+                            // The engine is asked at once.
+                            turn.replay_is_behind(now_ns)
                             consec_404_count = 0u64
                             break
                         }
                     }
                     pause_ms = if consec_404_count >= max_404 {
                         .Some(no_answer_ms)
+                    } else if is_proven {
+                        .Some(replay_timing.next_block_ms)
                     } else {
                         .Some(next_block_ms)
                     }
@@ -5525,12 +5670,13 @@ priv fn engine_listener_entry(
                 .Error { .. } => {
                     let _ = stats.http_errors.inc()
                     let now_ns = std.sys.Clock.now()
-                    if is_stand_in {
-                        stand_in_from_ns = now_ns.saturating_add(STAND_IN_AGAIN_MS * 1_000_000u64)
-                    } else if has_replay {
-                        stand_in_until_ns = now_ns.saturating_add(STAND_IN_AFTER_ERROR_MS * 1_000_000u64)
+                    if is_proven {
+                        // The engine is asked at once.
+                        turn.replay_is_gone(now_ns)
                         break
                     }
+                    // Nobody answers, so the replay is not left alone for long.
+                    turn.look_again_ns = std.num.min(turn.look_again_ns, now_ns.saturating_add(REPLAY_LOOK_MS * 1_000_000u64))
                     pause_ms = .Some(no_answer_ms)
                     break
                 },

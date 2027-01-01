@@ -1,0 +1,127 @@
+/// What the full replay tells about a block holds at once. The validators are only asked whether they write the same.
+namespace history
+
+priv const PV_CUSTOM: str = "{\"InstructionError\":[0,{\"Custom\":1}]}"
+priv const PV_NO_ACCOUNT: str = "\"AccountNotFound\""
+priv const PV_NO_PROGRAM: str = "\"ProgramAccountNotFound\""
+priv const PV_SLOT: u64 = 1_001u64
+
+/// A block with four transactions that are no votes.
+priv fn pv_block(slot: u64, parent_slot: u64) -> (StoredBlockRecord, Vec<codec.Signature>) {
+    let (a, b) = (make_key(0xA1u8, 1u64), make_key(0xB2u8, 2u64))
+    let bh = make_key(0x47u8, slot)
+    let data: [u8; 2] = [1u8, 2u8]
+    let sigs: Vec<codec.Signature> = []
+    let txs: Vec<StoredTxRecord> = []
+    for i in 0u64..4u64 {
+        let sig = make_sig(slot, i.to_u32(), 0x50u8 + i.to_u8())
+        sigs.push(sig)
+        txs.push(StoredTxRecord { rank: i.to_u32(), signature: sig, raw_tx: build_legacy_tx(sig, a, b, codec.SYSTEM_PROGRAM_ID, bh, data[0..2]), has_memo: false })
+    }
+    let block = StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: make_key(0x47u8, parent_slot),
+        block_time: .Some(1_790_001_000i64),
+        block_height: slot - 100u64,
+        total_tx_count: 4u32,
+        generation: 0u32,
+        txs: move txs,
+    }
+    (move block, move sigs)
+}
+
+priv fn pv_told(sigs: [codec.Signature], errs: [str]) -> Vec<ToldEnding> {
+    let out: Vec<ToldEnding> = []
+    for i in 0u64..sigs.len() {
+        let err: Option<str> = if errs[i].is_empty() { .None } else { .Some(errs[i].clone()) }
+        out.push(ToldEnding { rank: i.to_u32(), sig_prefix: sig_prefix20(sigs[i]), err_json: move err })
+    }
+    move out
+}
+
+priv fn pv_failed(err: str) -> TxResultState {
+    .Err { err_json: err.clone() }
+}
+
+test "what the full replay tells holds at once, without a validator, and is still there after a restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-proven-")?
+        defer tmp.close_quiet()
+        let h = HistoryStore.open(tmp.path(), 0u64)?
+        let (first, _) = pv_block(PV_SLOT - 1u64, PV_SLOT - 2u64)
+        let (block, sigs) = pv_block(PV_SLOT, PV_SLOT - 1u64)
+        let bh = block.blockhash
+        h.put_block(first, [])?
+        h.put_block(block, [])?
+        assert h.settled_slot() == PV_SLOT - 1u64
+        let told = pv_told(sigs.view_of(), ["", PV_CUSTOM, PV_NO_ACCOUNT, ""])
+
+        // Another block of the same slot, and a block that is not recorded.
+        assert !h.record_proven_block(PV_SLOT, make_key(0x99u8, PV_SLOT), told.view_of())
+        assert !h.record_proven_block(PV_SLOT + 7u64, bh, told.view_of())
+        assert h.get_tx_result(PV_SLOT, bh, 0u32) == TxResultState.Unknown
+
+        assert h.record_proven_block(PV_SLOT, bh, told.view_of())
+        h.refresh_settled()
+        assert h.settled_slot() == PV_SLOT
+        assert h.get_tx_result(PV_SLOT, bh, 0u32) == TxResultState.Ok
+        assert h.get_tx_result(PV_SLOT, bh, 1u32) == pv_failed(PV_CUSTOM)
+        assert h.get_tx_result(PV_SLOT, bh, 2u32) == pv_failed(PV_NO_ACCOUNT)
+        assert h.get_tx_result(PV_SLOT, bh, 3u32) == TxResultState.Ok
+        // Told a second time it is no news.
+        assert !h.record_proven_block(PV_SLOT, bh, told.view_of())
+        assert h.wants_check(PV_SLOT, bh) && !h.wants_check(PV_SLOT, make_key(0x99u8, PV_SLOT)) && !h.wants_check(PV_SLOT - 1u64, bh)
+
+        h.flush()?
+        let again = HistoryStore.open(tmp.path(), 0u64)?
+        assert again.settled_slot() == PV_SLOT
+        assert again.get_tx_result(PV_SLOT, bh, 0u32) == TxResultState.Ok
+        assert again.get_tx_result(PV_SLOT, bh, 2u32) == pv_failed(PV_NO_ACCOUNT)
+    }
+}
+
+test "one validator that writes the same is enough, two put their words for an error in place, and nobody turns an ending round" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist-held-")?
+        defer tmp.close_quiet()
+        let h = HistoryStore.open(tmp.path(), 0u64)?
+        let (first, _) = pv_block(PV_SLOT - 1u64, PV_SLOT - 2u64)
+        h.put_block(first, [])?
+        let hashes: Vec<codec.Key> = []
+        let all: Vec<Vec<codec.Signature>> = []
+        for k in 0u64..3u64 {
+            let (block, sigs) = pv_block(PV_SLOT + k, PV_SLOT + k - 1u64)
+            hashes.push(block.blockhash)
+            h.put_block(block, [])?
+            assert h.record_proven_block(PV_SLOT + k, hashes[k], pv_told(sigs.view_of(), ["", PV_CUSTOM, PV_NO_ACCOUNT, ""]).view_of())
+            all.push(move sigs)
+        }
+
+        // The first block: the first validator writes the same.
+        let same = pv_told(all[0].view_of(), ["", PV_CUSTOM, PV_NO_ACCOUNT, ""])
+        assert h.check_proven_block("http://198.51.100.1:8899", PV_SLOT, hashes[0], same.view_of()) == ProvenCheck { was_wanted: true }
+        assert !h.wants_check(PV_SLOT, hashes[0])
+        assert h.check_proven_block("http://198.51.100.2:8899", PV_SLOT, hashes[0], same.view_of()) == ProvenCheck {}
+
+        // The second: another error. One is not enough, nor is the same one a second time.
+        let s1 = PV_SLOT + 1u64
+        let other = pv_told(all[1].view_of(), ["", PV_CUSTOM, PV_NO_PROGRAM, ""])
+        assert h.check_proven_block("http://198.51.100.1:8899", s1, hashes[1], other.view_of()) == ProvenCheck { was_wanted: true, other_error: 1u64 }
+        assert h.get_tx_result(s1, hashes[1], 2u32) == pv_failed(PV_NO_ACCOUNT) && h.wants_check(s1, hashes[1])
+        assert h.check_proven_block("http://198.51.100.1:8899", s1, hashes[1], other.view_of()) == ProvenCheck {}
+        assert h.check_proven_block("http://203.0.113.9:8899", s1, hashes[1], other.view_of()) == ProvenCheck { was_wanted: true, other_error: 1u64, corrected: 1u64 }
+        assert h.get_tx_result(s1, hashes[1], 2u32) == pv_failed(PV_NO_PROGRAM)
+        assert h.get_tx_result(s1, hashes[1], 1u32) == pv_failed(PV_CUSTOM) && !h.wants_check(s1, hashes[1])
+
+        // The third: two that write "fine" next to everything. It is counted and changes nothing.
+        let s2 = PV_SLOT + 2u64
+        let fine = pv_told(all[2].view_of(), ["", "", "", ""])
+        assert h.check_proven_block("http://198.51.100.1:8899", s2, hashes[2], fine.view_of()).turned == 2u64
+        assert h.check_proven_block("http://203.0.113.9:8899", s2, hashes[2], fine.view_of()).corrected == 0u64
+        assert h.get_tx_result(s2, hashes[2], 1u32) == pv_failed(PV_CUSTOM)
+        assert h.get_tx_result(s2, hashes[2], 2u32) == pv_failed(PV_NO_ACCOUNT)
+        assert h.get_tx_result(s2, hashes[2], 0u32) == TxResultState.Ok
+    }
+}

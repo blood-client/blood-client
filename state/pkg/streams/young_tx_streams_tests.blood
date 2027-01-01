@@ -749,3 +749,39 @@ test "young_tx_parity_regressions_fee_alt_cu_zero_vote_and_bspec_dedup" {
     assert json_u64_field(fin_p, "subscription") == sub_fin
     }
 }
+
+test "whoever waits for a signature is told when its end is known, and at confirmed and finalized once its block is final" {
+    let hub = SubscriptionHub.new()
+    let c = hub.register_socket("127.0.0.1")?
+    let (sig, failed) = (s_sig(7u8), s_sig(8u8))
+    for commitment in [Commitment.Processed, Commitment.Confirmed, Commitment.Finalized] {
+        assert hub.subscribe_signature(c, sig, commitment).is_some()
+    }
+    assert hub.subscribe_signature(c, failed, Commitment.Confirmed).is_some()
+    assert hub.awaited_count() == 2u64
+    hub.publish_block(m7s_block(700u64), [])
+    hub.publish_block(m7s_block(701u64), [])
+    assert hub.drain_client_messages(c).is_empty()
+
+    // Its end is known, its block not final yet: only the one at processed is told, and only once.
+    hub.tell_waiting_signature(sig, 701u64, .None)
+    hub.tell_waiting_signature(sig, 701u64, .None)
+    hub.tell_waiting_signature(s_sig(9u8), 701u64, .None)
+    assert hub.drain_client_messages(c).len() == 1u64
+    assert hub.awaited_count() == 2u64
+
+    // The block before it is final, which says nothing about this one.
+    hub.publish_final(700u64)
+    hub.tell_waiting_signature(sig, 701u64, .None)
+    assert hub.drain_client_messages(c).is_empty()
+
+    hub.publish_final(701u64)
+    hub.tell_waiting_signature(sig, 701u64, .None)
+    hub.tell_waiting_signature(failed, 701u64, .Some(YT_CUSTOM_1_JSON))
+    let told = hub.drain_client_messages(c)
+    assert told.len() == 3u64
+    let .Some(why) = m7s_parse_result(told[2]).get_field_view("value") else { assert false; return }
+    assert why.get_field_view("err") is .Some(e) && !(e is .Null)
+    assert hub.awaited_count() == 0u64
+    assert hub.stats().subscriptions == 0u64
+}

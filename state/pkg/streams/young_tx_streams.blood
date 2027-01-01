@@ -436,6 +436,34 @@ pub fn SubscriptionHub.publish_at_once_signatures(
     }
 }
 
+/// How many signatures somebody waits for.
+pub fn SubscriptionHub.awaited_count(hub: SubscriptionHub) -> u64 {
+    hub.signature_idx.len()
+}
+
+/// Tells everybody who waits for `signature` how it has ended, and takes them off the list: at `processed` at once, at `confirmed` and
+/// `finalized` when its block is final. A block that is not final yet can still be left behind, and finality is one block away.
+pub fn SubscriptionHub.tell_waiting_signature(
+    mut hub: SubscriptionHub,
+    signature: codec.Signature,
+    slot: u64,
+    err: Option<str>,
+) {
+    let .Some(bidx) = hub.signature_idx.get_cloned(signature) else { return }
+    let is_final = slot > 0u64 && slot <= hub.last_root_slot
+    let to_fire: Vec<(u64, u64)> = []
+    for sub in hub.signature_buckets[bidx] {
+        if is_final || sub.commitment == Commitment.Processed {
+            to_fire.push((sub.client_id, sub.sub_id))
+        }
+    }
+    for pair in to_fire {
+        if hub.unsubscribe(pair.0, pair.1) {
+            let _ = deliver_to_client(mut hub, pair.0, build_signature_notification(pair.1, slot, err))
+        }
+    }
+}
+
 // ============================================================================
 // Yellowstone gRPC Result Stream Wrapper
 // ============================================================================

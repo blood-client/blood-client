@@ -32,6 +32,77 @@ priv fn spent_entry(move rx: std.sync.Receiver<SpentNotes>) {
     rx.release()
 }
 
+/// So many awaited signatures are looked for in one round, a few at a time, so that whoever writes the next block never waits for it.
+priv const WAITED_IN_A_ROUND: u64 = 2_048
+priv const WAITED_AT_ONCE: u64 = 128
+/// They are looked for with every new block and every final one, and this often in any case.
+priv const WAITED_LOOK_NS: u64 = 1_000_000_000
+/// A transaction whose block has left the memory of the newest ones is looked for on the disk, so many of them in a round.
+priv const WAITED_ON_DISK: u64 = 64
+
+/// How the transaction in this place ended, for whoever waits for it. Nothing as long as nobody knows.
+priv fn ending_for_waiting(
+    h: history.HistoryStore,
+    sig: codec.Signature,
+    slot: u64,
+    blockhash: codec.Key,
+    rank: u32,
+) -> Option<(codec.Signature, u64, Option<str>)> {
+    match h.get_tx_result(slot, blockhash, rank) {
+        .Unknown => .None,
+        .Ok => .Some((sig, slot, .None)),
+        .Err { err_json } => .Some((sig, slot, .Some(err_json.clone()))),
+    }
+}
+
+/// Looks for the signatures that somebody waits for in what is recorded, and tells how they ended. So it does not matter whether one asks before
+/// the transaction lands or after it. `turn` is where the next round goes on if there are more than one round can take.
+priv fn tell_waiting_signatures(
+    mut hub: streams.SubscriptionHub,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    mut turn: u64,
+) needs { std.sys.Fs } {
+    let sigs = hub.awaited_signatures()
+    if sigs.is_empty() { return }
+    let wanted = std.num.min(sigs.len(), WAITED_IN_A_ROUND)
+    let from = if sigs.len() <= WAITED_IN_A_ROUND { 0u64 } else { turn % sigs.len() }
+    turn = from + wanted
+    let on_disk: Vec<codec.Signature> = []
+    let done: u64 = 0u64
+    while done < wanted {
+        let upto = std.num.min(done + WAITED_AT_ONCE, wanted)
+        let (known, left): (Vec<(codec.Signature, u64, Option<str>)>, Vec<codec.Signature>) = hist_lock.with_mutex { h =>
+            let out: Vec<(codec.Signature, u64, Option<str>)> = []
+            let rest: Vec<codec.Signature> = []
+            for i in done..upto {
+                let sig = sigs[(from + i) % sigs.len()]
+                match h.lookup_sig_ram_or_plan(sig, false) {
+                    .Hit { slot, blockhash, rank, .. } => {
+                        if ending_for_waiting(h, sig, slot, blockhash, rank) is .Some(known_end) { out.push(move known_end) }
+                    },
+                    .Miss => {},
+                    .NeedsDisk { .. } => rest.push(sig),
+                }
+            }
+            (move out, move rest)
+        }
+        for k in known {
+            hub.tell_waiting_signature(k.0, k.1, k.2)
+        }
+        for sig in left {
+            if on_disk.len() < WAITED_ON_DISK { on_disk.push(sig) }
+        }
+        done = upto
+    }
+    for sig in on_disk {
+        let found = try resolve_sig_offlock(hist_lock, sig, false)
+        if found is .Ok(.Some(at)) {
+            let known_end = hist_lock.with_mutex { h => ending_for_waiting(h, sig, at.0, at.1, at.2) }
+            if known_end is .Some(k) { hub.tell_waiting_signature(k.0, k.1, k.2) }
+        }
+    }
+}
+
 /// What the health says about the WebSockets.
 priv struct ListenerCounts {
     ws: streams.WsStats
@@ -146,6 +217,10 @@ priv fn listeners_entry(move arg: ListenersArg) -> u64 needs { std.sys.Fs, std.s
     let certain_open: u64 = 0u64
     let certain: std.VecDeque<EngineResultsNotify> = std.VecDeque.new()
     let told: u64 = 0u64
+    // How many signatures were awaited when they were last looked for, and when that was.
+    let waited: u64 = 0u64
+    let waited_ns: u64 = 0u64
+    let waited_turn: u64 = 0u64
     let spent_ch = std.sync.Channel.new<SpentNotes>(SPENT_AT_ONCE)
     let spent_tx = spent_ch.sink()
     let spent_rx = spent_ch.with_receiver { r => r.share() }
@@ -310,6 +385,7 @@ priv fn listeners_entry(move arg: ListenersArg) -> u64 needs { std.sys.Fs, std.s
         for fi in 0u64..final_evs.len() {
             hub.publish_final(final_evs[fi].slot)
         }
+        let has_news = !final_evs.is_empty()
         let result_evs: Vec<EngineResultsNotify> = []
         if certain.len() < CERTAIN_WAITING { let _ = results.drain(mut result_evs) }
         let told_now: Vec<EngineResultsNotify> = []
@@ -320,6 +396,7 @@ priv fn listeners_entry(move arg: ListenersArg) -> u64 needs { std.sys.Fs, std.s
             }
             match ev {
                 .AtOnceBlock { slot, txs, sig_errs, places, .. } => {
+                    has_news = true
                     if !tracker.already_passed(slot) {
                         let wanted = hub.wants_at_once_ws() || (grpc_count > 0u64 && grpc_mgr.wants_at_once())
                         if !wanted {
@@ -339,6 +416,12 @@ priv fn listeners_entry(move arg: ListenersArg) -> u64 needs { std.sys.Fs, std.s
             }
             told_now.push(move ev)
         }
+        let awaited = hub.awaited_count()
+        if awaited > 0u64 && (has_news || awaited != waited || now_ns.saturating_sub(waited_ns) >= WAITED_LOOK_NS) {
+            waited_ns = now_ns
+            tell_waiting_signatures(mut hub, hist_lock, mut waited_turn)
+        }
+        waited = hub.awaited_count()
         // One block of these in a round, so that what is new never waits for more than one of them.
         if certain.pop_front() is .Some(ev) {
             if ev is .CertainBlock { slot, is_finalized, txs, .. } {

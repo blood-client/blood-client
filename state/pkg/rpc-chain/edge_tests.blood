@@ -425,7 +425,7 @@ test "getSignatureStatuses 256/257 cap 31-confirmations cap and searchTransactio
     let exact = tap.ExactState.new(200_035, 200_035)
     let ctx = ChainContext.default_ctx()
     // Stale Votor finality (`199_999`): `e285a77` 32-slot floor advances finalized to `200_003`, so
-    // `sig_floor` (200_000 <= 200_003) is finalized while `sig_mid` (200_004 > 200_003) is confirmed with 31!
+    // `sig_floor` (200_000 <= 200_003) is finalized while `sig_mid` (200_004 > 200_003) is not final yet, with 31!
     ctx.votor_finalized_slot = 199_999
 
     // 1. Confirmations at MAX_CONFIRMATIONS = 31 for `sig_mid`, finalized for `sig_floor`!
@@ -438,7 +438,7 @@ test "getSignatureStatuses 256/257 cap 31-confirmations cap and searchTransactio
     } catch { _ => ChainRpcOutcome.plain(.Null) }
     let item0 = json_at_cloned(json_field(st_cap.result, "value"), 0) ?? .Null
     assert json_field(item0, "confirmations") == .Uint(31)
-    assert json_field(item0, "confirmationStatus") == .Str("confirmed")
+    assert json_field(item0, "confirmationStatus") == .Str("processed")
     let item1 = json_at_cloned(json_field(st_cap.result, "value"), 1) ?? .Null
     assert json_field(item1, "confirmations") == .Null
     assert json_field(item1, "confirmationStatus") == .Str("finalized")

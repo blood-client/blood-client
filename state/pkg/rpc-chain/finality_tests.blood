@@ -285,7 +285,7 @@ test "rpc-chain 21981e5 & e285a77: getSignatureStatuses 31->32 transition, Votor
         )?
         let item_33 = json_at_cloned(json_field(st_33.result, "value"), 0u64) ?? .Null
         assert json_field(item_33, "confirmations") == .Uint(31u64)
-        assert json_field(item_33, "confirmationStatus") == .Str("confirmed")
+        assert json_field(item_33, "confirmationStatus") == .Str("processed")
 
         // Put block `base_slot + 34` -> 32 blocks later it is final in any case!
         let s34 = base_slot + 34u64

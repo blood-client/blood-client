@@ -1,6 +1,7 @@
 // Ported from state/src/effects/first_word.rs and commits 7043844, 65d3f8a, ca2eb5e.
-/// In-memory store of how transactions of the newest blocks ended and what they did, by the
-/// first word of our own engine before 2-peer results and layer judging arrive.
+/// In-memory store of how transactions of the newest blocks ended and what they did, before the
+/// layer judging arrives: by the word of the full replay, which the chain's bank hash has proven,
+/// or by the first word of our own engine.
 namespace tap
 
 /// Fast zstd compression level for short-lived first-word effects (`first_word.rs::PACKING = 1`).
@@ -23,6 +24,8 @@ priv struct FirstWordBlock {
     endings: Vec<(u32, Option<str>)>
     /// Zstd-packed `BresEffect`s for transactions with known decimals; cleared once `slot <= judged_slot`.
     did: Option<Vec<u8>>
+    /// Told by the full replay after its bank hash was the chain's. Such a word does not depend on whether the engine can be trusted.
+    is_proven: bool
 }
 
 priv fn clone_first_word_block(b: FirstWordBlock) -> FirstWordBlock {
@@ -34,7 +37,7 @@ priv fn clone_first_word_block(b: FirstWordBlock) -> FirstWordBlock {
         .Some(bs) => .Some(bs.view_of().to_vec()),
         .None => .None,
     }
-    FirstWordBlock { blockhash: b.blockhash, endings: move ends, did: move did_copy }
+    FirstWordBlock { blockhash: b.blockhash, endings: move ends, did: move did_copy, is_proven: b.is_proven }
 }
 
 /// Thread-safe-ready in-memory store holding engine first words, `judged_slot`,
@@ -112,6 +115,7 @@ pub fn FirstWordStore.clone_endings_for_slots(s: FirstWordStore, slots: [u64]) -
                     blockhash: b.blockhash,
                     endings: move ends,
                     did: .None,
+                    is_proven: b.is_proven,
                 })
             }
         }
@@ -162,17 +166,32 @@ pub fn FirstWordStore.set_engine_wrong(mut s: FirstWordStore, wrong: bool) {
     s.engine_wrong = wrong
 }
 
+/// Whether the word about this block is the full replay's.
+pub fn FirstWordStore.is_proven(s: FirstWordStore, slot: u64, blockhash: codec.Key) -> bool {
+    match s.blocks.get_view(slot) {
+        .Some(b) => b.is_proven && b.blockhash == blockhash,
+        .None => false,
+    }
+}
+
 /// Records validated `RanTx` entries for `(slot, blockhash)`, honoring `taken_back`, `judged_slot`,
-/// and `FIRST_WORD_TOLD_WITHIN` bounded retention (`first_word.rs::Words::put`).
+/// and `FIRST_WORD_TOLD_WITHIN` bounded retention (`first_word.rs::Words::put`). What the engine has taken back says nothing against the
+/// full replay (`is_proven`), and the engine's word never takes the place of the replay's.
 pub fn FirstWordStore.put_block_words(
     mut s: FirstWordStore,
     slot: u64,
     blockhash: codec.Key,
     ran: [RanTx],
+    is_proven: bool = false,
 ) fails { TapError } {
-    for rng in s.taken_back {
-        if slot >= rng.0 && slot <= rng.1 {
+    if !is_proven {
+        if s.is_proven(slot, blockhash) {
             return
+        }
+        for rng in s.taken_back {
+            if slot >= rng.0 && slot <= rng.1 {
+                return
+            }
         }
     }
 
@@ -207,6 +226,7 @@ pub fn FirstWordStore.put_block_words(
         blockhash,
         endings: move endings,
         did: move did_opt,
+        is_proven,
     })
 
     // Clear `did` on any block already at or below `judged_slot`.
@@ -297,19 +317,19 @@ pub fn FirstWordStore.first_word(
     .None
 }
 
-/// Returns unpacked engine first-word effects for `(slot, blockhash)` (`window = .None`).
-/// Refuses (returns `.None`) while `s.engine_wrong == true`, once `slot <= s.judged_slot`,
-/// on blockhash mismatch, or if retracted/absent (`first_word.rs::StateDb::first_effects`).
+/// Returns unpacked first-word effects for `(slot, blockhash)` (`window = .None`).
+/// Refuses (returns `.None`) once `slot <= s.judged_slot`, on blockhash mismatch, if retracted/absent, and for
+/// the engine's word also while `s.engine_wrong == true` (`first_word.rs::StateDb::first_effects`).
 pub fn FirstWordStore.first_effects(
     s: FirstWordStore,
     slot: u64,
     blockhash: codec.Key,
 ) -> Option<BlockEffects> fails { TapError } {
-    if s.engine_wrong || slot <= s.judged_slot {
+    if slot <= s.judged_slot {
         return .None
     }
     let .Some(said) = s.blocks.get_view(slot) else { return .None }
-    if said.blockhash != blockhash {
+    if said.blockhash != blockhash || (s.engine_wrong && !said.is_proven) {
         return .None
     }
     let .Some(packed) = said.did else {
@@ -350,7 +370,7 @@ pub fn FirstWordStore.first_effect_for_rank(
 }
 
 /// Retracts all blocks in the inclusive range `from_slot..=to_slot` (both stored and still in flight)
-/// (`first_word.rs::StateDb::take_back`).
+/// (`first_word.rs::StateDb::take_back`). The engine speaks for itself: what the full replay has told stays.
 pub fn FirstWordStore.take_back(mut s: FirstWordStore, from_slot: u64, to_slot: u64) {
     if from_slot > to_slot {
         return
@@ -358,7 +378,9 @@ pub fn FirstWordStore.take_back(mut s: FirstWordStore, from_slot: u64, to_slot: 
     let drop_slots: Vec<u64> = []
     for bslot in s.blocks.keys_view() {
         if bslot >= from_slot && bslot <= to_slot {
-            drop_slots.push(bslot)
+            if s.blocks.get_view(bslot) is .Some(b) && !b.is_proven {
+                drop_slots.push(bslot)
+            }
         }
     }
     for bslot in drop_slots {

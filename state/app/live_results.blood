@@ -3499,7 +3499,8 @@ pub fn LiveResultsLearner.collect_open_blocks_offlock_with_stop(
                         break
                     }
                 }
-                flags.push(any_unknown)
+                // What the full replay has told is known already, but one validator is still held against it.
+                flags.push(any_unknown || hist.wants_check(sl, bh))
             }
             move flags
         }
@@ -3830,13 +3831,27 @@ pub fn LiveResultsLearner.run_round(
                     // transactions. The settled slot is counted once, behind the last of them.
                     let told_blocks = lr_by_block(move matched)
                     let any_settled = false
+                    let checked_blocks: u64 = 0u64
+                    let sum = history.ProvenCheck {}
                     for bi in 0u64..told_blocks.len() {
                         let (sl, bh) = (told_blocks[bi].slot, told_blocks[bi].blockhash)
                         let told = told_blocks[bi].told.view_of()
-                        let is_new = hist_lock.with_mutex { mut hist => hist.record_peer_block(offer.host, sl, bh, told) }
+                        let (is_new, check) = hist_lock.with_mutex { mut hist =>
+                            let check = hist.check_proven_block(offer.host, sl, bh, told)
+                            (hist.record_peer_block(offer.host, sl, bh, told), check)
+                        }
                         if is_new {
                             any_settled = true
                         }
+                        if check.was_wanted {
+                            checked_blocks += 1u64
+                            sum.turned += check.turned
+                            sum.other_error += check.other_error
+                            sum.corrected += check.corrected
+                        }
+                    }
+                    if checked_blocks > 0u64 {
+                        l.said.push("held the full replay against a validator: peer=${offer.host} blocks=${checked_blocks} turned=${sum.turned} other_error=${sum.other_error} corrected=${sum.corrected}")
                     }
 
                     // Written OFF `hist_lock`. The height of the newest block is our own count, so it is no anchor: it was one once, and a wrong

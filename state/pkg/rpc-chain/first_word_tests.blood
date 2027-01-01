@@ -90,6 +90,7 @@ priv fn the_record_block(
     parent_slot: u64,
     blockhash: codec.Key,
     txs: [(u32, codec.Signature, Vec<u8>)],
+    payer: Option<codec.Key> = .None, // in whose list they all stand
 ) needs { std.sys.Fs } {
     let recs: Vec<history.StoredTxRecord> = Vec.with_capacity(txs.len())
     for item in txs {
@@ -111,7 +112,13 @@ priv fn the_record_block(
         generation: 0u32,
         txs: move recs,
     }
-    let _ = try hist.put_block(blk, [])
+    let touched: Vec<(codec.Key, Vec<u32>)> = []
+    if payer is .Some(who) {
+        let ranks: Vec<u32> = []
+        for item in txs { ranks.push(item.0) }
+        touched.push((who, move ranks))
+    }
+    let _ = try hist.put_block(blk, touched)
 }
 
 // ============================================================================
@@ -240,16 +247,20 @@ test "a_status_is_processed_as_soon_as_our_own_engine_has_run_the_block" {
     assert json_field(inc0, "execVerified") == .Bool(false)
     assert json_get_cloned(inc0, "err") is .None
 
-    // 3. 2 peers confirm tx0 (Ok) and tx1 (Failed) -> upgrades to `confirmed`, overriding `processed`!
+    // 3. 2 peers confirm tx0 (Ok) and tx1 (Failed): `processed` until their block is final, and `finalized` from then on!
     hist.record_peer_result("p1", tx_slot, bh, sig_prefix20(sig0), .None)
     hist.record_peer_result("p2", tx_slot, bh, sig_prefix20(sig0), .None)
     hist.record_peer_result("p1", tx_slot, bh, sig_prefix20(sig1), .Some(THE_CUSTOM_1_JSON))
     hist.record_peer_result("p2", tx_slot, bh, sig_prefix20(sig1), .Some(THE_CUSTOM_1_JSON))
     let r2 = rpc_get_signature_statuses(json_clone(params), mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))?
     let v2 = json_field(r2, "value")
-    assert json_field(json_at_cloned(v2, 0) ?? .Null, "confirmationStatus") == .Str("confirmed")
-    assert json_field(json_at_cloned(v2, 1) ?? .Null, "confirmationStatus") == .Str("confirmed")
+    assert json_field(json_at_cloned(v2, 0) ?? .Null, "confirmationStatus") == .Str("processed")
+    assert json_field(json_at_cloned(v2, 1) ?? .Null, "confirmationStatus") == .Str("processed")
     assert json_at_cloned(v2, 2) == .Some(.Null)
+    let r2f = rpc_get_signature_statuses(json_clone(params), mut hist, exact, bmanifest, chain_ctx_with_votor_finalized(ctx_with_fw(fw.clone_store()), 0u64, tx_slot))?
+    let v2f = json_field(r2f, "value")
+    assert json_field(json_at_cloned(v2f, 0) ?? .Null, "confirmationStatus") == .Str("finalized")
+    assert json_field(json_at_cloned(v2f, 1) ?? .Null, "confirmationStatus") == .Str("finalized")
 
     // 4. `a_processed_transaction_has_not_landed_if_the_chain_leaves_its_block`:
     //    record `dropped` at slot B, then chain branches from SLOT to B+1 (`kept`) -> `dropped` becomes null!
@@ -485,5 +496,82 @@ test "with_finalized_a_transaction_is_there_when_its_result_is_certain" {
     if bad_sig is .Err(e) { assert e.code == ERR_INVALID_PARAMS } else { assert false }
     let bad_com = try rpc_get_transaction(.Array([.Str(codec.sig_to_base58(sig)), .Object([("commitment", .Str("bogus"))])]), store, mut hist, exact, bmanifest, ctx_with_fw(fw.clone_store()))
     if bad_com is .Err(e) { assert e.code == ERR_INVALID_PARAMS } else { assert false }
+    }
+}
+
+// ============================================================================
+// What the full replay has told is final with its block
+// ============================================================================
+
+test "what the full replay has told is finalized as soon as its block is, with the balances" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-proven-")?
+        defer tmp.close_quiet()
+        let (store, hist) = make_test_stores(tmp.path())
+        let bmanifest = bank.BankManifest.empty()
+        let exact = tap.ExactState.new(SLOT - 1u64, SLOT - 1u64)
+        let payer = test_key(4u8)
+        let tx_slot = SLOT + 1u64
+        let bh = test_hash(tx_slot)
+        let (sig0, sig1) = (test_sig(tx_slot, 0u8), test_sig(tx_slot, 1u8))
+        let (raw0, raw1) = (make_simple_tx(sig0, payer), make_simple_tx(sig1, payer))
+        the_record_block(mut hist, SLOT, SLOT - 1u64, test_hash(SLOT), [])
+        the_record_block(mut hist, tx_slot, SLOT, bh, [(0u32, sig0, raw0.clone()), (1u32, sig1, raw1.clone())], .Some(payer))
+        the_record_block(mut hist, tx_slot + 1u64, tx_slot, test_hash(tx_slot + 1u64), [])
+
+        let fw = tap.FirstWordStore.new()
+        let ran0 = make_ran_tx(0u32, sig0, raw0.clone(), payer, [1_000_000u64, 1u64], [(0u8, 995_000u64)], .None, .None)
+        let ran1 = make_ran_tx(1u32, sig1, raw1.clone(), payer, [995_000u64, 1u64], [(0u8, 990_000u64)], .Some("\"AccountNotFound\""), .None)
+        fw.put_block_words(tx_slot, bh, [move ran0, move ran1], true)?
+        let ends: [history.ToldEnding; 2] = [
+            history.ToldEnding { rank: 0u32, sig_prefix: sig_prefix20(sig0), err_json: .None },
+            history.ToldEnding { rank: 1u32, sig_prefix: sig_prefix20(sig1), err_json: .Some("\"AccountNotFound\"") },
+        ]
+        assert hist.settled_slot() == SLOT
+        assert hist.record_proven_block(tx_slot, bh, ends)
+        hist.refresh_settled()
+        assert hist.settled_slot() == tx_slot + 1u64 // the block behind it is empty
+
+        let statuses: codec.JsonValue = .Array([.Array([.Str(codec.sig_to_base58(sig0)), .Str(codec.sig_to_base58(sig1))])])
+        let of_first: codec.JsonValue = .Array([.Str(codec.sig_to_base58(sig0))])
+        let of_failed: codec.JsonValue = .Array([.Str(codec.sig_to_base58(sig1))])
+        let of_payer: codec.JsonValue = .Array([.Str(codec.key_to_base58(payer))])
+
+        // The block can still be left behind: nobody who asks for what is final hears of it.
+        let young = chain_ctx_with_votor_finalized(ctx_with_fw(fw.clone_store()), 0u64, SLOT)
+        let st_young = json_field(rpc_get_signature_statuses(json_clone(statuses), mut hist, exact, bmanifest, young)?, "value")
+        assert json_field(json_at_cloned(st_young, 0) ?? .Null, "confirmationStatus") == .Str("processed")
+        assert json_field(json_at_cloned(st_young, 0) ?? .Null, "err") == .Null
+        assert json_field(json_at_cloned(st_young, 1) ?? .Null, "err") == .Str("AccountNotFound")
+        let first_if_final: codec.JsonValue = .Array([.Str(codec.sig_to_base58(sig0)), .Object([("commitment", .Str("finalized"))])])
+        assert rpc_get_transaction(first_if_final, store, mut hist, exact, bmanifest, young)?.result == .Null
+        assert rpc_get_signatures_for_address(json_clone(of_payer), mut hist, exact, bmanifest, young)?.result == .Array([])
+
+        // A moment later it is final: everything is there at once, and no validator was asked.
+        let ripe = chain_ctx_with_votor_finalized(ctx_with_fw(fw.clone_store()), 0u64, tx_slot)
+        let st_ripe = json_field(rpc_get_signature_statuses(json_clone(statuses), mut hist, exact, bmanifest, ripe)?, "value")
+        assert json_field(json_at_cloned(st_ripe, 0) ?? .Null, "confirmationStatus") == .Str("finalized")
+        assert json_field(json_at_cloned(st_ripe, 0) ?? .Null, "confirmations") == .Null
+        assert json_field(json_at_cloned(st_ripe, 1) ?? .Null, "confirmationStatus") == .Str("finalized")
+        let got = rpc_get_transaction(json_clone(of_first), store, mut hist, exact, bmanifest, ripe)?
+        assert json_field(json_field(got.result, "meta"), "postBalances") == .Array([.Uint(995_000u64), .Uint(1u64)])
+        assert json_field(json_field(got.result, "meta"), "err") == .Null
+        let .Some(said) = got.blood else { assert false; return }
+        assert json_field(json_field(said, "engine"), "balancesCheckedBetweenSlots") == .Array([.Uint(SLOT), .Uint(tx_slot)])
+        let listed = rpc_get_signatures_for_address(json_clone(of_payer), mut hist, exact, bmanifest, ripe)?
+        let .Array(rows) = listed.result else { assert false; return }
+        assert rows.len() == 2u64
+        assert json_field(rows[0], "confirmationStatus") == .Str("finalized")
+
+        // Two validators write the error otherwise. Their words are told, with the balances that were proven.
+        let theirs: [history.ToldEnding; 2] = [
+            history.ToldEnding { rank: 0u32, sig_prefix: sig_prefix20(sig0), err_json: .None },
+            history.ToldEnding { rank: 1u32, sig_prefix: sig_prefix20(sig1), err_json: .Some("\"ProgramAccountNotFound\"") },
+        ]
+        let _ = hist.check_proven_block("http://198.51.100.7:8899", tx_slot, bh, theirs)
+        assert hist.check_proven_block("http://203.0.113.9:8899", tx_slot, bh, theirs).corrected == 1u64
+        let fixed = rpc_get_transaction(json_clone(of_failed), store, mut hist, exact, bmanifest, ripe)?
+        assert json_field(json_field(fixed.result, "meta"), "err") == .Str("ProgramAccountNotFound")
+        assert json_field(json_field(fixed.result, "meta"), "postBalances") == .Array([.Uint(990_000u64), .Uint(1u64)])
     }
 }

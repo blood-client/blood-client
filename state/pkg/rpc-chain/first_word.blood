@@ -126,7 +126,9 @@ priv fn bres_err_to_result_state(err: Option<str>) -> history.TxResultState {
 }
 
 /// Resolves `(effective_result_state, effect_opt, checked_window)` for one transaction:
-/// - Checked store effects ALWAYS take priority over engine first words (and require 2-peer result).
+/// - Checked store effects ALWAYS take priority over first words (and require a settled result).
+/// - What the full replay has told is proven by the block's bank hash: it is returned at every commitment, checked between
+///   the parent and the block itself.
 /// - With `commitment == .Finalized`, engine first words are NEVER returned.
 /// - Otherwise (non-finalized, no checked effects, `!is_engine_wrong`, `tx_slot > judged_slot`),
 ///   engine first words supply `effect` (and result when 2 peers have not yet confirmed), with
@@ -145,8 +147,12 @@ pub fn resolve_tx_with_first_word(
         _ => .None,
     }
     let window_checked: Option<(u64, u64)> = .Some((parent_slot, tx_slot))
+    let is_proven = match ctx.first_words {
+        .Some(fw) => fw.is_proven(tx_slot, blockhash),
+        .None => false,
+    }
 
-    if (checked_eff is .Some(_)) || commitment == .Finalized {
+    if (checked_eff is .Some(_)) || (commitment == .Finalized && !is_proven) {
         let eff_out: Option<history.TxEffect> = if !(res_state is .Unknown) {
             move checked_eff
         } else {
@@ -167,7 +173,8 @@ pub fn resolve_tx_with_first_word(
                 move res_state
             }
             let tx_eff = be.to_history_tx_effect(true)
-            return (move eff_res, .Some(move tx_eff), .None)
+            if is_proven { take_settled_error(mut tx_eff, eff_res) }
+            return (move eff_res, .Some(move tx_eff), if is_proven { window_checked } else { .None })
         }
     }
 
@@ -201,8 +208,12 @@ pub fn resolve_block_txs_with_first_word(
     }
 
     let window_checked: Option<(u64, u64)> = .Some((parent_slot, slot))
-    if any_checked || commitment == .Finalized {
-        // Mask out checked effects for any tx without 2-peer result.
+    let is_proven = match ctx.first_words {
+        .Some(fw) => fw.is_proven(slot, blockhash),
+        .None => false,
+    }
+    if any_checked || (commitment == .Finalized && !is_proven) {
+        // Mask out checked effects for any tx without a settled result.
         let final_effects: Vec<Option<history.TxEffect>> = Vec.with_capacity(n)
         for i in 0u64..n {
             if tx_results[i] is .Unknown {
@@ -236,14 +247,16 @@ pub fn resolve_block_txs_with_first_word(
                     } else {
                         move peer_rs
                     }
+                    let tx_eff = bres.to_history_tx_effect(true)
+                    if is_proven { take_settled_error(mut tx_eff, eff_rs) }
                     out_results.push(move eff_rs)
-                    out_effects.push(.Some(bres.to_history_tx_effect(true)))
+                    out_effects.push(.Some(move tx_eff))
                 } else {
                     out_results.push(move peer_rs)
                     out_effects.push(.None)
                 }
             }
-            return (move out_results, move out_effects, .None)
+            return (move out_results, move out_effects, if is_proven { window_checked } else { .None })
         }
     }
 
@@ -252,6 +265,13 @@ pub fn resolve_block_txs_with_first_word(
         empty_effects.push(.None)
     }
     (move tx_results, move empty_effects, window_checked)
+}
+
+/// The full replay proves that a transaction failed and what it left behind, but the block does not hold the words of the error. If two validators
+/// write it otherwise, theirs is told.
+priv fn take_settled_error(mut eff: history.TxEffect, settled: history.TxResultState) {
+    if eff.err_json is .None { return }
+    if settled is .Err { err_json } { eff.err_json = .Some(err_json.clone()) }
 }
 
 priv fn clone_tx_result_state(r: history.TxResultState) -> history.TxResultState {

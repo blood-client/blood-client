@@ -3781,6 +3781,32 @@ pub fn HistoryStore.record_peer_block(
     h.results.record_peer_block(h.chain, peer_id, slot, blockhash, told)
 }
 
+/// The endings of a block as the full replay tells them. `refresh_settled` is called after it gave `true`.
+pub fn HistoryStore.record_proven_block(
+    mut h: HistoryStore,
+    slot: u64,
+    blockhash: codec.Key,
+    told: [ToldEnding],
+) -> bool {
+    h.results.record_proven_block(h.chain, slot, blockhash, told)
+}
+
+/// Whether a validator is still to be asked about a block that the full replay has told.
+pub fn HistoryStore.wants_check(h: HistoryStore, slot: u64, blockhash: codec.Key) -> bool {
+    h.results.wants_check(slot, blockhash)
+}
+
+/// Holds what a validator writes about a block against what the full replay has told.
+pub fn HistoryStore.check_proven_block(
+    mut h: HistoryStore,
+    peer_id: str,
+    slot: u64,
+    blockhash: codec.Key,
+    told: [ToldEnding],
+) -> ProvenCheck {
+    h.results.check_proven_block(peer_id, slot, blockhash, told)
+}
+
 pub fn HistoryStore.refresh_settled(mut h: HistoryStore) {
     let (new_settled, new_deadline): (u64, u64) = h.results.recompute_settled_and_deadline(
         h.chain,

@@ -3898,20 +3898,21 @@ test "live_engine_results_partial_multi_volume_effects_and_meta_sync" {
 }
 
 // ============================================================================
-// The full replay tells the results when the engine does not
+// The full replay tells the results, and the engine when the replay does not
 // ============================================================================
 
 priv struct StandInCase {
-    /// How many of the blocks the engine has. None: nobody listens where it should be.
-    of_engine: Option<u64>
-    version_of_replay: u8
+    /// How many of the blocks the full replay has. None: nobody listens where it should be.
+    of_replay: Option<u64>
+    version_of_replay: u8 = 2u8
+    has_engine: bool = true
 }
 
-/// How many of the 12 blocks the database has heard, and how often the engine and the replay were asked.
+/// How many of the 12 blocks the database has heard, and of how many it knows how they ended without having asked a validator.
 priv fn er_heard_with_stand_in(
     name: str,
     c: StandInCase,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
     let dir = er_test_temp_dir(name)
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let (exact_slot, count) = (700u64, 12u64)
@@ -3937,10 +3938,10 @@ priv fn er_heard_with_stand_in(
             er_record_block(mut hist, sl, sl - 1u64, bh, [(0u32, sig, raw)])
             let (next_payer, next_recip) = (cur_payer - 6_000u64, cur_recip + 1_000u64)
             let eff = er_make_bres_effect(0u32, cur_payer, cur_recip, next_payer, next_recip, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
-            of_replay.add_frame(sl, tap.encode_bres_frame(c.version_of_replay, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, tap.clone_bres_effect(eff))]))
-            if c.of_engine is .Some(n) && k <= n {
-                of_engine.add_frame(sl, tap.encode_bres_frame(1u8, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, eff)]))
+            if c.of_replay is .Some(n) && k <= n {
+                of_replay.add_frame(sl, tap.encode_bres_frame(c.version_of_replay, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, tap.clone_bres_effect(eff))]))
             }
+            of_engine.add_frame(sl, tap.encode_bres_frame(1u8, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, eff)]))
             cur_payer = next_payer
             cur_recip = next_recip
         }
@@ -3956,8 +3957,8 @@ priv fn er_heard_with_stand_in(
 
     let cfg = ServerConfig.default_with_dir(dir)
     // Nobody listens at port 1.
-    cfg.node_url = if c.of_engine is .Some(_) { "http://127.0.0.1:${engine_port}" } else { "http://127.0.0.1:1" }
-    cfg.replay_url = "http://127.0.0.1:${replay_port}"
+    cfg.node_url = if c.has_engine { "http://127.0.0.1:${engine_port}" } else { "http://127.0.0.1:1" }
+    cfg.replay_url = if c.of_replay is .Some(_) { "http://127.0.0.1:${replay_port}" } else { "http://127.0.0.1:1" }
     cfg.state_effects = true
 
     let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
@@ -3977,23 +3978,82 @@ priv fn er_heard_with_stand_in(
         cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
         first_words_lock, engine_wrong, waiting_lock, .None, stats, eng_stop,
     )
-    let deadline = std.sys.Clock.now().saturating_add(if c.version_of_replay == 2u8 { 4_000_000_000u64 } else { 700_000_000u64 })
+    let deadline = std.sys.Clock.now().saturating_add(4_000_000_000u64)
     while std.sys.Clock.now() < deadline && stats.snapshot().blocks_heard < count {
         er_sleep_ms(20u64)
     }
     let heard = stats.snapshot().blocks_heard
+    let ended = hist_lock.with_mutex { h =>
+        let known: u64 = 0u64
+        for k in 1u64..(count + 1u64) {
+            if h.get_tx_result(exact_slot + k, er_test_key(0x20u8, exact_slot + k), 0u32) is .Ok { known += 1u64 }
+        }
+        known
+    }
     eng_stop.trigger()
     mock_stop.trigger()
     er_join_opt_thread(move th_opt)
     er_join_opt_thread(move engine_th)
     er_join_opt_thread(move replay_th)
-    heard
+    (heard, ended)
 }
 
-test "live_engine_results: the full replay tells the results when the engine is gone or behind, and only in Solana's order" {
+test "live_engine_results: what the full replay tells holds without a validator, and the engine stands in when it is gone, behind or not to be read" {
     provide { std.sys.Host, std.sys.Threads.Live } {
-        assert er_heard_with_stand_in("stand_in_gone", StandInCase { of_engine: .None, version_of_replay: 2u8 })? == 12u64
-        assert er_heard_with_stand_in("stand_in_behind", StandInCase { of_engine: .Some(3u64), version_of_replay: 2u8 })? == 12u64
-        assert er_heard_with_stand_in("stand_in_order", StandInCase { of_engine: .Some(3u64), version_of_replay: 1u8 })? == 3u64
+        assert er_heard_with_stand_in("replay_alone", StandInCase { of_replay: .Some(12u64), has_engine: false })? == (12u64, 12u64)
+        assert er_heard_with_stand_in("replay_first", StandInCase { of_replay: .Some(12u64) })? == (12u64, 12u64)
+        assert er_heard_with_stand_in("replay_gone", StandInCase { of_replay: .None })? == (12u64, 0u64)
+        assert er_heard_with_stand_in("replay_behind", StandInCase { of_replay: .Some(3u64) })? == (12u64, 3u64)
+        assert er_heard_with_stand_in("replay_order", StandInCase { of_replay: .Some(12u64), version_of_replay: 1u8 })? == (12u64, 0u64)
+    }
+}
+
+/// Records a block with one transaction, and how the full replay says that it ended.
+priv fn er_record_proven_transfer(mut hist: history.HistoryStore, slot: u64, sig: codec.Signature, payer: codec.Key, recip: codec.Key) needs { std.sys.Fs } {
+    let bh = er_test_key(0x20u8, slot)
+    er_record_block(mut hist, slot, slot - 1u64, bh, [(0u32, sig, er_make_transfer_tx(sig, payer, recip, er_test_key(0x20u8, slot - 1u64), 1_000u64))])
+    let _ = hist.record_proven_block(slot, bh, [history.ToldEnding { rank: 0u32, sig_prefix: er_sig_prefix20(sig), err_json: .None }])
+}
+
+test "listeners: whoever waits for a signature hears of it, whether the transaction was there before or comes later" {
+    provide { std.sys.Host } {
+        let dir = er_test_temp_dir("waiting_signatures")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (payer, recip) = (er_test_key(5u8, 1u64), er_test_key(6u8, 2u64))
+        let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) = er_build_test_env(dir, 700u64, [(payer, 5_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let (here, later) = (er_test_sig(701u64, 0u32), er_test_sig(702u64, 0u32))
+        hist_lock.with_mutex { mut hist =>
+            er_record_block(mut hist, 700u64, 699u64, er_test_key(0x20u8, 700u64), [])
+            er_record_proven_transfer(mut hist, 701u64, here, payer, recip)
+        }
+
+        let hub = streams.SubscriptionHub.new()
+        let c = match try hub.register_socket("127.0.0.1") { .Ok(id) => id, .Err(_) => { assert false; 0u64 } }
+        for sig in [here, later] {
+            for commitment in [streams.Commitment.Processed, streams.Commitment.Confirmed, streams.Commitment.Finalized] {
+                assert hub.subscribe_signature(c, sig, commitment).is_some()
+            }
+        }
+        let turn: u64 = 0u64
+        hub.publish_final(700u64)
+        tell_waiting_signatures(mut hub, hist_lock, mut turn)
+        assert hub.drain_client_messages(c).len() == 1u64 // `here` at processed
+        hub.publish_final(701u64)
+        tell_waiting_signatures(mut hub, hist_lock, mut turn)
+        assert hub.drain_client_messages(c).len() == 2u64 // `here` at confirmed and finalized
+        assert hub.awaited_count() == 1u64
+
+        hist_lock.with_mutex { mut hist => er_record_proven_transfer(mut hist, 702u64, later, payer, recip) }
+        tell_waiting_signatures(mut hub, hist_lock, mut turn)
+        assert hub.drain_client_messages(c).len() == 1u64
+        hub.publish_final(702u64)
+        tell_waiting_signatures(mut hub, hist_lock, mut turn)
+        assert hub.drain_client_messages(c).len() == 2u64
+        assert hub.awaited_count() == 0u64
     }
 }
