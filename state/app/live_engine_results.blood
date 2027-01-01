@@ -68,8 +68,9 @@ priv const ENG_BRES_PURSE_BYTES: u64 = 83u64               // acct[1]+flags[1]+d
 priv const ENG_ALT_HEADER_LEN: u64 = 56u64
 priv const ENG_PENDING_RETRY_CAP: u64 = 64u64
 priv const ENG_PENDING_MAX_AGE_SLOTS: u64 = 128u64
-/// Each of them keeps a view of everything alive, more than four gigabytes on mainnet. When a picture too many comes in, two stretches become one.
-priv const ENG_MAX_PINNED_PICTURES: u64 = 3u64
+/// Each of them keeps a view of everything alive, more than six gigabytes on mainnet: the two ends of the stretch that is compared. Whatever layers come
+/// meanwhile, the next stretch goes from its end to the newest of them.
+priv const ENG_MAX_PINNED_PICTURES: u64 = 2u64
 priv const ENG_PERSIST_BATCH_EFFECTS: u64 = 2_048u64
 priv const ENG_MAX_CHUNK_HEADER_BYTES: u64 = 128u64
 priv const ENG_MAX_CHUNK_TRAILER_BYTES: u64 = 8_192u64
@@ -5097,23 +5098,6 @@ priv fn eng_ring_prune_invalidated(mut ring: Vec<EngPinnedPicture>, cur_full_slo
     }
 }
 
-/// Appends `pic` to `pinned_ring`, keeping the ring strictly bounded to `<= ENG_MAX_PINNED_PICTURES`
-/// snapshots while preserving the oldest unsettled anchor whenever frames still exist for it.
-priv fn eng_ring_push_bounded(mut ring: Vec<EngPinnedPicture>, move pic: EngPinnedPicture) {
-    let new_slot = pic.slot
-    while ring.len() >= ENG_MAX_PINNED_PICTURES {
-        let drop_idx: u64 = if ring.len() >= 2u64
-            && new_slot.saturating_sub(ring[0].slot) <= tap.ENGINE_TOLD_WITHIN_SLOTS
-        {
-            1u64
-        } else {
-            0u64
-        }
-        eng_ring_drop_at(mut ring, drop_idx)
-    }
-    ring.push_linear(move pic)
-}
-
 /// One step of the dedicated `"engine-judge"` worker:
 /// - Tracks a bounded ring of pinned `EngPinnedPicture` snapshots.
 /// - Invalidates older snapshots cleanly if a full-snapshot reload advances `full_slot`.
@@ -5293,8 +5277,8 @@ priv fn eng_judge_step_with_restart(
     }
 
     let tail_slot = pinned_ring[pinned_ring.len() - 1u64].slot
-    if cur_exact_slot > tail_slot {
-        eng_ring_push_bounded(mut pinned_ring, EngPinnedPicture {
+    if cur_exact_slot > tail_slot && pinned_ring.len() < ENG_MAX_PINNED_PICTURES {
+        pinned_ring.push_linear(EngPinnedPicture {
             slot: cur_exact_slot,
             full_slot: cur_full_slot,
             mv: move cur_mv,

@@ -2328,6 +2328,9 @@ priv fn sure_owner(known: Option<OwnersOf>, account: u64, count: u32) -> Option<
     }
 }
 
+/// So many entries that do not fit the accounts are told. With that many the shard is given up at once.
+priv const MOST_MISFITS: u64 = 8u64
+
 priv fn flush_backfill_batch(
     mut pending: Vec<(codec.Key, u64, u64, u32)>,
     acct_view: accounts.AccountSnapshotView,
@@ -2335,6 +2338,7 @@ priv fn flush_backfill_batch(
     mut bsix_writer: BsixV2StreamWriter,
     mut bsio_writer: BsioStreamWriter,
     mut backfill_ok: bool,
+    mut misfits: Vec<str>,
 ) needs { std.sys.Fs } fails { IndexError } {
     if pending.is_empty() {
         return
@@ -2414,7 +2418,13 @@ priv fn flush_backfill_batch(
                 }
             } else {
                 // Never store a guess if live account count does not match exact net count.
-                backfill_ok = false
+                let there = ""
+                if by_p8.get_view(p8) is .Some(metas) {
+                    for meta in metas.view_of() { there = "$there ${codec.key_to_base58(meta.mint)}:${meta.amount}:${codec.key_to_base58(meta.owner)}" }
+                }
+                let told = match from_index { .Some(owner) => codec.key_to_base58(owner), .None => "nobody" }
+                misfits.push("mint=${codec.key_to_base58(m)} amount=$amt account=$p8 entries=$cnt owner_by_the_wallets=$told in_the_accounts=[$there ]")
+                if misfits.len() >= MOST_MISFITS { backfill_ok = false }
             }
         }
     }
@@ -2425,6 +2435,7 @@ priv fn flush_backfill_batch(
 /// stream-merges `old_bsix + delta_mint_rows` and resolves exact owners from `acct_view`
 /// (verified at `acct_view.slot == slot` with exact per-entry cardinality check).
 /// Always writes `gen+1 .bsix`; writes `gen+1 .bsio` iff 100% of entries verified cleanly!
+/// `misfits` gets the first entries that did not, in words.
 pub fn compact_mint_shard_backfill_stream(
     dir: str,
     shard_id: u64,
@@ -2436,6 +2447,7 @@ pub fn compact_mint_shard_backfill_stream(
     acct_view: accounts.AccountSnapshotView,
     has_bsix_deltas: bool,
     known: Option<OwnersOf>,
+    mut misfits: Vec<str>,
 ) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
     if acct_view.slot != slot {
         if !has_bsix_deltas {
@@ -2500,7 +2512,7 @@ pub fn compact_mint_shard_backfill_stream(
                                 if dval > 0i64 {
                                     pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
                                     if pending.len() >= BACKFILL_BATCH_SIZE {
-                                        flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                                        flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok, mut misfits)?
                                     }
                                 }
                                 di += 1u64
@@ -2517,7 +2529,7 @@ pub fn compact_mint_shard_backfill_stream(
                         if net > 0i64 {
                             pending.push((om, oamt, op8, clamp_i64_to_u32(net)))
                             if pending.len() >= BACKFILL_BATCH_SIZE {
-                                flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                                flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok, mut misfits)?
                             }
                         }
                         ei += 1u64
@@ -2535,13 +2547,13 @@ pub fn compact_mint_shard_backfill_stream(
             if dval > 0i64 {
                 pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
                 if pending.len() >= BACKFILL_BATCH_SIZE {
-                    flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                    flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok, mut misfits)?
                 }
             }
             di += 1u64
         }
         if !pending.is_empty() {
-            flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+            flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok, mut misfits)?
         }
         .None
     } catch {
@@ -2554,6 +2566,7 @@ pub fn compact_mint_shard_backfill_stream(
         fail err
     }
 
+    if !misfits.is_empty() { backfill_ok = false }
     if !backfill_ok && !has_bsix_deltas {
         bsix_writer.abort()
         bsio_writer.abort()

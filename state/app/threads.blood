@@ -6725,11 +6725,13 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
             }
             if move pending is .Some(p) {
                 let PendingIndexFold { fold, pinned_views } = move p
+                let misfits: Vec<str> = []
                 let write_res: Result<Option<index.IndexShardMeta>, index.IndexError> = match move pinned_views {
                     .Some(sv_ref) => {
                         let since = std.sys.Clock.now()
-                        let r = sv_ref.with { sv => try fold.write_with_owners(sv.acct_view, sv.idx_view, { => !stop_flag.is_stopped() }) }
+                        let r = sv_ref.with { sv => try fold.write_with_owners(sv.acct_view, sv.idx_view, mut misfits, { => !stop_flag.is_stopped() }) }
                         std.sync.Shared.release(move sv_ref)
+                        for entry in misfits { std.sys.Stdio.eprintln("mint shard ${fold.shard()} gets no file of owners, for an entry does not fit the accounts: $entry") }
                         match move r {
                             .Ok(w) => {
                                 let (made, of_shard, asked) = move w
@@ -6765,18 +6767,19 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                                 false
                             }
                         }
+                        // What does not fit now will not fit in some minutes either, and every try keeps a whole view of the store alive for minutes.
                         if was_idle_backfill {
                             if upgraded_ok {
                                 mint_backfill_fail_streak = 0u64
                             } else {
-                                mint_backfill_fail_streak = std.num.min(mint_backfill_fail_streak + 1u64, 6u64)
+                                mint_backfill_fail_streak = if misfits.is_empty() { std.num.min(mint_backfill_fail_streak + 1u64, 6u64) } else { 6u64 }
                                 mint_backfill_wait_ticks = index_rest << mint_backfill_fail_streak
                             }
                         }
                     },
                     .Err(_) => {
                         if was_idle_backfill {
-                            mint_backfill_fail_streak = std.num.min(mint_backfill_fail_streak + 1u64, 6u64)
+                            mint_backfill_fail_streak = if misfits.is_empty() { std.num.min(mint_backfill_fail_streak + 1u64, 6u64) } else { 6u64 }
                             mint_backfill_wait_ticks = index_rest << mint_backfill_fail_streak
                         }
                     },

@@ -3417,7 +3417,8 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
             hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
             waiting_lock, no_notify, no_votor, no_stats, stop_flag,
         )
-        assert ring.len() == 3u64 && ring[0].slot == s0 && ring[1].slot == s2 && ring[2].slot == s3
+        // The stretch keeps its end while it is tried again and again: a newer one would begin the waiting anew with every layer.
+        assert ring.len() == 2u64 && ring[0].slot == s0 && ring[1].slot == s2
 
         // Drive `eng_judge_step` across exponential backoff retries until the hole window gives up!
         let dl_hole = std.sys.Clock.now().saturating_add(3_000_000_000u64)
@@ -3429,11 +3430,12 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
                 waiting_lock, no_notify, no_votor, no_stats, stop_flag,
             )
             if jstate.retry_count > 0u64 { saw_retry_gt0 = true }
-            if ring[0].slot >= s2 { break }
+            if ring[0].slot >= s2 && ring.len() == 2u64 { break }
             er_sleep_ms(5u64)
         }
         assert saw_retry_gt0
-        assert ring[0].slot >= s2
+        // Given up. The next one goes on from there to the layer that came meanwhile.
+        assert ring.len() == 2u64 && ring[0].slot == s2 && ring[1].slot == s3
         assert waiting_lock.with_mutex { w => !w.contains(s2) && w.last_judged_exact_slot() >= s2 }
 
         // C. Permanent `disputed_locked` `.Unknown` tx: 4 peers submit 4 distinct conflicting errors
@@ -3507,7 +3509,7 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
         assert dw.with_mutex { w => !w.contains(d1) && w.last_judged_exact_slot() == d1 }
 
         // D. `pending_since_ns`, `retry_count`, `last_partial_had_hole`, and dedup sets reset
-        //    whenever `(prev_slot, target_slot)` changes (including after `eng_ring_push_bounded` eviction!).
+        //    whenever `(prev_slot, target_slot)` changes, and only then: a layer that comes meanwhile waits until the stretch is closed.
         let w_dir = std.path.join(dir, "win_reset")
         let _ = try std.sys.Fs.make_dir_all(w_dir)
         let (wstore, wsc, wmc, whl, whwl, wcl) =
@@ -3530,7 +3532,7 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
         let long_t = EngineListenerTiming.production()
         long_t.judge_patience_ms = 60_000u64
 
-        // Fill `wring` to 3 snapshots: `[6000, 6002, 6004]` (active window `(6000, 6002)`).
+        // The stretch `(6000, 6002]` is open and waits.
         let _ = eng_judge_step(
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
@@ -3554,17 +3556,32 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
         )
-        assert wring.len() == 3u64 && wring[1].slot == 6_002u64
+        assert wring.len() == 2u64 && wring[1].slot == 6_002u64
 
-        // Pushing a 4th snapshot `6006` evicts `wring[1]` (`6002`), changing active window to `(6000, 6004)`!
+        // Whatever layers come, it keeps its end, and its waiting goes on.
         er_sleep_ms(10u64)
         er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_004u64, 6_000u64, 6_006u64, [])?
         let _ = eng_judge_step(
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
         )
-        assert wring.len() == 3u64 && wring[0].slot == 6_000u64 && wring[1].slot == 6_004u64
-        assert wj.active_window.0 == 6_000u64 && wj.active_window.1 == 6_004u64
+        assert wring.len() == 2u64 && wring[0].slot == 6_000u64 && wring[1].slot == 6_002u64
+        assert wj.active_window.0 == 6_000u64 && wj.active_window.1 == 6_002u64
+        assert wj.pending_since_ns == old_pending && wj.retry_count == 3u64
+
+        // Once it is closed, the next one goes from there to the newest layer, and begins with nothing of the old one.
+        ww.with_mutex { mut w => w.set_last_judged_exact_slot(6_002u64) }
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert wring.len() == 1u64 && wring[0].slot == 6_002u64
+        let _ = eng_judge_step(
+            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
+            no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert wring.len() == 2u64 && wring[0].slot == 6_002u64 && wring[1].slot == 6_006u64
+        assert wj.active_window.0 == 6_002u64 && wj.active_window.1 == 6_006u64
         assert wj.pending_since_ns > old_pending
         assert wj.retry_count == 0u64
         assert !wj.last_partial_had_hole
