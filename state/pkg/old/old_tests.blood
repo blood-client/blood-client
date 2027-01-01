@@ -314,3 +314,12 @@ test "an epoch's file becomes parts, and what is there already is not written ag
         assert h.txs == 42 && h.blocks == 3 && h.next_at == raw.len() && h.wrong == 0 && h.unread == 0
     }
 }
+
+test "a coin that shows its amounts multiplied says so in the number too" {
+    let one = OldCoin { account: 3, mint: "m", owner: "", program: "", amount: "1500000", decimals: 6, shown: "1.5" }
+    let all = OldCoin { account: 3, mint: "m", owner: "", program: "", amount: "1500000", decimals: 6, shown: "7.5" }
+    let none = OldCoin { account: 3, mint: "m", owner: "", program: "", amount: "0", decimals: 6, shown: "0" }
+    assert coins_json([one]).contains("\"uiAmount\":1.5,\"uiAmountString\":\"1.5\"")
+    assert coins_json([all]).contains("\"uiAmount\":7.5,\"uiAmountString\":\"7.5\"")
+    assert coins_json([none]).contains("\"uiAmount\":null,\"uiAmountString\":\"0\"")
+}

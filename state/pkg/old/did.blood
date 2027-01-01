@@ -172,13 +172,18 @@ priv fn coins_json(coins: [OldCoin]) -> str {
     let arr: Vec<codec.JsonValue> = []
     for c in coins {
         let amount: Option<u64> = try std.num.parse_u64(c.amount)
+        let plain = codec.format_ui_amount_string(amount ?? 0, c.decimals.to_u8())
+        let text = if c.shown.is_empty() { plain.clone() } else { c.shown.clone() }
         let shown: codec.JsonValue = .Null
-        if amount is .Some(n) && n > 0 && c.decimals <= 19 {
+        if text != plain {
+            // A coin that shows its amounts multiplied or with interest: the text has been worked out that way, and the number is the text's.
+            let read: Option<f64> = try std.num.parse_f64(text)
+            if read is .Some(x) { if x > 0.0 { shown = .Float(x) } }
+        } else if amount is .Some(n) && n > 0 && c.decimals <= 19 {
             let div: u64 = 1
             for _ in 0u64..c.decimals { div = div * 10 }
             shown = .Float(n.to_f64() / div.to_f64())
         }
-        let text = if c.shown.is_empty() { codec.format_ui_amount_string(amount ?? 0, c.decimals.to_u8()) } else { c.shown.clone() }
         let fields: Vec<(str, codec.JsonValue)> = [("accountIndex", .Uint(c.account)), ("mint", .Str(c.mint.clone()))]
         if !c.owner.is_empty() { fields.push(("owner", .Str(c.owner.clone()))) }
         if !c.program.is_empty() { fields.push(("programId", .Str(c.program.clone()))) }

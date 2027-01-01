@@ -9,7 +9,6 @@ priv const WAITING: u64 = 1_024
 priv const BESIDE_MS: u64 = 1_800
 priv const REST_ROWS: u64 = 50
 priv const REST_MOST_ROWS: u64 = 1_000
-priv const INTERNAL: i64 = -32_603
 
 pub struct ServePlan {
     pub store: str
