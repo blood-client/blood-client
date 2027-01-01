@@ -45,7 +45,22 @@ priv fn stand_in(req: http.HttpRequest) -> http.HttpResponse {
         }
         return rpc_response(id, .Ok(.Object([("context", .Object([("slot", .Uint(NEWER_SLOT + 9))])), ("value", .Array(move out))])))
     }
+    if method == "getBlocks" || method == "getBlocksWithLimit" {
+        // It is only asked for what lies behind the last old block.
+        let second = (rpc_chain.json_at_cloned(params, 1) ?? .Null).as_u64() ?? 0
+        if (rpc_chain.json_at_cloned(params, 0) ?? .Null) != .Uint(487_302_567) { return rpc_response(id, .Ok(.Str("the stand-in was asked for another slot"))) }
+        let all = [NEWER_SLOT + 1, NEWER_SLOT + 2, NEWER_SLOT + 3]
+        let out: Vec<codec.JsonValue> = []
+        for x in all { if (if method == "getBlocks" { x <= second } else { out.len() < second }) { out.push(.Uint(x)) } }
+        return rpc_response(id, .Ok(.Array(move out)))
+    }
     rpc_response(id, .Ok(.Str("the stand-in was asked for $method")))
+}
+
+priv fn slots_in(r: http.HttpResponse) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if result(r) is .Array(rows) { for x in rows { out.push(x.as_u64() ?? 0) } }
+    out
 }
 
 /// As the real one it refuses a signature that it does not know.
@@ -171,6 +186,18 @@ priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Fs, std.s
     let rest = told(answer(s, nobody, get("/state/block/487302566", "")))
     if number(rest, "txCount") != 14 || signatures_in(field(rest, "transactions")).len() != 14 { return "the other door for a block" }
     if answer(s, nobody, get("/state/block/487302000", "")).status != 404u16 { return "the other door for a slot without a block" }
+
+    if result(answer(s, nobody, post("minimumLedgerSlot", "[]"))) != .Uint(487_298_564) { return "the lowest slot" }
+    let slots: [u64; 3] = [487_298_564, 487_302_565, 487_302_566]
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("getBlocks", "[487296000,487303999]", 0, 3), ("getBlocks", "[487298565,487302565]", 1, 2), ("getBlocks", "[487298564,487298564]", 0, 1),
+        ("getBlocks", "[487298565]", 1, 3), ("getBlocks", "[487200000,{\"commitment\":\"finalized\"}]", 0, 3), ("getBlocks", "[487200000,487200009]", 0, 0),
+        ("getBlocksWithLimit", "[487296000,2]", 0, 2), ("getBlocksWithLimit", "[487302565,500000,{\"commitment\":\"confirmed\"}]", 1, 3), ("getBlocksWithLimit", "[487302565,0]", 0, 0),
+    ]
+    for c in cases { if slots_in(answer(s, nobody, post(c.0, c.1))) != slots[c.2..c.3].to_vec() { return "${c.0} ${c.1}" } }
+    for c in [("getBlocks", "[487200000,487700001]"), ("getBlocksWithLimit", "[487302565,500001]"), ("getBlocks", "[\"a\"]"), ("getBlocks", "[487296000,487303999,{\"commitment\":\"never\"}]")] {
+        if error_of(answer(s, nobody, post(c.0, c.1))) != rpc_chain.ERR_INVALID_PARAMS { return "${c.0} ${c.1} is answered" }
+    }
 
     if error_of(answer(s, nobody, post("getEpochInfo", "[]"))) != rpc_chain.ERR_METHOD_NOT_FOUND { return "another method" }
     if answer(s, nobody, get("/state/health", "")).status != 404u16 { return "another path" }
@@ -312,6 +339,12 @@ priv fn joint_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Se
     if field(r, "value") is .Array(v) { for x in v { slots.push(number(x, "slot")) } }
     if slots != [NEWER_SLOT, list[list.len() - 1].slot, 0u64] && slots.len() != 3 { return "statuses" }
     if slots[0] != NEWER_SLOT || slots[1] == 0 || slots[2] != 0 { return "statuses: ${slots[0]} ${slots[1]} ${slots[2]}" }
+
+    // The lists of blocks go on behind the last old block.
+    if slots_in(answer(s, other, post("getBlocks", "[487302566,${NEWER_SLOT + 2}]"))) != [487_302_566u64, NEWER_SLOT + 1, NEWER_SLOT + 2] { return "blocks over the joint" }
+    if slots_in(answer(s, other, post("getBlocksWithLimit", "[487302000,4]"))) != [487_302_565u64, 487_302_566, NEWER_SLOT + 1, NEWER_SLOT + 2] { return "four blocks over the joint" }
+    if slots_in(answer(s, other, post("getBlocksWithLimit", "[487302000,2]"))) != [487_302_565u64, 487_302_566] { return "two blocks before the joint" }
+    if slots_in(answer(s, other, post("getBlocks", "[487302567,${NEWER_SLOT + 1}]"))) != [NEWER_SLOT + 1] { return "newer blocks" }
 
     let handed = result(answer(s, other, post("getTransaction", "[\"${all[0]}\"]")))
     if handed != .Str("the stand-in was asked for getTransaction") { return "a newer transaction" }

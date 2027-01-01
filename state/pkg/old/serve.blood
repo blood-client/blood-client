@@ -147,7 +147,8 @@ priv fn not_here(s: OldStore, method: str, params: codec.JsonValue) -> Result<co
 
 /// The answer to a question about what is in the parts. `.None`: ask the database beside us.
 priv fn told_rpc(s: OldStore, beside: rpc_chain.HistoryOlderClient, method: str, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    if method == "getFirstAvailableBlock" {
+    if method == "getBlocks" || method == "getBlocksWithLimit" { return told_slots(s, beside, method, params) }
+    if method == "getFirstAvailableBlock" || method == "minimumLedgerSlot" {
         let .Some(span) = s.span() else { return .None }
         return .Some(.Ok(.Uint(span.0)))
     }
@@ -207,6 +208,43 @@ priv fn told_rpc(s: OldStore, beside: rpc_chain.HistoryOlderClient, method: str,
         return .Some(.Ok(.Array(move list)))
     }
     .None
+}
+
+/// What `getBlocks` and `getBlocksWithLimit` ask for: the first slot, the last one, how many, and the settings.
+priv fn slots_asked(method: str, params: codec.JsonValue) -> (u64, u64, u64, codec.JsonValue) fails { rpc_chain.ChainRpcError } {
+    let most = rpc_chain.MAX_GET_BLOCKS_RANGE
+    let start = rpc_chain.slot_param(params, 0, "startSlot must be a non-negative integer")?
+    if method == "getBlocksWithLimit" {
+        let limit = rpc_chain.slot_param(params, 1, "limit must be a non-negative integer")?
+        if limit > most { fail rpc_chain.ChainRpcError.params("Limit too large; max $most") }
+        let _ = rpc_chain.commitment_param(params, 2)?
+        return (start, 0xffff_ffff_ffff_ffffu64, limit, rpc_chain.json_at_cloned(params, 2) ?? .Null)
+    }
+    // The second one is the last slot, or already the settings.
+    let second = rpc_chain.json_at_cloned(params, 1) ?? .Null
+    let settings: u64 = if second is .Object(_) { 1 } else { 2 }
+    let is_open = second is .Object(_) || second is .Null
+    let end = if is_open { start.saturating_add(most) } else { rpc_chain.slot_param(params, 1, "endSlot must be a non-negative integer or config object")? }
+    if end.saturating_sub(start) > most { fail rpc_chain.ChainRpcError.params("Slot range too large; max $most") }
+    let _ = rpc_chain.commitment_param(params, settings)?
+    (start, end, most + 1, rpc_chain.json_at_cloned(params, settings) ?? .Null)
+}
+
+/// The blocks between two slots, or so many from one on: ours, and behind our last one those of the database beside us.
+priv fn told_slots(s: OldStore, beside: rpc_chain.HistoryOlderClient, method: str, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(span) = s.span() else { return .None }
+    let (start, end, most, settings) = match try slots_asked(method, params) { .Ok(x) => move x, .Err(e) => return .Some(.Err(move e)) }
+    if start > span.1 { return .None }
+    let out: Vec<codec.JsonValue> = []
+    for slot in s.slots_between(std.num.max(start, span.0), std.num.min(end, span.1), most) { out.push(.Uint(slot)) }
+    if end > span.1 && out.len() < most && beside.is_enabled() {
+        let second = if method == "getBlocks" { end } else { most - out.len() }
+        match try beside.call_jsonrpc(method, .Array([.Uint(span.1 + 1), .Uint(second), move settings])) {
+            .Ok(o) => if o.result is .Array(more) { for x in more { out.push(rpc_chain.json_clone(x)) } },
+            .Err(e) => return .Some(.Err(move e)),
+        }
+    }
+    .Some(.Ok(.Array(move out)))
 }
 
 priv fn outcome(move r: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>) -> Result<codec.JsonValue, rpc_chain.ChainRpcError> {
