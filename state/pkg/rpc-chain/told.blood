@@ -198,6 +198,8 @@ pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx) -> codec.JsonValue {
         ("fee", .Uint(fee)),
         ("execVerified", .Bool(is_known)),
         ("status", .Str(move word)),
+        // How it ended stands in the archive: our engine did not run it.
+        ("source", .Str("archive")),
     ]
     if is_known { fields.push(("err", err_option_to_json(err))) }
     fields.push(("rawBase64", .Str(codec.base64_encode(t.raw.view_of()))))

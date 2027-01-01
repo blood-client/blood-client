@@ -146,6 +146,7 @@ priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Net, std.
         if named != t.keys.len() { return "addresses of $sig" }
         let rest = told(answer(s, nobody, get("/state/tx/$sig", "")))
         if number(rest, "slot") != t.slot || word(rest, "status") != (if t.err is .None { "ok" } else { "failed" }) { return "the other door for $sig" }
+        if word(rest, "source") != "archive" { return "who tells how $sig ended" }
     }
     // Some of them have a version that a caller must ask for.
     let refused: u64 = 0

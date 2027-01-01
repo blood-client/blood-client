@@ -240,6 +240,8 @@ export interface ExplorerTxDetailData {
   ok: boolean | null;
   status: ExplorerTxStatus;
   execVerified?: boolean;
+  /** How it ended was read out of the chain's public block archive. Our engine did not run it. */
+  archived?: boolean;
   err: string | null;
   source: "blood" | "blood+rpc" | "rpc";
   kind: ExplorerTxSummary["kind"];
@@ -2161,6 +2163,8 @@ export function mergeTxDetail(
     ok,
     status,
     execVerified,
+    // What our engine ran itself needs no archive.
+    archived: b.archived ?? (bVerified ? false : (r.archived ?? false)),
     err,
     source,
     kind: b.kind !== "other" ? b.kind : r.kind,
@@ -3538,6 +3542,7 @@ export function parseStateTxDetail(sig: string, stateJson: unknown): ExplorerTxD
     ok,
     status,
     execVerified,
+    ...(obj.source === "archive" ? { archived: true } : {}),
     err,
     source: "blood",
     kind,

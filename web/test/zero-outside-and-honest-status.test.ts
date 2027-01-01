@@ -157,6 +157,23 @@ test("Item 2d regression (audit tx 3YUNtZ1... slot 487726820): parseStateTxDetai
   assert.equal((merged as unknown as { status?: string }).status, "unknown");
 });
 
+test("a result out of the block archive is never said to be from our own run", () => {
+  const said = { found: true, slot: AUDIT_SLOT, blockTime: 1_750_000_000, fee: 5_000, err: null, execVerified: true, signers: [WALLET_A], programs: [SYSTEM_PROGRAM] };
+  const archived = parseStateTxDetail(AUDIT_TX_SIG, { ...said, source: "archive" });
+  const ours = parseStateTxDetail(AUDIT_TX_SIG, said);
+  const rpc = parseRpcTx(AUDIT_TX_SIG, { slot: AUDIT_SLOT, blockTime: 1_750_000_000, meta: { err: null, fee: 5_000 }, transaction: { message: { accountKeys: [WALLET_A] } } });
+  const engine = parseSvmTx({ sig: AUDIT_TX_SIG, slot: AUDIT_SLOT, ok: true, status: "ok", execVerified: true, kind: "buy", units: 1 });
+  assert.ok(archived && ours && rpc && engine);
+
+  // The RPC's answer adds the details and changes nothing about who ran it.
+  const page = mergeTxDetail(mergeTxDetail(null, archived), rpc);
+  assert.equal(page?.ok, true);
+  assert.equal(page?.archived, true);
+  assert.equal(mergeTxDetail(ours, rpc)?.archived, false);
+  // What our engine ran as well is its own.
+  assert.equal(mergeTxDetail(mergeTxDetail(engine, archived), rpc)?.archived, false);
+});
+
 test("Item 2d: parseStateBlockDetail, parseStateAddressSignatures, parseSvmTx, parseRpcTx never treat missing/unverified status as ok:true", () => {
   // 1. State block detail with bare signature string and unverified object entry
   const stateBlock = parseStateBlockDetail(AUDIT_SLOT, {
