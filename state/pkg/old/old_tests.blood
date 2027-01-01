@@ -65,6 +65,36 @@ priv fn write_part(dir: str, part: u64, blocks: [OldBlock]) -> PartHead needs { 
     PartDraft.finish(move d, dir)?
 }
 
+test "a part gets its name only if everything in it opens again" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_whole_part_test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        let path = part_path(dir, 121_824)
+        let _ = write_part(dir, 121_824, blocks.view_of())?
+        assert part_fault(path) is .None
+
+        // Somebody else takes the file away while the part is being written.
+        let d = PartDraft.begin(dir, 121_825)?
+        for b in blocks { d.add(pack_group(GroupJob { seq: 0, part: 121_825, blocks: [later(b, 4_000)], ends_part: false }))? }
+        std.sys.Fs.remove(d.path)?
+        let made: Result<PartHead, OldError> = try PartDraft.finish(move d, dir)
+        assert made is .Err(_)
+        assert !std.sys.Fs.exists(part_path(dir, 121_825))?
+
+        // One group gets lost later.
+        let whole = std.sys.Fs.read(path)?
+        let .Some(h) = PartHead.read(whole.view_of()) else { assert false; return }
+        let at = std.bytes.load_u64_le(whole.view_of(), h.at_groups + GROUP_ROW)
+        for i in 0u64..64 { whole[at + i] = 0u8 }
+        std.sys.Fs.write(path, whole)?
+        assert part_fault(path) == .Some("group 1 does not open")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
 test "old blocks come out of the archive, all at once or as the bytes come in" {
     provide { std.sys.Host } {
         let raw = std.sys.Fs.read(FIXTURE)?

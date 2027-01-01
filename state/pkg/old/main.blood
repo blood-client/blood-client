@@ -199,6 +199,7 @@ pub fn main() -> u8 {
                 .Err(e) => { std.sys.Stdio.eprintln("epoch $epoch: ${e.message()}"); 1u8 },
             }
         }
+        if a.len() > 1 && a[0] == "check" { return check_parts(a[1], arg_u64(a, 2, 0), arg_u64(a, 3, 1_000_000_000)) }
         if a.len() > 1 && a[0] == "find" {
             return match write_finders(a[1]) {
                 .Ok(_) => 0u8,
@@ -220,6 +221,7 @@ pub fn main() -> u8 {
         }
         std.sys.Stdio.eprintln("blood-old keep <address of the database> <parts> <first part> <last part> [<workers>]")
         std.sys.Stdio.eprintln("blood-old find <parts>")
+        std.sys.Stdio.eprintln("blood-old check <parts> [<first part>] [<last part>]")
         std.sys.Stdio.eprintln("blood-old try <address of the database> <first slot> <slots>")
         std.sys.Stdio.eprintln("blood-old read <pieces> <parts> <epoch> <workers> [keep|give] [<from piece>] [<so many pieces>]")
         std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>] [<parts that wait>] [<address of a server with the days before>]")
@@ -228,4 +230,19 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("blood-old sample <piece of the archive> <file>")
         2u8
     }
+}
+
+/// Opens everything that stands in the parts from one to another and tells which of them cannot be read.
+priv fn check_parts(dir: str, first: u64, last: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let names = std.sys.Fs.list(dir) catch { e => { std.sys.Stdio.eprintln("${e}"); return 1u8 } }
+    let parts: Vec<u64> = []
+    for n in names {
+        let number: Option<u64> = if n.name.ends_with(".old") { try std.num.parse_u64(n.name.replace(".old", "")) } else { .None }
+        if number is .Some(p) && p >= first && p <= last { parts.push(p) }
+    }
+    parts.sort_u64()
+    let bad: u64 = 0
+    for p in parts { if part_fault(part_path(dir, p)) is .Some(why) { std.sys.Stdio.eprintln("part $p: $why"); bad += 1 } }
+    std.sys.Stdio.eprintln("${parts.len()} parts looked at, $bad of them cannot be read")
+    if bad == 0 { 0u8 } else { 1u8 }
 }

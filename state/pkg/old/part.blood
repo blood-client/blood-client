@@ -236,7 +236,38 @@ priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
 
 priv struct KeyRow { number: u64, place: u64 }
 
-/// Writes the tables behind the groups and gives the file its name. Only then it counts.
+/// Opens every packed group of a part, as somebody who asks for it does. What is wrong with the first one that does not open, or nothing.
+/// On 1 January 2027 two programs wrote the same part at the same time. Its tables were right and its groups were nothing but zeros, and nobody noticed,
+/// because the large copy still answered for it.
+pub fn part_fault(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => return .Some("${e}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = std.sys.Fs.mmap_ro_fd(fd) catch { e => return .Some("${e}") }
+    let fault = bytes_fault(map.view_of())
+    let _ = try map.close()
+    fault
+}
+
+priv fn bytes_fault(b: [u8]) -> Option<str> {
+    let .Some(h) = PartHead.read(b) else { return .Some("its head cannot be read") }
+    if h.end > b.len() || h.at_groups + h.groups * GROUP_ROW > h.end { return .Some("it is cut off") }
+    let plain: u64 = 0
+    for i in 0u64..h.groups {
+        let g = h.at_groups + i * GROUP_ROW
+        let at = std.bytes.load_u64_le(b, g)
+        let packed = std.bytes.load_u32_le(b, g + 8).to_u64()
+        let size = std.bytes.load_u32_le(b, g + 12).to_u64()
+        let keys = std.bytes.load_u32_le(b, g + 16).to_u64()
+        if at + packed + keys * 3 > h.at_blocks { return .Some("group $i stands outside of it") }
+        let opened: Option<Vec<u8>> = try pack.zstd_decompress_with_window(b[at..(at + packed)], size + 1, 1u64 << 27)
+        let .Some(raw) = opened else { return .Some("group $i does not open") }
+        if raw.len() != size { return .Some("group $i is not as long as it was") }
+        plain += size
+    }
+    if plain != h.plain { .Some("its groups are not all there") } else { .None }
+}
+
+/// Writes the tables behind the groups and gives the file its name. Only then it counts, and only if all of it opens again.
 pub fn PartDraft.finish(move draft: PartDraft, dir: str) -> PartHead needs { std.sys.Fs } fails { OldError } {
     let d = move draft
     let part = d.part
@@ -319,6 +350,7 @@ pub fn PartDraft.finish(move draft: PartDraft, dir: str) -> PartHead needs { std
     h.end = at
     write_piece(d.path, 0, h.write().view_of())?
     sync_file(d.path)?
+    if part_fault(d.path) is .Some(why) { fail OldError.Torn { what: "part $part was not written well: $why" } }
     std.sys.Fs.rename(d.path, part_path(dir, part)) catch { e => fail OldError.Disk { what: "${e}" } }
     h
 }
