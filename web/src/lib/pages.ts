@@ -27,6 +27,7 @@ export const NODE: Entry[] = [
   ["/reach", "Reach"],
 ];
 export const CODE: Entry[] = [
+  ["/hackathon", "Hackathon"],
   ["/roadmap", "Roadmap"],
   ["/docs", "Docs"],
   ["/source", "Source"],

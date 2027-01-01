@@ -136,6 +136,49 @@
   }
 }
 
+/* A frame in pixels that light runs around, for what should be seen first in a menu. */
+@property --sun {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+@keyframes sun {
+  to {
+    --sun: 360deg;
+  }
+}
+@utility shine {
+  --fill: #2a080e;
+  position: relative;
+  isolation: isolate;
+  color: #ffffff;
+  box-shadow:
+    0 0 10px 1px rgb(255 132 112 / 0.65),
+    0 0 30px 5px rgb(223 47 52 / 0.5);
+  animation: sun 2.8s linear infinite;
+  &::before,
+  &::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    clip-path: polygon(3px 0, calc(100% - 3px) 0, calc(100% - 3px) 3px, 100% 3px, 100% calc(100% - 3px), calc(100% - 3px) calc(100% - 3px), calc(100% - 3px) 100%, 3px 100%, 3px calc(100% - 3px), 0 calc(100% - 3px), 0 3px, 3px 3px);
+  }
+  &::before {
+    inset: 0;
+    background: conic-gradient(from var(--sun), #df2f34, #ff8470 12%, #fff4ec 24%, #ff8470 36%, #df2f34 50%, #ff8470 62%, #fff4ec 74%, #ff8470 86%, #df2f34);
+  }
+  &::after {
+    inset: 3px;
+    background: var(--fill);
+  }
+  &:hover {
+    --fill: #951627;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
 /* Drips of blood in a row, three CSS pixels to a pixel. They hang from what is blood itself. */
 @utility runs {
   height: 18px;

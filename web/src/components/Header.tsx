@@ -58,6 +58,8 @@ const MORE: [string, Entry[]][] = [
     ],
   ],
 ];
+/** What goes on for a few days only. It stands in both menus in a frame that shines. */
+const EVENT = "/hackathon";
 /** The buttons beside the wallet. */
 const TOOL = "pixel-box flex h-10 min-w-10 shrink-0 items-center justify-center gap-2 text-white/85 transition-colors hover:text-white";
 /** The words of the menu, light enough for the black and for the blood behind them. */
@@ -99,7 +101,7 @@ export function Header() {
   return (
     <header ref={bar} className="sticky top-0 z-30 isolate bg-ink">
       <Vein bar={bar} />
-      <div className="mx-auto flex h-[61px] w-full max-w-[1600px] items-center gap-3 px-3.5 sm:px-5 xl:gap-4 2xl:gap-6">
+      <div className="mx-auto flex h-[61px] w-full max-w-[1800px] items-center gap-3 px-3.5 sm:px-5 xl:gap-4 2xl:gap-6">
         <Way href="/" aria-label="Blood Client" className="flex shrink-0 items-center gap-2.5">
           <Mark className="h-[40px] sm:h-[46px]" />
           <span className="whitespace-nowrap font-pixel text-[22px] leading-none max-[21.4rem]:hidden sm:text-[30px]">Blood Client</span>
@@ -109,8 +111,8 @@ export function Header() {
           {MAIN.map(([href, name]) => {
             const active = here === href;
             return (
-              <Way key={href} href={href} aria-current={active ? "page" : undefined} data-tab={active ? "on" : href === "/rpc" ? "warm" : ""} className={`relative flex h-full items-center gap-2 px-2.5 min-[1700px]:px-3 ${href === "/launchpad" ? "hover:[&>svg]:animate-lift" : ""} ${active ? "text-white" : "text-white/85 hover:text-white"}`}>
-                <Pixels art={GLYPHS[href]} className="size-[22px] shrink-0 max-[1439px]:hidden" />
+              <Way key={href} href={href} aria-current={active ? "page" : undefined} data-tab={active ? "on" : href === "/rpc" ? "warm" : ""} className={`relative flex h-full items-center gap-2 px-2 min-[1340px]:px-2.5 min-[1760px]:px-3 ${href === "/launchpad" ? "hover:[&>svg]:animate-lift" : ""} ${active ? "text-white" : "text-white/85 hover:text-white"}`}>
+                <Pixels art={GLYPHS[href]} className="size-[22px] shrink-0 max-[1759px]:hidden" />
                 <span className={WORD}>{name}</span>
               </Way>
             );
@@ -140,6 +142,10 @@ export function Header() {
               )}
             </AnimatePresence>
           </div>
+          <Way href={EVENT} aria-current={here === EVENT ? "page" : undefined} className={`shine ml-2 flex h-[42px] items-center gap-2 px-3 min-[1340px]:ml-3 min-[1340px]:px-3.5 ${here === EVENT ? "[--fill:#951627]" : ""}`}>
+            <Pixels art={GLYPHS[EVENT]} className="size-[22px] shrink-0 max-[1339px]:hidden" />
+            <span className={WORD}>Hackathon</span>
+          </Way>
         </nav>
 
         <div className="ml-auto flex min-w-0 items-center gap-3">
@@ -173,6 +179,10 @@ export function Header() {
         {open === "all" && (
           <motion.nav aria-label="All pages" initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className="relative max-h-[calc(100dvh-61px)] overflow-y-auto overflow-x-hidden bg-ink xl:hidden">
             <div className="mx-auto w-full max-w-[1600px] px-3.5 pb-6 pt-4 sm:px-5">
+              <Way href={EVENT} aria-current={here === EVENT ? "page" : undefined} className={`shine mb-4 flex h-[64px] items-center justify-center gap-3.5 ${here === EVENT ? "[--fill:#951627]" : ""}`}>
+                <Pixels art={GLYPHS[EVENT]} className="size-[33px]" />
+                <span className="font-pixel text-[28px] leading-none">Hackathon</span>
+              </Way>
               <ul className="grid grid-cols-4 gap-2.5 sm:gap-3">
                 {MAIN.map(([href, name]) => <li key={href}><Tile href={href} name={name} active={here === href} /></li>)}
                 <li>

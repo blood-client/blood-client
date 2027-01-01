@@ -77,6 +77,7 @@ function reply(world: World, path: string, body: { method: string; params: unkno
       if (rest[0] === "tx") return { sig: rest[1], status: "ok", kind: "swap", slot: NEWEST };
       return { kind: "wallet", solBalance: Number(world.balance) / 1e9 };
     case "live": return { at: ms, slot: NEWEST, nodes: 3900 };
+    case "v1": return { price: world.price, marketCap: world.price * SUPPLY, holders: 861 };
     case "replay": return { ready: true, at: seconds, coins: 60_000, ran: 9 };
     case "tx": return { status: "done", slot: NEWEST };
     case "coin": return { coin: token(COIN, world.price) };

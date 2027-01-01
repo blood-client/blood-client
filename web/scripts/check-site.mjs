@@ -282,6 +282,10 @@ line(`/api/market/pools/${COIN}`, async (answer) => {
   const known = (await row())[14];
   return pools.some(([address]) => !known || address === known) ? `${pools.length} pools` : broken(`the pool of the coin is not among ${pools.length}`);
 });
+line(`/api/v1/coin/${COIN}`, async (answer) => {
+  const { price, marketCap, holders } = of(answer);
+  return price > 0 && marketCap > 0 ? `$${count(Math.round(marketCap))}, ${count(holders ?? 0)} holders` : broken("a coin without a price");
+});
 line("/api/market/top/1h", async (answer) => {
   const rows = list(of(answer).rows);
   const priced = rows.filter((one) => one[4] > 0);
@@ -424,7 +428,7 @@ if (OURS) {
 
 // The pages
 for (const path of [
-  ...["/", "/screener", `/screener/${COIN}`, "/swap", "/pools", "/explorer", "/bank", "/studio", "/docs", "/verify-rpc", "/rpc", "/replay"],
+  ...["/", "/screener", `/screener/${COIN}`, "/swap", "/pools", "/explorer", "/bank", "/studio", "/docs", "/verify-rpc", "/rpc", "/replay", "/hackathon"],
   after(block, (slot) => `/explorer/block/${slot}`),
   after(signature, (sig) => `/explorer/tx/${sig}`),
   after(wallet, (address) => `/explorer/address/${address}`),
