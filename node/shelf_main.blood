@@ -623,7 +623,8 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
     }
     let where = std.sys.Env.var_non_empty("NODE") ?? "127.0.0.1:8090"
     let node = std.sys.SocketAddr.parse(where) ?? fail std.sys.io(.Invalid, where)
-    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries"] { std.sys.Fs.make_dir_all("${rules.root}/$folder")? }
+    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries", "verdicts"] { std.sys.Fs.make_dir_all("${rules.root}/$folder")? }
+    lay_shown(judged(rules.root)?, rules.root)?
     let port = (digits(std.bytes.of_str(std.sys.Env.var_non_empty("PORT") ?? "")) ?? 8098).to_u16()
     let listener = listen(port)?
     defer std.sys.Net.close_quiet(move listener)

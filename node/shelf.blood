@@ -4,6 +4,8 @@
 ///   POST /shelf/picture   a png, jpg, gif or webp as it is         {"picture":"<url>/i/<40 hex of its hash>.<ending>"}
 ///   POST /shelf/coin      what a coin says about itself, as JSON   {"uri":"<url>/m/<8 signs of its hash>"}
 ///   POST /shelf/entry     a project for the hackathon, as JSON     {"entry":"<when it came>-<8 hex of its hash>"}
+///   POST /shelf/review    what a reviewer of the hackathon reads and says (shelf_review.blood)
+///   GET  /shelf/entries   the projects that everybody may see
 ///   GET  /i/<name>        a picture, whole or a part of it
 ///   GET  /m/<name>        the text of a coin, as pump.fun writes it for its own
 ///   GET  /shelf/health    whether it takes files, and whether it sees which coins are out
@@ -15,7 +17,7 @@
 /// goes again (shelf_keeper.blood).
 ///
 /// An entry for the hackathon says how somebody can be reached. So it lies in a folder of its own, which no path leads to, and it
-/// stays there.
+/// stays there. Only what a reviewer lets through can be read, and without that.
 namespace bloodclient.shelf
 
 /// The biggest body that is taken. pump.fun itself takes no bigger picture.
@@ -61,7 +63,7 @@ struct No {
 
 /// Where something can be handed in.
 @derive(Copy, Eq)
-enum Door { Picture, Coin, Entry }
+enum Door { Picture, Coin, Entry, Review }
 
 /// What the launch page says about a coin.
 struct Coin {
@@ -352,6 +354,7 @@ fn keep(door: Door, body: [u8], more: str, rules: Rules) -> std.bytes.Bytes need
             .Picture => "{\"picture\":\"${rules.url}/i/${keep_picture(body, rules.root)?}\"}",
             .Coin => "{\"uri\":\"${rules.url}/m/${keep_coin(coin_of(body, rules)?, rules.root)?}\"}",
             .Entry => "{\"entry\":\"${keep_entry(entry_of(body)?.view_of(), rules.root)?}\"}",
+            .Review => review(body, rules.root)?,
         }
         return say("200 OK", said, more)
     } catch {
@@ -421,7 +424,8 @@ fn asked(head: [u8]) -> ([u8], [u8]) from { head } {
 priv fn door_of(path: [u8]) -> Option<Door> {
     if path.eq(b"/shelf/picture") { return .Some(.Picture) }
     if path.eq(b"/shelf/coin") { return .Some(.Coin) }
-    if path.eq(b"/shelf/entry") { .Some(.Entry) } else { .None }
+    if path.eq(b"/shelf/entry") { return .Some(.Entry) }
+    if path.eq(b"/shelf/review") { .Some(.Review) } else { .None }
 }
 
 /// Which pages may read the answer: every one what lies here, and only ours what comes of handing something in.
@@ -453,9 +457,10 @@ fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs, std.sys
             .Picture => (BODY_MAX, "A picture can have 15 MB at most."),
             .Coin => (6 * TEXT_MAX, "The description is too long."),
             .Entry => (6 * TEXT_MAX, "The text is too long."),
+            .Review => (4_096, "A review is not that long."),
         }
         if !method.eq(b"POST") { fail No { status: "405 Method Not Allowed", why: "This only takes a POST." } }
-        if !rules.is_open && door != .Entry { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
+        if !rules.is_open && (door == .Picture || door == .Coin) { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
         let .Some((from, to)) = bloodclient.header(head, b"content-length") else {
             fail No { status: "411 Length Required", why: "The request has to say how long it is." }
         }
@@ -466,6 +471,7 @@ fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs, std.sys
     let is_head = method.eq(b"HEAD")
     if !is_head && !method.eq(b"GET") { fail No { status: "405 Method Not Allowed", why: "This can only be read." } }
     if path.eq(b"/shelf/health") { return .Say(say("200 OK", "{\"ok\":true,\"open\":${rules.is_open},\"chain\":${sees_chain(rules.root)}}", more)) }
+    if path.eq(b"/shelf/entries") { return .Say(say("200 OK", std.sys.Fs.read_text("${rules.root}/shown.json") ?? "{\"entries\":[]}", more)) }
     let gone = No { status: "404 Not Found", why: "There is no such file here." }
     let .Some(kind) = type_of(path) else { fail gone }
     let path = std.text.from_utf8_slice(path) ?? ""

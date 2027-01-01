@@ -15,7 +15,7 @@ priv fn rules() -> Rules {
 }
 
 priv fn lay_out() needs { std.sys.Fs } fails { std.sys.IoError } {
-    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries"] { std.sys.Fs.make_dir_all("/shelf/$folder")? }
+    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries", "verdicts"] { std.sys.Fs.make_dir_all("/shelf/$folder")? }
 }
 
 priv fn count(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/shelf/$folder")?.len() }
@@ -219,6 +219,106 @@ test "an entry needs a name, what it does, where it is, and who made it" {
         assert said(.Entry, b"{") == "400 {\"error\":\"This is not the JSON of an entry.\"}"
         assert said(.Entry, std.bytes.of_str(entry("\"link\":\"\",\"github\":\"https://github.com/a/b\","))).starts_with("200")
         assert count("entries")? == 1
+    }
+}
+
+/// What a reviewer says, signed by the wallet with this seed, for so many seconds from now on.
+priv fn reviewed(seed: u8, seconds: u64, more: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let until = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() + seconds
+    let seal = std.enc.hex_str(std.crypto.ed25519_sign_bytes([seed; 32], std.bytes.of_str(sentence(until))))
+    said(.Review, std.bytes.of_str("{\"until\":$until,\"seal\":\"$seal\"$more}"))
+}
+
+/// The first day of the hackathon. The clock of a test begins in 1970, when a name had fewer digits.
+priv fn begin() needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    lay_out()?
+    std.sys.Clock.Test.advance(std.time.millis(1_798_848_000_000))
+}
+
+/// Hands in the entry and says its name.
+priv fn entered(first: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio } {
+    std.sys.Clock.Test.advance(std.time.millis(1_000))
+    let answer = said(.Entry, std.bytes.of_str(entry(first)))
+    answer[14..answer.len() - 2].clone()
+}
+
+priv fn open_entries() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/shelf/shown.json") ?? "none" }
+
+test "only a reviewer reads the entries, and only for as long as it was signed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        begin()?
+        let no = "403 {\"error\":\"This wallet does not review the hackathon.\"}"
+        assert reviewed(7, 3_600, "") == no
+        let address = bloodclient.base58(std.crypto.ed25519_public([7; 32]))
+        std.sys.Fs.write("/shelf/reviewers", std.bytes.of_str("$MINT\n$address\n"))?
+        assert reviewed(7, 3_600, "") == "200 {\"entries\":[]}"
+        let name = entered("")
+        assert reviewed(7, 3_600, "") == "200 {\"entries\":[{\"entry\":\"$name\",\"verdict\":\"\",${entry("")[1..entry("").len()]}]}"
+        assert reviewed(8, 3_600, "") == no && reviewed(7, 0, "") == no && reviewed(7, 33 * 86_400, "") == no
+        // The signature of one hour does not hold for another one.
+        let until = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() + 3_600
+        let seal = std.enc.hex_str(std.crypto.ed25519_sign_bytes([7; 32], std.bytes.of_str(sentence(until))))
+        assert said(.Review, std.bytes.of_str("{\"until\":${until + 1},\"seal\":\"$seal\"}")) == no
+        for bad in ["", "00", "zz"] { assert said(.Review, std.bytes.of_str("{\"until\":$until,\"seal\":\"$bad\"}")) == no }
+        assert said(.Review, b"[") == "400 {\"error\":\"This is not the JSON of a review.\"}"
+    }
+}
+
+test "everybody sees what a reviewer lets through, and nothing of how to reach its maker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        begin()?
+        std.sys.Fs.write("/shelf/reviewers", std.bytes.of_str(bloodclient.base58(std.crypto.ed25519_public([7; 32]))))?
+        let (first, other) = (entered(""), entered("\"name\":\"Vein \\\"2\\\"\",\"wallet\":\"$MINT_2\","))
+        assert open_entries() == "none"
+        let text = "\"name\":\"Drip\",\"kind\":\"Alerts\",\"about\":\"Rings when a wallet buys.\",\"link\":\"https://drip.example\""
+        assert reviewed(7, 60, ",\"entry\":\"$first\",\"verdict\":\"yes\"").contains("\"entry\":\"$first\",\"verdict\":\"yes\"")
+        assert open_entries() == "{\"entries\":[{\"entry\":\"$first\",$text}]}"
+        assert reviewed(7, 60, ",\"entry\":\"$other\",\"verdict\":\"yes\"").starts_with("200")
+        assert open_entries().starts_with("{\"entries\":[{\"entry\":\"$other\",\"name\":\"Vein \\\"2\\\"\"") && open_entries().contains("},{\"entry\":\"$first\"")
+        for word in ["contact", "@drip", "wallet\"", MINT, MINT_2] { assert !open_entries().contains(word) }
+
+        // Sent again, it stays as it is until somebody has looked at it.
+        let again = entered("\"name\":\"DRIP\",\"about\":\"Now with a bell.\",")
+        assert reviewed(7, 60, "").contains("\"entry\":\"$again\",\"verdict\":\"\"") && open_entries().contains(first)
+        assert reviewed(7, 60, ",\"entry\":\"$again\",\"verdict\":\"yes\"").starts_with("200")
+        assert open_entries().contains("Now with a bell.") && !open_entries().contains(first)
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert reviewed(7, 60, ",\"entry\":\"$again\",\"verdict\":\"no\"").starts_with("200")
+        assert !open_entries().contains(again) && !open_entries().contains(first) && open_entries().contains(other)
+        assert count("verdicts")? == 4
+
+        // The same comes out of what lies there, when the shelf starts anew.
+        let before = open_entries()
+        std.sys.Fs.remove("/shelf/shown.json")?
+        lay_shown(judged("/shelf")?, "/shelf")?
+        assert open_entries() == before
+    }
+}
+
+test "nobody says something about what is not there" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        begin()?
+        std.sys.Fs.write("/shelf/reviewers", std.bytes.of_str(bloodclient.base58(std.crypto.ed25519_public([7; 32]))))?
+        let name = entered("")
+        for other in ["${name[0..21]}0", "../entries/$name", "x", "${name}0"] {
+            if other != name { assert reviewed(7, 60, ",\"entry\":\"$other\",\"verdict\":\"yes\"") == "404 {\"error\":\"There is no such submission.\"}" }
+        }
+        assert reviewed(7, 60, ",\"entry\":\"$name\",\"verdict\":\"maybe\"") == "400 {\"error\":\"The verdict is yes or no.\"}"
+        assert count("verdicts")? == 0
+    }
+}
+
+test "the projects can be read by every page, and a review comes only from ours" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, Kernel } {
+        let s = Shop.open(rules())?
+        defer s.close()
+        let none = s.asked(get("/shelf/entries", "Origin: https://else.example\r\n"))?
+        assert starts(none, "200") && std.bytes.eq(body_of(none), b"{\"entries\":[]}") && head_of(none).contains("access-control-allow-origin: *\r\n")
+        std.sys.Fs.write("/shelf/shown.json", b"{\"entries\":[1]}")?
+        assert std.bytes.eq(body_of(s.asked(get("/shelf/entries", ""))?), b"{\"entries\":[1]}")
+        let asked = s.asked(post("/shelf/review", 2, b"{}"))?
+        assert starts(asked, "403") && head_of(asked).contains("access-control-allow-origin: https://bloodclient.app\r\nvary: origin\r\n")
+        for path in ["/shelf/shown.json", "/shown.json", "/reviewers", "/shelf/reviewers", "/shelf/verdicts"] { assert starts(s.asked(get(path, ""))?, "404") }
     }
 }
 

@@ -1,0 +1,139 @@
+/// Who runs the hackathon reads all of its entries here, and says which of them everybody may see.
+///
+///   POST /shelf/review    {"until":<second>,"seal":<signature as hex>}                 {"entries":[<all of them, the newest first>]}
+///                         the same with "entry":<name>,"verdict":"yes" or "no"       says that about it first
+///   GET  /shelf/entries   {"entries":[<those with a yes, without how to reach anybody>]}
+///
+/// Whoever may review has a wallet whose address stands in the file `reviewers` of the folder, one in a line. That wallet signs one
+/// sentence, which says until when it holds. It moves nothing and costs nothing, and it comes with every question.
+///
+/// What was said about an entry is an empty file in `verdicts`, and its name says it all: <entry>.<when>.<yes or no>. The last one counts,
+/// and none is ever changed.
+namespace bloodclient.shelf
+
+/// So many seconds a signature may hold at most.
+priv const SEAL_MAX: u64 = 32 * 86_400
+
+/// How long the name of an entry is: thirteen digits of when it came, a dash, and eight signs of its hash.
+priv const NAMED: u64 = 22
+
+/// An entry, and the last word about it: yes, no, or nothing.
+struct Judged {
+    name: str
+    text: Vec<u8>
+    verdict: str
+}
+
+/// What a wallet signs to review until then.
+fn sentence(until: u64) -> str { "bloodclient.app: review the submissions of the hackathon until $until" }
+
+/// Whether one of the reviewers has signed this, and whether it still holds.
+fn may_review(until: u64, seal: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let until_s = until.to_i64()
+    if until_s <= now || until_s - now > SEAL_MAX.to_i64() { return false }
+    let seal = std.enc.hex_decode_vec(seal) ?? []
+    if seal.len() != 64 { return false }
+    let words = sentence(until)
+    let reviewers = std.sys.Fs.read_text("$root/reviewers") ?? ""
+    for line in std.text.split(reviewers, "\n") {
+        if bloodclient.key_from(std.bytes.of_str(line)) is .Some(key) && std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(words), seal) == .Valid { return true }
+    }
+    false
+}
+
+priv fn is_entry(name: [u8]) -> bool {
+    if name.len() != NAMED { return false }
+    for i in 0..NAMED {
+        let c = name[i]
+        let is_right = if i == 13 { c == '-' } else { (c >= '0' && c <= '9') || (i > 13 && c >= 'a' && c <= 'f') }
+        if !is_right { return false }
+    }
+    true
+}
+
+/// The names in a folder that begin with the one of an entry, the oldest first. What is only being written has another one.
+priv fn named(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for file in std.sys.Fs.list(folder)? {
+        let name = std.bytes.of_str(file.name)
+        if name.len() > NAMED && name[NAMED] == '.' && is_entry(name[0..NAMED]) { out.push(file.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// All entries, the newest first.
+fn judged(root: str) -> Vec<Judged> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let said: Map<str, str> = Map.new()
+    for name in named("$root/verdicts")? {
+        let verdict = if name.ends_with(".yes") { "yes" } else { "no" }
+        said.insert(name[0..NAMED].clone(), verdict.clone())
+    }
+    let out: Vec<Judged> = []
+    for file in named("$root/entries")? {
+        let name = file[0..NAMED].clone()
+        let verdict = said.get_cloned(name) ?? ""
+        out.push(Judged { text: std.sys.Fs.read("$root/entries/$file")?, name: move name, verdict: move verdict })
+    }
+    out.reverse()
+    out
+}
+
+/// What everybody gets to read. Who changes a project and sends it again has two entries with one wallet and one name: the newest of them
+/// about which something was said decides.
+fn shown(all: Vec<Judged>) -> std.bytes.Bytes fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let done: Set<str> = Set.new()
+    for one in all {
+        if one.verdict.is_empty() { continue }
+        let said = std.json.Cursor.new(one.text.view_of())
+        if !done.insert("${said.str_or("wallet", "")?} ${std.text.lower(said.str_or("name", "")?)}") || one.verdict != "yes" { continue }
+        out.push_str(if out.is_empty() { "{\"entries\":[" } else { "," })
+        out.push_str("{\"entry\":\"${one.name}\"")
+        for key in ["name", "kind", "about", "link", "github", "video"] {
+            let value = said.str_or(key, "")?
+            if value.is_empty() { continue }
+            out.push_str(",\"$key\":")
+            std.json.push_str(mut out, value)
+        }
+        out.push_str("}")
+    }
+    out.push_str(if out.is_empty() { "{\"entries\":[]}" } else { "]}" })
+    out
+}
+
+/// Writes down what everybody gets to read, so that nobody who reads it has to wait for all of them.
+fn lay_shown(all: Vec<Judged>, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = shown(all) ?? fail std.sys.io(.Invalid, "$root/entries")
+    std.sys.Fs.write_durable("$root/shown.json", text, .Stable)?
+}
+
+/// What a reviewer wants: all entries, and before that maybe to say something about one of them.
+fn review(body: [u8], root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { No, std.sys.IoError } {
+    let (until, seal, name, verdict): (u64, str, str, str) = try {
+        let said = std.json.Cursor.new(body)
+        (said.u64_or("until", 0)?, said.str_or("seal", "")?, said.str_or("entry", "")?, said.str_or("verdict", "")?)
+    } catch {
+        std.json.Bad { .. } => fail No { status: "400 Bad Request", why: "This is not the JSON of a review." },
+    }
+    if !may_review(until, seal, root) { fail No { status: "403 Forbidden", why: "This wallet does not review the hackathon." } }
+    if !name.is_empty() {
+        if verdict != "yes" && verdict != "no" { fail No { status: "400 Bad Request", why: "The verdict is yes or no." } }
+        if !is_entry(std.bytes.of_str(name)) || !std.sys.Fs.exists("$root/entries/$name.json")? {
+            fail No { status: "404 Not Found", why: "There is no such submission." }
+        }
+        std.sys.Fs.write_durable("$root/verdicts/$name.${std.sys.Clock.wall().ns / 1_000_000}.$verdict", [], .Stable)?
+    }
+    let all = judged(root)?
+    if !name.is_empty() { lay_shown(all, root)? }
+    let out = std.bytes.Bytes.new()
+    for one in all {
+        out.push_str(if out.is_empty() { "{\"entries\":[" } else { "," })
+        out.push_str("{\"entry\":\"${one.name}\",\"verdict\":\"${one.verdict}\",")
+        // An entry is the text of an object with a name at least.
+        out.push_bytes(one.text[1..one.text.len()])
+    }
+    out.push_str(if out.is_empty() { "{\"entries\":[]}" } else { "]}" })
+    out.into_str() ?? fail No { status: "500 Internal Server Error", why: "The submissions cannot be read at the moment." }
+}
