@@ -264,6 +264,29 @@ pub fn scan_layer_dir_candidates_fitting(
     out
 }
 
+/// The waiting layers in the order in which they are tried, out of the list above: the newest first. A layer holds every account that was
+/// written since its base, so the newest of a base has all that the ones before it have, and whoever is behind takes that one alone. The
+/// layers of another base come after it. A link is the only one in its list and stays so.
+pub fn newest_layers_first(move cands: Vec<(u64, u64, str)>) -> Vec<(u64, u64, str)> {
+    if cands.len() < 2u64 { return move cands }
+    let base = cands[0].1
+    let out: Vec<(u64, u64, str)> = Vec.with_capacity(cands.len())
+    let i = cands.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cands[i].1 == base { out.push((cands[i].0, cands[i].1, cands[i].2.clone())) }
+    }
+    for k in 0u64..cands.len() {
+        if cands[k].1 != base { out.push((cands[k].0, cands[k].1, cands[k].2.clone())) }
+    }
+    out
+}
+
+/// Whether a newer layer than the one of `slot` on `base` waits, so that this one needs no work.
+pub fn newer_layer_waits(cands: [(u64, u64, str)], slot: u64, base: u64) -> bool {
+    !cands.is_empty() && cands[0].1 == base && cands[0].0 > slot
+}
+
 // ============================================================================
 // 4. Time, Sleep, and Bandwidth Pacing Helpers
 // ============================================================================

@@ -487,6 +487,36 @@ test "live_heal: scan_layer_dir_candidates_fitting bridges base change, prioriti
     }
 }
 
+test "live_heal: who is behind takes the newest of the waiting layers, and never passes over a link" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lh-newest-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(100u64, 220u64, ".tar.zst")), b"x".to_vec())?
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(100u64, 260u64, ".tar.zst")), b"x".to_vec())?
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(100u64, 290u64, ".tar.zst")), b"x".to_vec())?
+
+        let waiting = newest_layers_first(scan_layer_dir_candidates_fitting(dir, 100u64, 200u64))
+        assert waiting.len() == 3u64
+        assert waiting[0].0 == 290u64 && waiting[1].0 == 260u64 && waiting[2].0 == 220u64
+        assert newer_layer_waits(waiting.view_of(), 220u64, 100u64)
+        assert newer_layer_waits(waiting.view_of(), 260u64, 100u64)
+        assert !newer_layer_waits(waiting.view_of(), 290u64, 100u64)
+        assert !newer_layer_waits(waiting.view_of(), 220u64, 50u64)
+        assert newest_layers_first(scan_layer_dir_candidates_fitting(dir, 100u64, 290u64)).is_empty()
+
+        // The full snapshot at 250 makes the layer that ends there a link: it alone is taken, and then the newest on the new base.
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(100u64, 250u64, ".tar.zst")), b"x".to_vec())?
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(250u64, 300u64, ".tar.zst")), b"x".to_vec())?
+        std.sys.Fs.write(std.path.join(dir, lh_inc_name(250u64, 340u64, ".tar.zst")), b"x".to_vec())?
+        let link = newest_layers_first(scan_layer_dir_candidates_fitting(dir, 100u64, 200u64))
+        assert link.len() == 1u64 && link[0].0 == 250u64
+        assert !newer_layer_waits(link.view_of(), 250u64, 100u64)
+        let after = newest_layers_first(scan_layer_dir_candidates_fitting(dir, 100u64, 250u64))
+        assert after[0].0 == 340u64 && after[0].1 == 250u64
+    }
+}
+
 test "live_heal: HEAD redirect probe, streaming download, atomic rename, layer_tx trigger, no X-Send-Key, fast stop" {
     provide { std.sys.Host, std.sys.Threads.Live } {
     let tmp = std.test.TempDir.with_prefix("lh-dl-")?

@@ -43,8 +43,9 @@ pub const ENGINE_NEXT_BLOCK_MS: u64 = 200u64
 pub const ENGINE_NO_ANSWER_MS: u64 = 2_000u64
 /// Maximum concurrent `/market/results/<slot>` catch-up fetches (`listen.rs::MOST_AT_ONCE`).
 pub const ENGINE_MOST_AT_ONCE: u64 = 8u64
-/// Maximum compressed bytes buffered in `EngineWaitingFrames` (`listen.rs::MOST_WAITING`).
-pub const ENGINE_MOST_WAITING_BYTES: u64 = 536_870_912u64
+/// Maximum compressed bytes buffered in `EngineWaitingFrames` (`listen.rs::MOST_WAITING`): about 2,000 blocks. Past 1,500 slots behind the
+/// accounts are not answered for any more, so a smaller room lets results go that are still judged, and their balances with them.
+pub const ENGINE_MOST_WAITING_BYTES: u64 = 1_610_612_736u64
 /// Strict pre-allocation upper bound on a single `/market/results/<slot>` HTTP response body.
 pub const ENGINE_MAX_HTTP_BODY_BYTES: u64 = 67_108_864u64
 /// Maximum patience waiting for settled peer results behind a new layer (`listen.rs::PATIENCE`).

@@ -6367,7 +6367,15 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
                     .Some(p) => p.slot <= cur_exact,
                     .None => false,
                 }
-                if !already_taken {
+                let newer_waits = match parsed_opt {
+                    .Some(p) => !already_taken && !layer_dir.is_empty() && newer_layer_waits(
+                        newest_layers_first(scan_layer_dir_candidates_fitting(layer_dir, cur_base, cur_exact)).view_of(),
+                        p.slot,
+                        p.base_slot ?? cur_base,
+                    ),
+                    .None => false,
+                }
+                if !already_taken && !newer_waits {
                     let base_slot: u64 = match trig.base_slot {
                         .Some(b) => b,
                         .None => match parsed_opt {
@@ -6442,7 +6450,7 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
             let (cur_base, cur_exact) = mv_ref.with { mv => (mv.base_slot, mv.exact_slot) }
             std.sync.Shared.release(move mv_ref)
 
-            let cands = scan_layer_dir_candidates_fitting(layer_dir, cur_base, cur_exact)
+            let cands = newest_layers_first(scan_layer_dir_candidates_fitting(layer_dir, cur_base, cur_exact))
             for ci in 0u64..cands.len() {
                 if stop_flag.is_stopped() { break }
                 let cand_base = cands[ci].1
@@ -6474,6 +6482,8 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
                 if ok {
                     let _ = failed_paths.remove(cand_path)
                     applied += 1u64
+                    // What waited before it is needless now, and what came meanwhile is looked for anew.
+                    break
                 } else {
                     failed_paths.insert(cand_path, prev_fail + 1u64)
                 }
