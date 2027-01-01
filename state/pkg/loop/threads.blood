@@ -28,10 +28,16 @@ priv fn atomic_wrap_add_u64(a: u64, b: u64) -> u64 {
 ///   handle and increments `version` monotonically under the lock, and releases the superseded
 ///   `Shared<T>` OUTSIDE the mutex so dropping large views never blocks readers.
 /// - Initial `version()` is `1`; every swap increments `version()` monotonically by `1`.
+/// - A writer whose snapshots are dear to build may `leave` a superseded one with the cell and `take_unread` it later,
+///   when its last reader is done.
 pub linear struct PublishedCell<T> {
     priv slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<T>>>
     priv ver: std.sync.Shared<std.sync.Atomic<u64>>
+    priv left: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<T>>>>
 }
+
+/// The most superseded snapshots that a cell keeps for their last readers.
+pub const MAX_LEFT_SNAPSHOTS: u64 = 64
 
 /// Creates a new `PublishedCell<T>` initialized with `val` at version `1`.
 pub fn PublishedCell.new<T: ?Discard + std.Portable + std.Shareable>(
@@ -40,6 +46,7 @@ pub fn PublishedCell.new<T: ?Discard + std.Portable + std.Shareable>(
     PublishedCell {
         slot: std.sync.Shared.new_mutex(std.sync.Shared.new(move val)),
         ver: std.sync.Shared.new_atomic(1u64),
+        left: std.sync.Shared.new_mutex(Vec.new_linear<std.sync.Shared<T>>()),
     }
 }
 
@@ -50,6 +57,7 @@ pub fn PublishedCell.from_shared<T: ?Discard + std.Portable + std.Shareable>(
     PublishedCell {
         slot: std.sync.Shared.new_mutex(move val),
         ver: std.sync.Shared.new_atomic(1u64),
+        left: std.sync.Shared.new_mutex(Vec.new_linear<std.sync.Shared<T>>()),
     }
 }
 
@@ -60,6 +68,7 @@ pub fn PublishedCell.share<T: ?Discard + std.Portable + std.Shareable>(
     PublishedCell {
         slot: c.slot.share(),
         ver: c.ver.share(),
+        left: c.left.share(),
     }
 }
 
@@ -117,9 +126,47 @@ pub fn PublishedCell.swap<T: std.Portable + std.Shareable>(c: PublishedCell<T>, 
     std.sync.Shared.release(move old)
 }
 
+/// Leaves a superseded snapshot with the cell, because somebody may still be reading it. `take_unread` gives it back when its last
+/// reader is done. If too many are left already it is only released: then its last reader drops it.
+pub fn PublishedCell.leave<T: std.Portable + std.Shareable>(c: PublishedCell<T>, move old: std.sync.Shared<T>) {
+    let too_many: Option<std.sync.Shared<T>> = c.left.with_mutex { all =>
+        if all.len_linear() < MAX_LEFT_SNAPSHOTS {
+            all.push_linear(move old)
+            .None
+        } else {
+            .Some(move old)
+        }
+    }
+    match move too_many {
+        .Some(o) => std.sync.Shared.release(move o),
+        .None => (),
+    }
+}
+
+/// The snapshots left with the cell that nobody reads any more.
+pub fn PublishedCell.take_unread<T: std.Portable + std.Shareable>(c: PublishedCell<T>) -> Vec<T> {
+    let were_left = c.left.with_mutex { all => std.mem.replace(mut all, Vec.new_linear<std.sync.Shared<T>>()) }
+    let unread: Vec<T> = []
+    loop {
+        let one = were_left.try_pop()
+        match move one {
+            .Some(s) => match std.sync.Shared.try_unwrap(move s) {
+                .Ok(v) => unread.push(move v),
+                .Err(still) => c.leave(move still),
+            },
+            .None => break,
+        }
+    }
+    were_left.drain_with { move s => std.sync.Shared.release(move s) }
+    unread
+}
+
 /// Releases this handle to the cell; when the final handle drops, releases the stored `Shared<T>`.
 pub fn PublishedCell.release<T: std.Portable + std.Shareable>(move c: PublishedCell<T>) {
-    let PublishedCell { slot, ver } = move c
+    let PublishedCell { slot, ver, left } = move c
+    std.sync.Shared.release_mutex_with(move left, { move all =>
+        all.drain_with { move s => std.sync.Shared.release(move s) }
+    })
     std.sync.Shared.release_mutex_with(move slot, { move inner =>
         std.sync.Shared.release(move inner)
     })
@@ -132,7 +179,10 @@ pub fn PublishedCell.release_with<T: ?Discard + std.Portable + std.Shareable>(
     move c: PublishedCell<T>,
     drop_value: (move T) -> () from { drop_value },
 ) {
-    let PublishedCell { slot, ver } = move c
+    let PublishedCell { slot, ver, left } = move c
+    std.sync.Shared.release_mutex_with(move left, { move all =>
+        all.drain_with { move s => std.sync.Shared.release_with(move s, drop_value) }
+    })
     std.sync.Shared.release_mutex_with(move slot, { move inner =>
         std.sync.Shared.release_with(move inner, drop_value)
     })

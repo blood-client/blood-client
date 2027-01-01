@@ -52,8 +52,10 @@ priv const MT_LAYER_QUEUE_CAP: u64 = 32
 priv const MT_LONG_QUEUE_CAP: u64 = 256
 /// Nobody waits so long for an answer: a question that comes out of its queue after this time is not worked on any more.
 priv const MT_LEFT_NS: u64 = 60_000_000_000
-/// So many copies of the state that readers still hold are kept in mind, to get them back. There are fewer readers.
-priv const MT_HELD_VIEWS: u64 = 64
+/// Copies of the exact state that wait to be used again, this many at most.
+priv const MIRROR_SPARES: u64 = 6
+/// A copy that lacks no more blocks than these is brought up to date in a few milliseconds.
+priv const MIRROR_NEAR_BLOCKS: u64 = 8
 priv const MT_SEND_QUEUE_CAP: u64 = 512
 /// They wait for others nearly all the time.
 priv const MT_SEND_WORKERS: u64 = 32
@@ -404,8 +406,12 @@ struct ExactMirror {
     /// Counts what changes more than a new block does: a layer, a fork that is rewound, lost-set change, or runtime write.
     /// A copy of an older generation is of no use any more.
     generation: u64 = 1u64
-    /// Copies that no reader holds any more, two at most.
+    /// Copies that no reader holds any more, `MIRROR_SPARES` at most.
     spares: Vec<tap.ExactState> = []
+    /// Copies that are of no use any more. They are dropped when the lock is free, for that takes its time too.
+    spent: Vec<tap.ExactState> = []
+    /// How many copies had to be built with the lock held, because every other one was being read.
+    built: u64 = 0u64
 }
 
 fn ExactMirror.new(exact_slot: u64, base_slot: u64, full_slot: u64, tip_slot: u64) -> ExactMirror {
@@ -428,9 +434,10 @@ fn ExactMirror.new(exact_slot: u64, base_slot: u64, full_slot: u64, tip_slot: u6
     }
 }
 
-priv fn ExactMirror.start_over(mut m: ExactMirror) {
+fn ExactMirror.start_over(mut m: ExactMirror) {
     m.generation += 1u64
-    m.spares.clear()
+    let useless = std.mem.replace(mut m.spares, [])
+    for c in move useless { m.spent.push(move c) }
 }
 
 priv fn lost_entries_equal(a: [(codec.Key, u64)], b: [(codec.Key, u64)]) -> bool {
@@ -599,16 +606,23 @@ fn ExactMirror.advance_layer(mut m: ExactMirror, base_slot: u64, exact_slot: u64
 
 /// The exact state for the next view. To build it anew means to record every block above the exact slot again: on the real chain that is 300
 /// to 650 blocks with 2,500 accounts each, a quarter of a second, and there are 200 frames in a second. So a copy that the readers have left
-/// comes back (`publish_meta`) and only gets the one or two blocks that are new to it.
+/// comes back (`next_meta_view`) and only gets the few blocks that are new to it. Among the copies that lack only a few blocks the one that
+/// lacks the most is taken: so they go round and none of them falls behind.
 fn ExactMirror.build_exact_state(mut m: ExactMirror) -> tap.ExactState {
+    let total = m.blocks_above_exact.len()
     let best: Option<u64> = .None
     for i in 0u64..m.spares.len() {
         if m.spares[i].copy_generation == m.generation {
-            let further = match best {
-                .Some(b) => m.spares[i].copy_blocks > m.spares[b].copy_blocks,
+            let better = match best {
+                .Some(b) => {
+                    let has = m.spares[i].copy_blocks
+                    let best_has = m.spares[b].copy_blocks
+                    let both_near = has + MIRROR_NEAR_BLOCKS >= total && best_has + MIRROR_NEAR_BLOCKS >= total
+                    if both_near { has < best_has } else { has > best_has }
+                },
                 .None => true,
             }
-            if further { best = .Some(i) }
+            if better { best = .Some(i) }
         }
     }
     let copy: tap.ExactState = match best {
@@ -616,30 +630,63 @@ fn ExactMirror.build_exact_state(mut m: ExactMirror) -> tap.ExactState {
             .Ok(c) => move c,
             .Err(_) => m.fresh_copy(),
         },
-        .None => m.fresh_copy(),
+        .None => {
+            m.built += 1u64
+            m.fresh_copy()
+        },
     }
-    for i in copy.copy_blocks..m.blocks_above_exact.len() {
-        let b = m.blocks_above_exact[i]
-        copy.record_block(b.slot, b.parent_slot, b.blockhash, b.written_keys.view_of(), b.all_alts_known)
-    }
-    copy.copy_blocks = m.blocks_above_exact.len()
+    m.tell_copy(mut copy, total)
     if m.tip_slot > copy.tip_slot {
         copy.tip_slot = m.tip_slot
     }
+    m.help_the_last()
     copy
 }
 
-/// Keeps what can still be used and returns the rest, to be dropped when the lock is free again.
-priv fn ExactMirror.take_back(mut m: ExactMirror, move copies: Vec<tap.ExactState>) -> Vec<tap.ExactState> {
-    let rest: Vec<tap.ExactState> = []
-    for c in move copies {
-        if c.copy_generation == m.generation && m.spares.len() < 2u64 {
-            m.spares.push(move c)
-        } else {
-            rest.push(move c)
+/// Tells a copy the blocks that it lacks, up to the `up_to`th.
+priv fn ExactMirror.tell_copy(m: ExactMirror, mut copy: tap.ExactState, up_to: u64) {
+    let end = std.num.min(up_to, m.blocks_above_exact.len())
+    for i in copy.copy_blocks..end {
+        let b = m.blocks_above_exact[i]
+        copy.record_block(b.slot, b.parent_slot, b.blockhash, b.written_keys.view_of(), b.all_alts_known)
+    }
+    copy.copy_blocks = std.num.max(copy.copy_blocks, end)
+}
+
+/// A copy that was read for long lacks many blocks when it comes back. It gets a few of them with every view, so that it is nearly up to date
+/// when all the others are being read.
+priv fn ExactMirror.help_the_last(mut m: ExactMirror) {
+    let total = m.blocks_above_exact.len()
+    let last: Option<u64> = .None
+    for i in 0u64..m.spares.len() {
+        if m.spares[i].copy_blocks + MIRROR_NEAR_BLOCKS < total {
+            let lacks_more = match last {
+                .Some(l) => m.spares[i].copy_blocks < m.spares[l].copy_blocks,
+                .None => true,
+            }
+            if lacks_more { last = .Some(i) }
         }
     }
-    rest
+    let .Some(i) = last else { return }
+    let .Ok(copy) = try m.spares.swap_remove(i) else { return }
+    m.tell_copy(mut copy, copy.copy_blocks + MIRROR_NEAR_BLOCKS)
+    m.spares.push(move copy)
+}
+
+/// Takes a copy that nobody reads any more: it is used again if it still can be. If there is one too many, the one that lacks the most goes.
+fn ExactMirror.give_back(mut m: ExactMirror, move c: tap.ExactState) {
+    if c.copy_generation != m.generation {
+        m.spent.push(move c)
+        return
+    }
+    m.spares.push(move c)
+    if m.spares.len() <= MIRROR_SPARES { return }
+    let last = 0u64
+    for i in 1u64..m.spares.len() {
+        if m.spares[i].copy_blocks < m.spares[last].copy_blocks { last = i }
+    }
+    let .Ok(gone) = try m.spares.swap_remove(last) else { return }
+    m.spent.push(move gone)
 }
 
 priv fn ExactMirror.fresh_copy(m: ExactMirror) -> tap.ExactState {
@@ -834,7 +881,7 @@ fn ExactMirror.install_prebuilt_copies(
     }
     let rest: Vec<tap.ExactState> = []
     for c in move copies {
-        if m.spares.len() < 2u64 {
+        if m.spares.len() < MIRROR_SPARES {
             c.copy_generation = m.generation
             m.spares.push(move c)
         } else {
@@ -1116,50 +1163,32 @@ priv fn ChainMetaState.hear_of_slot(mut cm: ChainMetaState, slot: u64) {
     if slot > cm.heard_slot { cm.heard_slot = slot }
 }
 
-/// Recycles swapped-out `LiveMetaView` copies back into `cm.mirror.spares` once no reader
-/// holds them anymore. The swap itself MUST happen inside `chain_lock` so `meta_cell` stays
-/// strictly monotonic across `tap-writer`, `layer-worker`, `live-results`, and `compact-worker`.
-priv fn recycle_meta_view(
-    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
-    mut held: Vec<std.sync.Shared<LiveMetaView>>,
-    move old: std.sync.Shared<LiveMetaView>,
-) {
-    held.push_linear(move old)
-    let all = std.mem.replace(mut held, Vec.new_linear<std.sync.Shared<LiveMetaView>>())
-    let back: Vec<tap.ExactState> = []
-    all.drain_with { move v =>
-        match std.sync.Shared.try_unwrap(move v) {
-            .Ok(view) => {
-                let LiveMetaView { exact, .. } = move view
-                back.push(move exact)
-            },
-            .Err(still) => {
-                if held.len_linear() < MT_HELD_VIEWS { held.push_linear(move still) } else { std.sync.Shared.release(move still) }
-            },
-        }
+/// The next view. The copies whose last reader is done by now come back first. A new one is only built when all of them are being read, and
+/// that takes a quarter of a second in which nobody else gets `chain_lock`.
+priv fn next_meta_view(mut cm: ChainMetaState, meta_cell: evloop.PublishedCell<LiveMetaView>) -> LiveMetaView {
+    let unread = meta_cell.take_unread()
+    for view in move unread {
+        let LiveMetaView { exact, .. } = move view
+        cm.mirror.give_back(move exact)
     }
-    if !back.is_empty() {
-        let _rest = chain_lock.with_mutex { mut cm => cm.mirror.take_back(move back) }
-    }
+    cm.snapshot_meta_view()
 }
 
-/// Atomically swaps a fresh `LiveMetaView` inside `chain_lock` and immediately recycles
-/// or drops the previous view outside the lock.
+/// Shows the state as it is now. It is called with `chain_lock` held: `tap-writer`, `layer-worker`, `live-results`, `engine-listener` and
+/// `compact-worker` all show views, and none of them may go back behind another one. The view that was shown until now is left with the cell
+/// and its copy used again. What is returned is of no use any more; the caller drops it when the lock is free.
+priv fn show_meta_locked(mut cm: ChainMetaState, meta_cell: evloop.PublishedCell<LiveMetaView>) -> Vec<tap.ExactState> {
+    let next = next_meta_view(mut cm, meta_cell)
+    meta_cell.leave(meta_cell.swap_returning_old(move next))
+    std.mem.replace(mut cm.mirror.spent, [])
+}
+
+/// Shows the state as it is now, for a caller that does not hold `chain_lock`.
 priv fn publish_meta_fresh_locked(
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
 ) {
-    let old_ref = chain_lock.with_mutex { mut cm =>
-        meta_cell.swap_returning_old(cm.snapshot_meta_view())
-    }
-    match std.sync.Shared.try_unwrap(move old_ref) {
-        .Ok(view) => {
-            let LiveMetaView { exact, .. } = move view
-            let back: Vec<tap.ExactState> = [move exact]
-            let _rest = chain_lock.with_mutex { mut cm => cm.mirror.take_back(move back) }
-        },
-        .Err(still) => std.sync.Shared.release(move still),
-    }
+    let _spent = chain_lock.with_mutex { mut cm => show_meta_locked(mut cm, meta_cell) }
 }
 
 priv fn snapshot_chain_meta_view(mut cm: ChainMetaState) -> LiveMetaView {
@@ -4601,7 +4630,6 @@ priv fn process_btap_frame_on_writer(
     eng_slot_tx: std.sync.Sink<u64>,
     proof_tx: std.sync.Sink<ProofFileJob>,
     proof_missed: evloop.AtomicCounter,
-    mut held: Vec<std.sync.Shared<LiveMetaView>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let want_ws = ws_active.with { a => a.load(std.sync.Ordering.Acquire) } > 0u64
     match frame {
@@ -4868,7 +4896,7 @@ priv fn process_btap_frame_on_writer(
                     unnamed: if all_read { move open } else { [] },
                 },
             }
-            let old_meta = chain_lock.with_mutex { mut cm =>
+            let _spent = chain_lock.with_mutex { mut cm =>
                 tell_exact(mut cm, move news)
                 remember_late_names(mut cm, LateBlock { slot, blockhash, ranks: move late_ranks })
                 cm.mirror.record_block(slot, parent_slot, blockhash, written_keys.view_of(), all_alts_known)
@@ -4897,9 +4925,8 @@ priv fn process_btap_frame_on_writer(
                 cm.blocks_ingested += 1u64
                 cm.txs_ingested = cm.txs_ingested.saturating_add(total_tx_count.to_u64())
                 cm.sync_local_chain()
-                meta_cell.swap_returning_old(cm.snapshot_meta_view())
+                show_meta_locked(mut cm, meta_cell)
             }
-            recycle_meta_view(chain_lock, mut held, move old_meta)
             let all_ms = millis_since(began)
             if all_ms > SLOW_BLOCK_MS {
                 std.sys.Stdio.eprintln("block $slot took $all_ms ms: read at $read_ms, the history was free at $waited_ms, stored at $stored_ms, named at $named_ms")
@@ -4945,16 +4972,15 @@ priv fn process_btap_frame_on_writer(
             let _ = hub_tx.try_send(HubNotify.EarlyEntries { slot, entries: entries.view_of().to_vec() })
         },
         .SlotAbort { parent_slot, .. } => {
-            let old_meta = chain_lock.with_mutex { mut cm =>
+            let _spent = chain_lock.with_mutex { mut cm =>
                 cm.slot_aborts_seen += 1u64
                 if parent_slot > 0u64 {
                     tell_exact(mut cm, tap.ChainNews.Rewind { parent_slot })
                     cm.mirror.rewind_fork(parent_slot)
                     let _ = cm.mirror.sync_lost(cm.exact)
                 }
-                meta_cell.swap_returning_old(cm.snapshot_meta_view())
+                show_meta_locked(mut cm, meta_cell)
             }
-            recycle_meta_view(chain_lock, mut held, move old_meta)
         },
         .BlockProof { slot, payload } => {
             if stored_block_proof_of(slot, payload.view_of()) is .Some(stored) {
@@ -5042,7 +5068,6 @@ priv fn tap_writer_entry(move arg: TapWriterArg) -> u64 needs { std.sys.Fs, std.
     defer proof_missed.release()
 
     let frames_total: u64 = 0u64
-    let held = Vec.new_linear<std.sync.Shared<LiveMetaView>>()
     loop {
         if stop_flag.is_stopped() {
             break
@@ -5054,7 +5079,7 @@ priv fn tap_writer_entry(move arg: TapWriterArg) -> u64 needs { std.sys.Fs, std.
                 while pos < raw.len() {
                     let .Ok((frame, consumed)) = try tap.decode_btap_frame(raw[pos..raw.len()]) else { break }
                     if consumed == 0u64 { break }
-                    process_btap_frame_on_writer(frame, stores_cell, meta_cell, hist_lock, hist_append_lock, hist_write_lock, hist_sync_tx, chain_lock, ws_active, state_compressed, hub_tx, zk_tx, engine_ws_job_tx, eng_slot_tx, proof_tx, proof_missed, mut held)
+                    process_btap_frame_on_writer(frame, stores_cell, meta_cell, hist_lock, hist_append_lock, hist_write_lock, hist_sync_tx, chain_lock, ws_active, state_compressed, hub_tx, zk_tx, engine_ws_job_tx, eng_slot_tx, proof_tx, proof_missed)
                     pos += consumed
                     frames_total += 1u64
                 }
@@ -5064,7 +5089,6 @@ priv fn tap_writer_entry(move arg: TapWriterArg) -> u64 needs { std.sys.Fs, std.
             .Err(.Closed) => break,
         }
     }
-    held.drain_with { move v => std.sync.Shared.release(move v) }
     frames_total
 }
 
@@ -5125,11 +5149,10 @@ priv fn record_layer_refusal_error(
     meta_cell: evloop.PublishedCell<LiveMetaView>,
 ) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(err_msg)
-    let old_ref = chain_lock.with_mutex { mut cm =>
+    let _spent = chain_lock.with_mutex { mut cm =>
         cm.snapshot_last_error = .Some(err_msg.clone())
-        meta_cell.swap_returning_old(cm.snapshot_meta_view())
+        show_meta_locked(mut cm, meta_cell)
     }
-    std.sync.Shared.release(move old_ref)
 }
 
 /// Everything that a layer lists.
@@ -5845,10 +5868,10 @@ priv fn apply_one_layer_offloop(
         .None => .None,
     }
 
-    // Build two fresh `ExactMirror` copies completely OFF `chain_lock` and `stores_lock` so the
-    // atomic swap below never spends 0.1-0.25s replaying `blocks_above_exact` under `chain_lock`!
+    // Build fresh `ExactMirror` copies completely OFF `chain_lock` and `stores_lock`, as many as are kept: the ones from before this
+    // layer are of no use after it, and the swap below must not replay `blocks_above_exact` for 0.1-0.25s under `chain_lock`.
     let mirror_seed = prepare_layer_mirror_seed(chain_lock, exact, base_slot, manifest.slot, voter_rows.view_of())
-    let prebuilt_copies = build_exact_copies_offlock(mirror_seed, 2u64)
+    let prebuilt_copies = build_exact_copies_offlock(mirror_seed, MIRROR_SPARES)
 
     // Show the accounts, the indexes and the judgment in the same moment, the stores first:
     // whoever loads the meta view before the stores has both from before this layer or both of it.
@@ -5873,9 +5896,11 @@ priv fn apply_one_layer_offloop(
                 total_before,
                 move prebuilt_copies,
             )
-            let next_meta = cm.snapshot_meta_view()
+            let next_meta = next_meta_view(mut cm, meta_cell)
             ds.show_store_views(stores_cell, move made, guard)
             let old_meta = meta_cell.swap_returning_old(move next_meta)
+            let useless = std.mem.replace(mut cm.mirror.spent, [])
+            for c in move useless { unused.push(move c) }
             (millis_since(since), move light, move old_meta, move unused)
         }
         ds.layer_is_coming = false
@@ -5885,6 +5910,8 @@ priv fn apply_one_layer_offloop(
     std.sync.Shared.release(move old_meta)
     let shown_ms = millis_since(taking_since)
     let how_views_were_made = stores_lock.with_mutex { ds => "views: renewed=${ds.views_renewed} copied=${ds.views_copied} (${ds.copied_because})" }
+    let states_built = chain_lock.with_mutex { cm => cm.mirror.built }
+    how_views_were_made.push(" states_built=${states_built}")
     // Anchor bank height/tx_count in HistoryStore (`meta.bin` + `history.desc` flushed OFF `hist_lock`!).
     let recent_ref = meta_cell.load()
     let recent_slots: Vec<u64> = recent_ref.with { mv =>
@@ -6170,7 +6197,7 @@ priv fn apply_full_snapshot_settlement(
                     cm.mirror.add_runtime_vote(new_rows[voters[i]].0, acc.data.view_of())
                 }
             }
-            let next_meta = cm.snapshot_meta_view()
+            let next_meta = next_meta_view(mut cm, meta_cell)
             ds.show_store_views(stores_cell, move made, guard)
             meta_cell.swap_returning_old(move next_meta)
         }
@@ -6585,11 +6612,10 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
             let evicted = run_offlock_history_eviction(hist_lock, hist_append_lock, hist_write_lock, mut kept)
             if evicted {
                 let first_s = hist_lock.with_mutex { h => h.first_available_slot() }
-                let old_ref = chain_lock.with_mutex { mut cm =>
+                let _spent = chain_lock.with_mutex { mut cm =>
                     cm.first_slot = first_s
-                    meta_cell.swap_returning_old(cm.snapshot_meta_view())
+                    show_meta_locked(mut cm, meta_cell)
                 }
-                std.sync.Shared.release(move old_ref)
             }
         }
 

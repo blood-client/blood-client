@@ -3321,7 +3321,7 @@ priv fn lr_publish_chain_meta_update(
     let eff_deadline = std.num.max(deadline_s, fresh_deadline)
     let eff_tip = std.num.max(hist_tip, fresh_tip)
 
-    let next_meta = chain_lock.with_mutex { mut cm =>
+    let _spent = chain_lock.with_mutex { mut cm =>
         if eff_first > cm.first_slot {
             cm.first_slot = eff_first
         }
@@ -3364,9 +3364,8 @@ priv fn lr_publish_chain_meta_update(
                 }
             }
         }
-        snapshot_chain_meta_view(mut cm)
+        show_meta_locked(mut cm, meta_cell)
     }
-    meta_cell.swap(move next_meta)
 }
 
 /// Collects open (unsettled) blocks in `[tip - LIVE_RESULTS_REACH_SLOTS, tip]` while unpacking

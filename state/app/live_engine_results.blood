@@ -2498,18 +2498,7 @@ priv fn eng_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
     out
 }
 
-priv fn eng_mirror_take_back_one(mut m: ExactMirror, move c: tap.ExactState) -> Option<tap.ExactState> {
-    if c.copy_generation == m.generation && m.spares.len() < 2u64 {
-        m.spares.push(move c)
-        .None
-    } else {
-        .Some(move c)
-    }
-}
-
-/// Swaps a freshly snapshotted `LiveMetaView` inside `chain_lock` (preventing backwards races)
-/// and recycles the replaced `ExactState` copy back into `cm.mirror.spares`, dropping any
-/// leftover `ExactState` or still-borrowed `Shared<LiveMetaView>` strictly outside `chain_lock`.
+/// Shows how far the blocks are settled now.
 priv fn eng_publish_settled_meta(
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
@@ -2518,51 +2507,24 @@ priv fn eng_publish_settled_meta(
     tip_s: u64,
     first_s: u64,
 ) {
-    let (rest, still_held): (Option<tap.ExactState>, Option<std.sync.Shared<LiveMetaView>>) =
-        chain_lock.with_mutex { mut cm =>
-            if first_s > cm.first_slot { cm.first_slot = first_s }
-            if settled_s > cm.settled_slot { cm.settled_slot = settled_s }
-            if deadline_s > cm.deadline_slot { cm.deadline_slot = deadline_s }
-            if tip_s > cm.hist_tip_slot { cm.hist_tip_slot = tip_s }
-            let old_ref = meta_cell.swap_returning_old(snapshot_chain_meta_view(mut cm))
-            match std.sync.Shared.try_unwrap(move old_ref) {
-                .Ok(old_view) => {
-                    let LiveMetaView { exact, .. } = move old_view
-                    (eng_mirror_take_back_one(mut cm.mirror, move exact), .None)
-                },
-                .Err(still) => (.None, .Some(move still)),
-            }
-        }
-    let _ = move rest
-    match move still_held {
-        .Some(r) => std.sync.Shared.release(move r),
-        .None => {},
+    let _spent = chain_lock.with_mutex { mut cm =>
+        if first_s > cm.first_slot { cm.first_slot = first_s }
+        if settled_s > cm.settled_slot { cm.settled_slot = settled_s }
+        if deadline_s > cm.deadline_slot { cm.deadline_slot = deadline_s }
+        if tip_s > cm.hist_tip_slot { cm.hist_tip_slot = tip_s }
+        show_meta_locked(mut cm, meta_cell)
     }
 }
 
-/// Publishes updated `LastWindow` inside `chain_lock`, recycling the previous `LiveMetaView`'s
-/// `ExactState` into `cm.mirror.spares` and dropping surplus copies off-lock.
+/// Shows what the last window was judged to be.
 priv fn eng_publish_last_window_meta(
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
     win: tap.LastWindow,
 ) {
-    let (rest, still_held): (Option<tap.ExactState>, Option<std.sync.Shared<LiveMetaView>>) =
-        chain_lock.with_mutex { mut cm =>
-            cm.last_window = win
-            let old_ref = meta_cell.swap_returning_old(snapshot_chain_meta_view(mut cm))
-            match std.sync.Shared.try_unwrap(move old_ref) {
-                .Ok(old_view) => {
-                    let LiveMetaView { exact, .. } = move old_view
-                    (eng_mirror_take_back_one(mut cm.mirror, move exact), .None)
-                },
-                .Err(still) => (.None, .Some(move still)),
-            }
-        }
-    let _ = move rest
-    match move still_held {
-        .Some(r) => std.sync.Shared.release(move r),
-        .None => {},
+    let _spent = chain_lock.with_mutex { mut cm =>
+        cm.last_window = win
+        show_meta_locked(mut cm, meta_cell)
     }
 }
 

@@ -175,6 +175,30 @@ priv fn published_writer_worker(move arg: PublishedWriterArg) -> u64 {
     final_v
 }
 
+test "PublishedCell gives a superseded snapshot back when its last reader is done" {
+    let cell = PublishedCell.new(1u64)
+    let reader = cell.load()
+    let second = reader.share()
+    cell.leave(cell.swap_returning_old(2u64))
+    assert cell.take_unread().is_empty()
+    std.sync.Shared.release(move reader)
+    assert cell.take_unread().is_empty()
+    assert second.with { v => v == 1u64 }
+    std.sync.Shared.release(move second)
+    assert cell.take_unread() == [1u64]
+    assert cell.take_unread().is_empty()
+
+    // Nobody reads this one: it comes back at once. What is left when the last handle goes is released with the cell.
+    cell.leave(cell.swap_returning_old(3u64))
+    assert cell.take_unread() == [2u64]
+    for i in 0u64..(MAX_LEFT_SNAPSHOTS + 8u64) { cell.leave(cell.swap_returning_old(10u64 + i)) }
+    let other = cell.share()
+    other.release()
+    assert cell.take_unread().len() == MAX_LEFT_SNAPSHOTS
+    cell.leave(cell.swap_returning_old(5u64))
+    cell.release()
+}
+
 test "PublishedCell concurrent stress: 4 readers x 50,000 loads vs 1 writer x 500 swaps" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let cell = PublishedCell.new(make_snap_payload(0))
