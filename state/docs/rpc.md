@@ -32,10 +32,11 @@ X is usually 100 to 400 slots behind T, settled about the same.
 
 ## 2. `processed`, `confirmed`, `finalized` for the result of a transaction
 
-That a transaction is in a block is known at once. How it ended is not in the block. There are two sources:
+That a transaction is in a block is known at once. How it ended is not in the block. There are three sources, in this order:
 
-- **Our own engine**, a fraction of a second after the block. That is what `processed` means on Solana: this node has run it itself.
-- **The validators**, about a minute later. Once one of them tells the same as our engine, or two tell the same where the engine has no word, the result is `confirmed` here, and `finalized` when the block is.
+- **The full replay**, a fraction of a second after the block. It runs every transaction itself and says nothing before the chain's own bank hash has come out. So its word is `confirmed` at once, and `finalized` as soon as the block is.
+- **Our own engine**, while the replay is away or behind. That is what `processed` means on Solana: this node has run it itself.
+- **The validators**, about a minute later. What only the engine has told is `confirmed` once one of them tells the same, or two where the engine has no word. What the replay has told is held against one of them all the same. The bank hash proves the balances, but not the words of an error: if a validator names another error, a second one is asked, and what both say stands.
 
 The engine's word at once counts only if all of this holds, otherwise the transaction waits for two validators and is told neither as failed nor as passed:
 
@@ -47,7 +48,7 @@ The engine's word at once counts only if all of this holds, otherwise the transa
 - it names no validator (vote account, identity, fee collector): the chain pays those without a transaction, so the engine is wrong about what they have. The sysvars that change in every slot are no reason;
 - the engine has not taken the block back afterwards.
 
-If the engine does not answer, or is five slots behind, the full replay tells the results in its place (the same answers under `/market/results/<slot>`, as version 2: the accounts of a transaction stand in Solana's order). After a start of the engine it does so for three minutes, for the engine does not know every balance yet.
+If the replay does not answer, or is five slots behind, the engine tells the results in its place. Both give the same answers under `/market/results/<slot>`; those of the replay are version 2, where the accounts of a transaction stand in Solana's order.
 
 If the chain leaves a block, everything said about it is void, and the status goes back to `null`.
 
@@ -113,7 +114,7 @@ This is where people lose money: a client that believes that its transaction has
 - All methods work over the socket too. 128 subscriptions, 16 calls at a time, 64 KiB for a message, 200 sockets for one address.
 - The answer with the subscription id goes out before its first notification.
 - `accountSubscribe` and `programSubscribe` push only what a new layer has changed, at slot X, or a value of the engine or the full replay. Who watches a sysvar or an account of a validator gets it with every block that changes it, from the replay. The same value twice is not pushed, and an older one never after a newer one.
-- `signatureSubscribe` tells once and ends by itself. If the result is known already, it tells at once.
+- `signatureSubscribe` tells once and ends by itself. If the result is known already, it tells at once. Who waits is told as soon as the end is known for the commitment that was asked for, however old the block is by then.
 - `logsSubscribe`: `processed` right after the block has run, the others when the result is certain, in the order of the chain. Every transaction once. If its logs are not certain: `"logs": []` with `"blood": {"logsUnknown": true}`. If its result is not known, it is left out.
 - `mentions` also has to match keys that come out of lookup tables.
 - Who reads too slowly is cut off, after 64 MB for one socket. **Never drop single messages in silence.**
