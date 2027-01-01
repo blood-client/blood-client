@@ -129,7 +129,7 @@ test "the old blocks are answered for as the database answers" {
     }
 }
 
-priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let nobody = rpc_chain.HistoryOlderClient.disabled()
     if result(answer(s, nobody, post("getFirstAvailableBlock", "[]"))) != .Uint(487_298_564) { return "first block" }
     for t in list {
@@ -176,7 +176,64 @@ priv fn alone_faults(s: OldStore, list: [Seen]) -> str needs { std.sys.Net, std.
     if answer(s, nobody, get("/state/health", "")).status != 404u16 { return "another path" }
     let about = told(answer(s, nobody, get("/old/state", "")))
     if number(about, "parts") != 2 || number(about, "transactions") != 42 || number(about, "blocks") != 3 { return "what there is" }
+    // Whoever wants to delete his large copy asks whether the small one stands. It is a yes for these two parts, and for nothing beyond them.
+    if !says_yes(s, "from=487296000&to=487303999") || !says_yes(s, "from=487298564&to=487298564") { return "what stands here is told as missing" }
+    for q in ["from=487295999&to=487303999", "from=487296000&to=487304000", "from=487303999&to=487296000", "from=0&to=487303999"] {
+        if says_yes(s, q) { return "$q is told to be here" }
+    }
+    for q in ["", "from=487296000", "to=487303999", "from=a&to=b"] { if answer(s, nobody, get("/old/has", q)).status != 400u16 { return "a question without slots: $q" } }
     ""
+}
+
+priv fn says_yes(s: OldStore, query: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    field(told(answer(s, rpc_chain.HistoryOlderClient.disabled(), get("/old/has", query))), "has") == .Bool(true)
+}
+
+/// Whether both parts are seen: with nobody looking aside, and with the folder beside.
+priv fn both_seen(dir: str) -> (bool, bool, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let both = "from=487296000&to=487303999"
+    let alone = OldStore.open(dir)
+    let _ = alone.refresh()
+    let with_it = OldStore.open_with(dir, "$dir/own")
+    let parts = with_it.refresh()
+    let seen = (says_yes(alone, both), says_yes(with_it, both), parts)
+    alone.close()
+    with_it.close()
+    seen
+}
+
+priv fn aside_faults(dir: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let seen = both_seen(dir)
+    if seen.0 { return "nobody has looked aside" }
+    if !seen.1 { return "the part aside is not seen" }
+    if seen.2 != 1 { return "a part that waits is told from" }
+    let whole = std.sys.Fs.read("$dir/own/121825.old")?
+    std.sys.Fs.write_atomic("$dir/own/121825.old", whole.view_of()[..whole.len() - 1])?
+    if both_seen(dir).1 { return "a file that is cut off passes for a part" }
+    std.sys.Fs.write_atomic("$dir/own/121825.old", whole.view_of())?
+    if !both_seen(dir).1 { return "the whole part is not seen again" }
+    // What has been deleted since it was opened is not there any more.
+    let s = OldStore.open(dir)
+    let _ = s.refresh()
+    let first = "from=487296000&to=487299999"
+    let was = says_yes(s, first)
+    let gone: Option<()> = try std.sys.Fs.remove("$dir/121824.old")
+    let is = says_yes(s, first)
+    s.close()
+    if !was || gone is .None { return "the first part is not seen" }
+    if is { "a part that has gone is told to be here" } else { "" }
+}
+
+test "a part that waits aside is there, and a file that is cut off is not" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_aside_test"
+        let _ = test_store(dir)?
+        std.sys.Fs.make_dir_all("$dir/own")?
+        std.sys.Fs.rename("$dir/121825.old", "$dir/own/121825.old")?
+        let fault = aside_faults(dir)?
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert fault == ""
+    }
 }
 
 test "a list runs through the newer database and the old blocks as through one" {
@@ -211,7 +268,7 @@ test "a list runs through the newer database and the old blocks as through one" 
 }
 
 /// The list of an address over both doors. An error comes as one line.
-priv fn both_doors(s: OldStore, other: rpc_chain.HistoryOlderClient, key: str, form: [(str, str)], limit: u64) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn both_doors(s: OldStore, other: rpc_chain.HistoryOlderClient, key: str, form: [(str, str)], limit: u64) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let config = "\"limit\":$limit"
     let query = "limit=$limit"
     for f in form { config = "$config,\"${f.0}\":\"${f.1}\""; query = "$query&${f.0}=${f.1}" }
@@ -223,7 +280,7 @@ priv fn both_doors(s: OldStore, other: rpc_chain.HistoryOlderClient, key: str, f
     )
 }
 
-priv fn joint_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn joint_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     // An address with at least four transactions in the old blocks.
     let key = codec.Key.zero()
     let own: Vec<str> = []
@@ -265,7 +322,7 @@ priv fn joint_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Se
     ""
 }
 
-priv fn away_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn away_faults(s: OldStore, other: rpc_chain.HistoryOlderClient, list: [Seen]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let old = codec.sig_to_base58(list[0].sig)
     if number(result(answer(s, other, post("getTransaction", "[\"$old\",{\"maxSupportedTransactionVersion\":1}]"))), "slot") != list[0].slot { return "an old transaction alone" }
     let unknown = answer(s, other, post("getTransaction", "[\"${newer(1u8)}\"]"))

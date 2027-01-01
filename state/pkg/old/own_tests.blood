@@ -229,7 +229,7 @@ priv fn kept_faults(plan: KeepPlan, answers: [(u64, Vec<u8>)]) -> str needs { st
     fault
 }
 
-priv fn told_faults(s: OldStore, answers: [(u64, Vec<u8>)]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn told_faults(s: OldStore, answers: [(u64, Vec<u8>)]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let nobody = rpc_chain.HistoryOlderClient.disabled()
     for i in 0u64..answers.len() {
         let got = told(answer(s, nobody, post("getBlock", codec.json_to_str(block_question(answers[i].0)))))

@@ -340,6 +340,8 @@ priv fn transaction_of(slot: u64, place: u64, v: codec.JsonValue) -> OldTx fails
 
 // ---- asking the database ----
 
+priv const MOST_REST_MS: u64 = 5_000
+
 /// The answer to `getBlock` as it comes.
 pub fn ask_block(db: rpc_chain.HistoryOlderClient, slot: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OldError } {
     let body = std.bytes.Bytes.with_capacity(256)
@@ -424,10 +426,13 @@ priv fn keep_group(db: rpc_chain.HistoryOlderClient, job: KeepJob) -> GroupDone 
     let blocks: Vec<OldBlock> = Vec.with_capacity(job.blocks.len())
     let fault = ""
     for w in job.blocks {
+        // The database answers the whole world besides. As long as a block has taken us, so long it has rest from us.
+        let since = std.sys.Clock.now()
         match try one_block(db, w) {
             .Ok(b) => blocks.push(b),
             .Err(e) => { fault = e.message(); break },
         }
+        std.sys.Clock.sleep(std.time.millis(std.num.min((std.sys.Clock.now() - since) / 1_000_000, MOST_REST_MS).to_i64()))
     }
     let g = pack_group(GroupJob { seq: job.seq, part: job.part, blocks: move blocks, ends_part: job.ends_part, is_own: true, missing: job.missing })
     if !fault.is_empty() { g.fault = fault }

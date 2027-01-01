@@ -133,7 +133,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if a.len() > 2 && a[0] == "serve" {
-            let plan = ServePlan { store: a[1].clone(), port: arg_u64(a, 2, 8_191).to_u16(), beside: if a.len() > 3 { a[3].clone() } else { "" }, workers: arg_u64(a, 4, 16) }
+            let plan = ServePlan { store: a[1].clone(), port: arg_u64(a, 2, 8_191).to_u16(), beside: if a.len() > 3 { a[3].clone() } else { "" }, workers: arg_u64(a, 4, 16), aside: if a.len() > 5 { a[5].clone() } else { "" } }
             return match try serve(plan) {
                 .Ok(_) => 0u8,
                 .Err(_) => { std.sys.Stdio.eprintln("the port ${plan.port} cannot be opened"); 1u8 },
@@ -174,7 +174,7 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("blood-old keep <address of the database> <parts> <first part> <last part> [<workers>]")
         std.sys.Stdio.eprintln("blood-old try <address of the database> <first slot> <slots>")
         std.sys.Stdio.eprintln("blood-old read <pieces> <parts> <epoch> <workers> [keep|give] [<from piece>] [<so many pieces>]")
-        std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>]")
+        std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>] [<parts that wait>]")
         std.sys.Stdio.eprintln("blood-old ask <parts> <slot, signature or address> ...")
         std.sys.Stdio.eprintln("blood-old measure <file> <blocks> <groups> <blocks to leave out>")
         2u8

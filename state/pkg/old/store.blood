@@ -9,8 +9,9 @@ priv const ERROR_ELSEWHERE: u64 = 65_535
 
 pub linear struct OpenPart { head: PartHead, map: std.ReadMap }
 
-/// All parts of a folder, the oldest first. Each thread has its own.
-pub linear struct OldStore { dir: str, parts: Vec<OpenPart> }
+/// All parts of a folder, the oldest first. Each thread has its own. `aside` is a folder with parts that wait until the ones before them are here:
+/// they are not told from, but they are there.
+pub linear struct OldStore { dir: str, aside: str, parts: Vec<OpenPart> }
 
 /// Where a transaction stands: the place of its part in the store, and its number in there.
 @derive(Copy)
@@ -30,10 +31,12 @@ pub struct BlockSeen {
     pub in_group: u64
 }
 
-pub fn OldStore.open(dir: str) -> OldStore { OldStore { dir: dir.clone(), parts: Vec.new_linear<OpenPart>() } }
+pub fn OldStore.open(dir: str) -> OldStore { OldStore.open_with(dir, "") }
+
+pub fn OldStore.open_with(dir: str, aside: str) -> OldStore { OldStore { dir: dir.clone(), aside: aside.clone(), parts: Vec.new_linear<OpenPart>() } }
 
 pub fn OldStore.close(move s: OldStore) {
-    let OldStore { dir: _, parts } = move s
+    let OldStore { dir: _, aside: _, parts } = move s
     parts.drain_with { move p => close_part(move p) }
 }
 
@@ -169,6 +172,17 @@ priv fn OldStore.place_of_slot(s: OldStore, slot: u64) -> Option<(u64, u64)> {
 pub fn OldStore.has_slot(s: OldStore, slot: u64) -> bool {
     for i in 0u64..s.parts.len() { if s.parts[i].head.part == slot / PART_SLOTS { return true } }
     false
+}
+
+/// Whether every slot from `from` to `to` stands here in a whole part. Whoever wants to delete his own large copy of them asks this first.
+pub fn OldStore.has_all(s: OldStore, from: u64, to: u64) -> bool needs { std.sys.Fs } {
+    if from > to || to / PART_SLOTS - from / PART_SLOTS > 1_000_000 { return false }
+    for part in (from / PART_SLOTS)..(to / PART_SLOTS + 1) {
+        // The file itself is looked at, not what was opened once: it may have gone.
+        if is_whole_part(part_path(s.dir, part), part) || (!s.aside.is_empty() && is_whole_part(part_path(s.aside, part), part)) { continue }
+        return false
+    }
+    true
 }
 
 pub fn OldStore.block(s: OldStore, slot: u64) -> Option<BlockSeen> {

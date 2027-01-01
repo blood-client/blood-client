@@ -16,20 +16,22 @@ pub struct ServePlan {
     /// The address of the database beside us, empty if there is none.
     pub beside: str
     pub workers: u64
+    /// Where parts stand that wait for the ones before them, empty if nowhere.
+    pub aside: str = ""
 }
 
-priv linear struct Worker { rx: std.sync.Receiver<std.os.Fd>, store: str, beside: str }
+priv linear struct Worker { rx: std.sync.Receiver<std.os.Fd>, store: str, aside: str, beside: str }
 
 pub fn serve(plan: ServePlan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { http.HttpError } {
     let server = http.HttpServer.bind_tcp("127.0.0.1", plan.port, MAX_BODY)?
     let queue = std.sync.Channel.new<std.os.Fd>(WAITING)
     let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
     for i in 0u64..plan.workers {
-        let arg = Worker { rx: queue.with_receiver { r => r.share() }, store: plan.store.clone(), beside: plan.beside.clone() }
+        let arg = Worker { rx: queue.with_receiver { r => r.share() }, store: plan.store.clone(), aside: plan.aside.clone(), beside: plan.beside.clone() }
         match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("old-$i"), stack_bytes: .None }, worker) {
             .Ok(t) => threads.push_linear(move t),
             .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
-                let Worker { rx, store: _, beside: _ } = move back
+                let Worker { rx, store: _, aside: _, beside: _ } = move back
                 rx.release()
             },
         }
@@ -54,8 +56,8 @@ pub fn serve(plan: ServePlan) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std
 }
 
 priv fn worker(move arg: Worker) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let Worker { rx, store, beside } = move arg
-    let s = OldStore.open(store)
+    let Worker { rx, store, aside, beside } = move arg
+    let s = OldStore.open_with(store, aside)
     let other = rpc_chain.HistoryOlderClient.with_timeout_ms(beside, BESIDE_MS)
     let looked: u64 = 0
     let answered: u64 = 0
@@ -104,7 +106,7 @@ priv fn rpc_response(id: codec.JsonValue, t: Result<codec.JsonValue, rpc_chain.C
     json_response(200u16, .Object(move fields))
 }
 
-pub fn answer(s: OldStore, beside: rpc_chain.HistoryOlderClient, req: http.HttpRequest) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn answer(s: OldStore, beside: rpc_chain.HistoryOlderClient, req: http.HttpRequest) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     if req.method == "POST" {
         let read: Option<codec.JsonValue> = try codec.json_parse(req.body.view_of())
         let asked = read ?? .Null
@@ -280,8 +282,17 @@ priv fn asked_signature(query: str, name: str) -> Result<Option<codec.Signature>
     match sig { .Some(x) => .Ok(.Some(x)), .None => .Err("invalid $name signature") }
 }
 
-priv fn told_rest(s: OldStore, beside: rpc_chain.HistoryOlderClient, path: str, query: str) -> Option<http.HttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+priv fn asked_slot(query: str, name: str) -> Option<u64> { try std.num.parse_u64((http.query_param(query, name) ?? "").trim()) }
+
+priv fn told_rest(s: OldStore, beside: rpc_chain.HistoryOlderClient, path: str, query: str) -> Option<http.HttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     if path == "/old/state" { return .Some(json_response(200u16, s.about())) }
+    if path == "/old/has" {
+        // The database asks before it deletes a large copy. Only a plain yes is one.
+        let (from, to) = (asked_slot(query, "from"), asked_slot(query, "to"))
+        let .Some(first) = from else { return .Some(refusal(400u16, "from and to are slots")) }
+        let .Some(last) = to else { return .Some(refusal(400u16, "from and to are slots")) }
+        return .Some(json_response(200u16, .Object([("from", .Uint(first)), ("to", .Uint(last)), ("has", .Bool(s.has_all(first, last)))])))
+    }
     if behind(path, "/state/tx/") is .Some(text) {
         let sig: Option<codec.Signature> = try codec.sig_from_base58(text)
         let .Some(at) = place_of(s, sig) else { return .None }

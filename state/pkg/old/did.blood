@@ -251,7 +251,8 @@ pub fn OldDid.write(d: OldDid) -> Vec<u8> {
 }
 
 priv fn coins_json(coins: [OldCoin]) -> str {
-    if coins.is_empty() { return "" }
+    // That there were none is something else than that nobody knows.
+    if coins.is_empty() { return "[]" }
     let arr: Vec<codec.JsonValue> = []
     for c in coins {
         let amount: Option<u64> = try std.num.parse_u64(c.amount)
