@@ -842,11 +842,16 @@ priv fn build_exact_copy_from_seed(seed: ExactMirrorSeed) -> tap.ExactState {
     ex
 }
 
-/// Builds `count` fresh `tap.ExactState` copies completely OFF `chain_lock` and `stores_lock`.
+/// Builds `count` fresh `tap.ExactState` copies completely OFF `chain_lock` and `stores_lock`. Only the first one is told every block
+/// above the layer, which takes 2-3 ms a block: the others are copies of it. Six of them told one by one took 40 s at 2,500 blocks, and a
+/// database that is behind fell back further with every layer.
 priv fn build_exact_copies_offlock(seed: ExactMirrorSeed, count: u64) -> Vec<tap.ExactState> {
     let out: Vec<tap.ExactState> = Vec.with_capacity(count)
-    for _ in 0u64..count {
-        out.push(build_exact_copy_from_seed(seed))
+    if count == 0u64 { return move out }
+    out.push(build_exact_copy_from_seed(seed))
+    for _ in 1u64..count {
+        let next = out[0].clone_state()
+        out.push(move next)
     }
     out
 }
@@ -5872,6 +5877,7 @@ priv fn apply_one_layer_offloop(
     // layer are of no use after it, and the swap below must not replay `blocks_above_exact` for 0.1-0.25s under `chain_lock`.
     let mirror_seed = prepare_layer_mirror_seed(chain_lock, exact, base_slot, manifest.slot, voter_rows.view_of())
     let prebuilt_copies = build_exact_copies_offlock(mirror_seed, MIRROR_SPARES)
+    let copied_ms = millis_since(taking_since)
 
     // Show the accounts, the indexes and the judgment in the same moment, the stores first:
     // whoever loads the meta view before the stores has both from before this layer or both of it.
@@ -5987,7 +5993,7 @@ priv fn apply_one_layer_offloop(
         cm.sync_local_chain()
         (move epoch_view_opt, cm.to_persisted_meta(), millis_since(since))
     }
-    std.sys.Stdio.eprintln("the layer ${manifest.slot} on ${base_slot} is taken: accounts=${counts.accounts} changed=${counts.changed} closed=${closed_keys.len()} tables=${closed_tables} as_before=${counts.as_before} silent=${counts.silent_now} open_blocks=${counts.unclear_blocks} in_doubt=${doubts}${doubts_line} settled=${beside.len()}${if settled_by.is_empty() { "" } else { " by ${settled_by}" }} judged_ms=${judged_ms} held_ms=${held_ms}+${bank_ms} after_ms: read=${read_ms} proven=${proven_ms} stored=${stored_ms} indexed=${indexed_ms} shown=${shown_ms} all=${millis_since(taking_since)} ${how_views_were_made}")
+    std.sys.Stdio.eprintln("the layer ${manifest.slot} on ${base_slot} is taken: accounts=${counts.accounts} changed=${counts.changed} closed=${closed_keys.len()} tables=${closed_tables} as_before=${counts.as_before} silent=${counts.silent_now} open_blocks=${counts.unclear_blocks} in_doubt=${doubts}${doubts_line} settled=${beside.len()}${if settled_by.is_empty() { "" } else { " by ${settled_by}" }} judged_ms=${judged_ms} held_ms=${held_ms}+${bank_ms} after_ms: read=${read_ms} proven=${proven_ms} stored=${stored_ms} indexed=${indexed_ms} copied=${copied_ms} shown=${shown_ms} all=${millis_since(taking_since)} ${how_views_were_made}")
     match try tap.commit_exact_meta_persist(state_dir, move exact_persist) {
         .Ok(wrote_full) => {
             if wrote_full {

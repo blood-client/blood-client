@@ -133,3 +133,53 @@ test "the copies go round, and one that was read for long catches up before it i
         assert cm.mirror.spares.len() == MIRROR_SPARES && cm.mirror.spent.len() == 1u64
     }
 }
+
+test "the copies for a new layer are alike, and the ones after the first cost little" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "/tmp/blood_view_copies_layer"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let cm = sooner_make_chain_meta(dir, VC_EXACT, VC_BASE)
+        let blocks: u64 = 400u64
+        let each: u64 = 500u64
+        for i in 1u64..(blocks + 1u64) {
+            let slot = VC_EXACT + i
+            let keys: Vec<codec.Key> = Vec.with_capacity(each)
+            // A third of the accounts is written again and again, as on the chain.
+            for k in 0u64..each { keys.push(if k % 3u64 == 0u64 { sooner_key(0xD3u8, k) } else { sooner_key(0xD4u8, slot * each + k) }) }
+            cm.mirror.record_block(slot, slot - 1u64, sooner_key(0xD1u8, slot), keys.view_of(), true)
+        }
+        let layer = VC_EXACT + 100u64
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let exact = tap.ExactState.new(layer, VC_BASE)
+        exact.set_full_slot(VC_BASE)
+        let seed = prepare_layer_mirror_seed(chain_lock, exact, VC_BASE, layer, [(sooner_key(0xD5u8, 1u64), b"vote-bytes".to_vec())])
+
+        let began = std.sys.Clock.now()
+        let one = build_exact_copies_offlock(seed, 1u64)
+        let first_us = std.sys.Clock.now().saturating_sub(began) / 1_000u64
+        let began_all = std.sys.Clock.now()
+        let all = build_exact_copies_offlock(seed, 4u64)
+        let all_us = std.sys.Clock.now().saturating_sub(began_all) / 1_000u64
+        let _ = try std.sys.Stdio.write_out("[copies] one told ${blocks - 100u64} blocks: ${first_us} us, and with three more: ${all_us} us\n")
+        assert one.len() == 1u64 && all.len() == 4u64 && build_exact_copies_offlock(seed, 0u64).is_empty()
+
+        // Each of them goes on by itself: a block more, and it still says the same as the one that was told everything.
+        let told = build_exact_copy_from_seed(seed)
+        let next = VC_EXACT + blocks + 1u64
+        told.record_block(next, next - 1u64, sooner_key(0xD1u8, next), [sooner_key(0xD6u8, next)], true)
+        for c in 0u64..all.len() {
+            assert all[c].copy_blocks == told.copy_blocks && !all[c].is_touched(sooner_key(0xD6u8, next))
+            all[c].record_block(next, next - 1u64, sooner_key(0xD1u8, next), [sooner_key(0xD6u8, next)], true)
+            assert all[c].exact_slot == layer && all[c].base_slot == VC_BASE && all[c].full_slot_value() == VC_BASE
+            assert all[c].tip_slot == next && told.tip_slot == next && all[c].contiguous_slot == told.contiguous_slot
+            for slot in (layer + 1u64)..(next + 1u64) {
+                for k in [0u64, 1u64, 2u64, each - 1u64] {
+                    let key = if k % 3u64 == 0u64 { sooner_key(0xD3u8, k) } else { sooner_key(0xD4u8, slot * each + k) }
+                    assert all[c].written_slot(key) == told.written_slot(key) && all[c].is_touched(key) == told.is_touched(key)
+                }
+            }
+            assert all[c].is_touched(sooner_key(0xD6u8, next)) && !all[c].is_touched(sooner_key(0xD4u8, (layer - 1u64) * each + 1u64))
+        }
+    }
+}
