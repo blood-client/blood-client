@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# One image with the database (`blood-state`), the relay (`blood-edge`) and the command line tool (`scripts/bloodclient-cli.sh`).
+# One image with the database (`blood-state`) and the command line tool (`scripts/bloodclient-cli.sh`).
 #
 #   docker build -t bloodclient:latest .
 #
@@ -34,33 +34,7 @@ RUN bash state/blood.sh build \
     && install -D -m 0755 /root/.cache/blood-state/main/bin/blood-state /out/blood-state
 
 # ------------------------------------------------------------------------------
-# Stage 2: the relay, in Rust
-# ------------------------------------------------------------------------------
-FROM ${UBUNTU_BASE} AS rust-builder
-
-ARG RUST_TOOLCHAIN
-ENV DEBIAN_FRONTEND=noninteractive \
-    RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-
-RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
-    && rustc --version \
-    && cargo --version
-
-WORKDIR /src
-COPY blood-edge ./blood-edge
-
-RUN cargo build --release --manifest-path blood-edge/Cargo.toml \
-    && install -D -m 0755 blood-edge/target/release/blood-edge /out/blood-edge
-
-# ------------------------------------------------------------------------------
-# Stage 3: what every image needs to run, and the command line tool
+# Stage 2: what every image needs to run, and the command line tool
 # ------------------------------------------------------------------------------
 FROM ${UBUNTU_BASE} AS runtime-base
 
@@ -84,7 +58,7 @@ RUN apt-get update -qq \
 COPY scripts/bloodclient-cli.sh /usr/local/bin/bloodclient
 RUN chmod 0755 /usr/local/bin/bloodclient
 
-EXPOSE 4790 8090 8095
+EXPOSE 4790 8090
 
 LABEL org.opencontainers.image.title="Blood Client" \
       org.opencontainers.image.description="Solana's blocks checked, its accounts kept, and the RPC that answers from them" \
@@ -95,12 +69,11 @@ ENTRYPOINT ["/usr/local/bin/bloodclient"]
 CMD ["--help"]
 
 # ------------------------------------------------------------------------------
-# Stage 4: the whole image
+# Stage 3: the whole image
 # ------------------------------------------------------------------------------
 FROM runtime-base AS runtime
 
 COPY --from=blood-builder /out/blood-state /usr/local/bin/blood-state
-COPY --from=rust-builder /out/blood-edge /usr/local/bin/blood-edge
 
 USER blood
 WORKDIR /data

@@ -1,7 +1,6 @@
 # Blood Client Continuous Integration
 #
-# Runs automated checks for the Rust Push-Edge and write-relay (`blood-edge/`),
-# the Rust sandboxed Studio compiler (`studio/`),
+# Runs automated checks for the Rust sandboxed Studio compiler (`studio/`),
 # Cloudflare edge worker (`edge/`), `@bloodclient/verify` SDK (`packages/verify/`),
 # Next.js web frontend and docs consistency checker (`web/`), public-repo hygiene,
 # and Docker / CLI smoke checks.
@@ -36,27 +35,6 @@ env:
   CXXFLAGS: "-include cstdint"
 
 jobs:
-  rust-blood-edge:
-    name: Rust Push-Edge & Write-Relay (blood-edge/)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: blood-edge
-
-      - name: Test blood-edge
-        run: cargo test --manifest-path blood-edge/Cargo.toml
-
-      - name: Check blood-edge release profile
-        run: cargo check --release --manifest-path blood-edge/Cargo.toml
-
   rust-studio:
     name: Rust Sandboxed Studio Compiler (studio/)
     runs-on: ubuntu-latest

@@ -5,10 +5,9 @@
 #   bloodclient verify      Headless P2P slot/shred/Ed25519/PoH verification telemetry
 #   bloodclient replay      Blood sBPF VM replay runner or test suite
 #   bloodclient state       Start the database and its RPC (state/)
-#   bloodclient edge        Boot blood-edge Push-Edge & Regional Write-Relay
 #   bloodclient bench       Reproducible RPC & REST latency benchmark
 #   bloodclient amm-verify  Verify byte-reproducible mainnet Blood AMM sBPF v3 ELF
-#   bloodclient status      Live summary of /state/health, /live, /schedule, /edge/health
+#   bloodclient status      Live summary of /state/health, /live, /schedule
 
 set -euo pipefail
 
@@ -31,24 +30,20 @@ Commands:
   verify [--duration SEC]        Start headless blood-node and print live slot/shred/Ed25519/PoH telemetry
   replay [--test]                Run Blood SVM sBPF replay binary (or --test to run svm/blood.sh test)
   state [serve|fastload|health]  Start the database and its RPC, or load a snapshot into it (state/README.md)
-  edge                           Boot blood-edge Push-Edge & Regional Write-Relay
   bench [URL] [--runs N]         Run reproducible RPC & /v1 latency benchmark (default: https://node.bloodclient.app/state/rpc)
   amm-verify [--rpc URL]         Build Blood AMM sBPF v3 ELF and sha256-verify against mainnet program
-  status [--local]               Print live /state/health, /live, /schedule, and optional /edge/health summary
-  healthcheck                    Probe local state/edge/node health endpoints (used by Docker HEALTHCHECK)
+  status [--local]               Print live /state/health, /live and /schedule
+  healthcheck                    Probe local state/node health endpoints (used by Docker HEALTHCHECK)
   help                           Show this help message
 
 Key Environment Variables:
   BLOOD_NODE_BIN                 Path to compiled Blood node binary (default: auto-detected)
   BLOOD_SVM_BIN                  Path to compiled Blood SVM binary (default: auto-detected)
   BLOOD_STATE_BIN                Path to blood-state binary (default: auto-detected)
-  BLOOD_EDGE_BIN                 Path to blood-edge binary (default: auto-detected)
   STATE_URL                      State/RPC base URL for status (default: https://node.bloodclient.app)
   NODE_URL                       Node feed base URL for status (default: https://node.bloodclient.app)
-  EDGE_URL                       Optional blood-edge base URL for status
   RPC_URL                        Mainnet RPC URL for bench or amm-verify
   STATE_HOST / STATE_PORT        blood-state bind host and port (defaults: 127.0.0.1 / 8090)
-  EDGE_HOST / EDGE_PORT          blood-edge bind host and port (defaults: 127.0.0.1 / 8095)
 EOF
 }
 
@@ -240,31 +235,6 @@ EOF
   exec "${state_bin}" "$@"
 }
 
-cmd_edge() {
-  local edge_bin=""
-  if ! edge_bin="$(find_bin "${BLOOD_EDGE_BIN:-}" \
-    "/usr/local/bin/blood-edge" \
-    "${REPO_ROOT:+${REPO_ROOT}/blood-edge/target/release/blood-edge}" \
-    "${REPO_ROOT:+${REPO_ROOT}/blood-edge/target/debug/blood-edge}" \
-    "$(command -v blood-edge 2>/dev/null || true)")"; then
-    cat >&2 <<'EOF'
-blood-edge binary not found.
-
-Build from source:
-  cargo build --release --manifest-path blood-edge/Cargo.toml
-EOF
-    exit 1
-  fi
-
-  printf 'bloodclient edge: %s (bind=%s:%s colo=%s origin=%s)\n' \
-    "${edge_bin}" \
-    "${EDGE_HOST:-127.0.0.1}" \
-    "${EDGE_PORT:-8095}" \
-    "${EDGE_COLO:-LOCAL}" \
-    "${ORIGIN_HTTP_URL:-https://node.bloodclient.app/state/rpc}"
-  exec "${edge_bin}" "$@"
-}
-
 bench_probe() {
   local label="$1"
   local method="$2"
@@ -421,14 +391,12 @@ cmd_status() {
 
   local state_url="${STATE_URL:-https://node.bloodclient.app}"
   local node_url="${NODE_URL:-https://node.bloodclient.app}"
-  local edge_url="${EDGE_URL:-}"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --local)
         state_url="http://127.0.0.1:${STATE_PORT:-8090}"
         node_url="http://127.0.0.1:${PORT:-4790}"
-        edge_url="http://127.0.0.1:${EDGE_PORT:-8095}"
         shift
         ;;
       --state)
@@ -441,13 +409,8 @@ cmd_status() {
         node_url="$2"
         shift 2
         ;;
-      --edge)
-        [[ $# -ge 2 ]] || die "--edge requires a URL"
-        edge_url="$2"
-        shift 2
-        ;;
       -h|--help)
-        echo "Usage: bloodclient status [--local] [--state URL] [--node URL] [--edge URL]"
+        echo "Usage: bloodclient status [--local] [--state URL] [--node URL]"
         return 0
         ;;
       *)
@@ -508,32 +471,11 @@ cmd_status() {
   else
     printf '[schedule] unreachable (%s/schedule and %s/state/schedule)\n' "${node_url%/}" "${state_url%/}"
   fi
-
-  if [[ -n "${edge_url}" ]]; then
-    local edge_json=""
-    if edge_json="$(fetch_json "${edge_url%/}/edge/health")"; then
-      if [[ "${has_jq}" -eq 1 ]]; then
-        printf '[edge]     url=%s colo=%s ws=%s fresh=%s slot=%s\n' \
-          "${edge_url%/}/edge/health" \
-          "$(printf '%s' "${edge_json}" | jq -r '.colo // "-"')" \
-          "$(printf '%s' "${edge_json}" | jq -r '.wsConnected // "-"')" \
-          "$(printf '%s' "${edge_json}" | jq -r '.fresh // "-"')" \
-          "$(printf '%s' "${edge_json}" | jq -r '.slot // "-"')"
-      else
-        printf '[edge]     %s -> %s\n' "${edge_url%/}/edge/health" "$(printf '%s' "${edge_json}" | head -c 160)"
-      fi
-    else
-      printf '[edge]     unreachable (%s/edge/health)\n' "${edge_url%/}"
-    fi
-  fi
 }
 
 cmd_healthcheck() {
   need_cmd curl
   if curl -fsS --max-time 2 "http://127.0.0.1:${STATE_PORT:-8090}/state/health" >/dev/null 2>&1; then
-    exit 0
-  fi
-  if curl -fsS --max-time 2 "http://127.0.0.1:${EDGE_PORT:-8095}/edge/health" >/dev/null 2>&1; then
     exit 0
   fi
   if curl -fsS --max-time 2 "http://127.0.0.1:${PORT:-4790}/live" >/dev/null 2>&1; then
@@ -549,7 +491,6 @@ main() {
     verify) cmd_verify "$@" ;;
     replay) cmd_replay "$@" ;;
     state) cmd_state "$@" ;;
-    edge) cmd_edge "$@" ;;
     bench) cmd_bench "$@" ;;
     amm-verify) cmd_amm_verify "$@" ;;
     status) cmd_status "$@" ;;

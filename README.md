@@ -67,7 +67,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 | Status | What |
 | --- | --- |
 | **Live** | Reading and checking every block, over Turbine and repair<br>The votes that make a block final. Our RPC calls it `finalized` one or two blocks later, and after 32 at the latest<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>Every transaction of every block, run by our own engine, and the prices of coins out of that<br>[Every block in full](#every-block-in-full), run by a second program beside all that, and its bank hash held against the chain's<br>Who holds a coin, with pools, locks and dead addresses told apart<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs that your browser checks by itself: of blocks, of transactions, and of compressed accounts that were made since our node reads them<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
-| **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks in the engine<br>The regional relay (`blood-edge/`) |
+| **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program<br>Parallel execution of whole blocks in the engine |
 | **Not yet** | Prices and RPC answers out of that second program, and with them a result for every transaction that needs nobody else's word<br>Compressed accounts that were made before our node read them<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
 A block brings transactions, but not how they ended. Our engine runs every one of them, and a fraction of a second after the block the RPC answers by its word: the result, the fee, the balances before and after, the calls and the log. For `getSignatureStatuses` that is `processed`, and beside a transaction `blood.engine` says `balancesCheckedBetweenSlots: null`, because nobody else has confirmed it yet. The validators' snapshots tell the results about a minute later. Once one of them says the same as our engine, or two of them say the same, that counts. Whoever asks with `finalized` gets nothing before that. A transaction that our engine is not sure of has `meta: null` until then, and `getSignatureStatuses` answers `null`, as for one that is in no block; with `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known.
@@ -98,7 +98,7 @@ Prices and RPC answers do not come from it yet. Its source is in `svm/`, and [sv
 | [`propamm/`](propamm), [`blood-solana/`](blood-solana) | Blood | Demonstrations: a market maker program, and a library whose types refuse eight mistakes before a program is built |
 | [`studio/`](studio) | Rust | The compiler behind [`/studio`](https://bloodclient.app/studio) |
 | [`packages/verify/`](packages/verify) | TypeScript | Checks our proofs in a browser or in Node.js, without dependencies |
-| [`blood-edge/`](blood-edge), [`edge/`](edge) | Rust, TypeScript | A relay and a Cloudflare worker that can stand in front of the RPC |
+| [`edge/`](edge) | TypeScript | A Cloudflare worker that can stand in front of the RPC |
 
 GitHub does not know `.blood` files yet, so its language bar shows every language but Blood.
 
@@ -187,7 +187,7 @@ You need Linux, or Windows with Ubuntu in WSL, and:
   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
   sh install.sh --version 0.0.28
   ```
-- Rust for `studio/` and `blood-edge/`
+- Rust for `studio/`
 - LLVM and Solana's platform tools v1.57 to build the programs ([docs/amm.md](docs/amm.md#build-it-yourself))
 
 ```sh
@@ -210,7 +210,6 @@ bash propamm/propamm.sh test                           # the Prop-AMM
 node blood-solana/verify-exploits.mjs                  # the eight exploits that must not build
 
 cargo test --manifest-path studio/Cargo.toml
-cargo test --manifest-path blood-edge/Cargo.toml
 npm --prefix edge test
 node --test packages/verify/verify.test.ts
 
