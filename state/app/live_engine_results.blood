@@ -71,6 +71,7 @@ priv const ENG_PENDING_MAX_AGE_SLOTS: u64 = 128u64
 /// Each of them keeps a view of everything alive, more than six gigabytes on mainnet: the two ends of the stretch that is compared. Whatever layers come
 /// meanwhile, the next stretch goes from its end to the newest of them.
 priv const ENG_MAX_PINNED_PICTURES: u64 = 2u64
+priv const ENG_WAITING_WRITTEN_EVERY_NS: u64 = 300_000_000_000u64
 priv const ENG_PERSIST_BATCH_EFFECTS: u64 = 2_048u64
 priv const ENG_MAX_CHUNK_HEADER_BYTES: u64 = 128u64
 priv const ENG_MAX_CHUNK_TRAILER_BYTES: u64 = 8_192u64
@@ -4832,6 +4833,8 @@ struct EngJudgeLoopState {
     /// Blocks `(after, up_to]` that no window covers, because the accounts were read anew from a full snapshot. Their
     /// results are told as soon as the peers agree on them.
     untold: (u64, u64)
+    /// When the frames that still wait were written the last time.
+    waiting_written_ns: u64 = 0u64
 }
 
 fn EngJudgeLoopState.new() -> EngJudgeLoopState {
@@ -4853,10 +4856,11 @@ fn EngJudgeLoopState.new() -> EngJudgeLoopState {
 
 /// The window that ends at `slot` is closed for good; the next one starts from nothing.
 priv fn EngJudgeLoopState.close_window(mut s: EngJudgeLoopState, slot: u64) {
-    let untold = s.untold
+    let (untold, waiting_written_ns) = (s.untold, s.waiting_written_ns)
     s = EngJudgeLoopState.new()
     s.closed_up_to = slot
     s.untold = untold
+    s.waiting_written_ns = waiting_written_ns
 }
 
 priv fn EngJudgeLoopState.reset_for_window(mut s: EngJudgeLoopState, prev_slot: u64, target_slot: u64) {
@@ -5108,12 +5112,15 @@ priv fn eng_ring_prune_invalidated(mut ring: Vec<EngPinnedPicture>, cur_full_slo
 /// - Returns `true` when a window completed cleanly and another queued window may be ready.
 /// Prunes persisted previous-layer undo diffs up to `closed_slot` and writes a low-overhead
 /// checkpoint of remaining `waiting_frames.bin` off-lock whenever a Judge window closes.
+/// The frames are written every five minutes at most: three hundred megabytes at every stretch were more than all the rest that the database writes, and
+/// only a start after a crash reads them. A proper stop writes them anyway, and what came in between is asked from the engine again.
 priv fn eng_on_window_closed(
     state_dir: str,
     closed_slot: u64,
     prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
-) needs { std.sys.Fs } {
+    mut waiting_written_ns: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
     if prev_diffs_lock is .Some(pdl) {
         let pd_snap = pdl.with_mutex { mut pd =>
             pd.prune_up_to(closed_slot)
@@ -5123,7 +5130,9 @@ priv fn eng_on_window_closed(
             let _ = try save_prev_layer_diffs_file(state_dir, pd_snap)
         }
     }
-    if !state_dir.is_empty() {
+    let now_ns = std.sys.Clock.now()
+    if !state_dir.is_empty() && (waiting_written_ns == 0u64 || now_ns.saturating_sub(waiting_written_ns) >= ENG_WAITING_WRITTEN_EVERY_NS) {
+        waiting_written_ns = now_ns
         let w_snap = waiting_lock.with_mutex { w => w.snapshot_for_persist() }
         let _ = try save_waiting_frames_snapshot_file(state_dir, w_snap)
     }
@@ -5326,7 +5335,7 @@ priv fn eng_judge_step_with_restart(
         }
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
-        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
         return pinned_ring.len() >= 2u64
     }
 
@@ -5375,7 +5384,7 @@ priv fn eng_judge_step_with_restart(
             }
             eng_ring_drop_at(mut pinned_ring, 0u64)
             jstate.close_window(target_slot)
-            eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
+            eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
             return pinned_ring.len() >= 2u64
         }
 
@@ -5460,7 +5469,7 @@ priv fn eng_judge_step_with_restart(
         )
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
-        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
         return pinned_ring.len() >= 2u64
     }
 
@@ -5505,7 +5514,7 @@ priv fn eng_judge_step_with_restart(
         }
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
-        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
         return pinned_ring.len() >= 2u64
     }
 
@@ -5690,7 +5699,7 @@ priv fn eng_prune_pending_from(
     }
 }
 
-priv const ENGINE_WAIT_CHECKPOINT_EVERY_FRAMES: u64 = 200u64
+priv const ENGINE_WAIT_CHECKPOINT_EVERY_FRAMES: u64 = 1_400u64
 
 /// Returns the oldest active unjudged window anchor (`<= exact_slot`) when persisted previous-layer
 /// proof state (`judge_prev.bin`) covers an unjudged window ending at `exact_slot`, or `exact_slot`

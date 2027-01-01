@@ -346,7 +346,7 @@ pub fn IndexFold.write_with_accounts(
 
 /// The same, but nearly all owners come out of the index of the wallets' token accounts (`owners_of.blood`): minutes on mainnet instead of half an hour.
 /// Both views have to be from the slot of the fold. `go_on` says whether it is still wanted. Also gives how many accounts the shard has, and how many of
-/// them had to be asked themselves. An entry that does not fit its account leaves the shard without a file of owners; the first of them are told in `misfits`.
+/// them had to be asked themselves. The entries that do not fit their accounts are told in `misfits`.
 pub fn IndexFold.write_with_owners(
     f: IndexFold,
     acct_view: accounts.AccountSnapshotView,

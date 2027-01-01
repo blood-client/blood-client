@@ -2328,7 +2328,7 @@ priv fn sure_owner(known: Option<OwnersOf>, account: u64, count: u32) -> Option<
     }
 }
 
-/// So many entries that do not fit the accounts are told. With that many the shard is given up at once.
+/// So many entries of accounts that are gone are taken out. With that many something else is wrong, and the shard is given up.
 priv const MOST_MISFITS: u64 = 8u64
 
 priv fn flush_backfill_batch(
@@ -2374,17 +2374,21 @@ priv fn flush_backfill_batch(
         let amt = row.1
         let p8 = row.2
         let cnt = row.3
-        bsix_writer.push_mint_entry(m, amt, p8, cnt)?
-        if backfill_ok {
+        if !backfill_ok {
+            bsix_writer.push_mint_entry(m, amt, p8, cnt)?
+        } else {
             let from_index: Option<codec.Key> = sure_owner(known, p8, cnt)
             if from_index is .Some(owner) && p8 % OWNERS_PROBE_EVERY != 0u64 {
+                bsix_writer.push_mint_entry(m, amt, p8, cnt)?
                 bsio_writer.push_entry(m, amt, p8, owner, 1u32)?
                 continue
             }
             let owners: Vec<(codec.Key, u32)> = []
             let matched_sum: u64 = 0u64
+            let with_other_amount: u64 = 0u64
             if by_p8.get_view(p8) is .Some(metas) {
                 for meta in metas.view_of() {
+                    if meta.mint == m && meta.amount != amt { with_other_amount += 1u64 }
                     if meta.mint == m && meta.amount == amt {
                         matched_sum += 1u64
                         let found_idx: Option<u64> = .None
@@ -2409,6 +2413,9 @@ priv fn flush_backfill_batch(
                 .Some(owner) => owners.len() == 1u64 && owners[0u64].0 == owner,
                 .None => true,
             }
+            // The accounts are proven against the chain, the index is not. An account that neither they nor the wallets' index know is gone, and so is its entry.
+            let is_gone = cnt == 1u32 && matched_sum == 0u64 && with_other_amount == 0u64 && known is .Some(_) && from_index is .None
+            if !is_gone { bsix_writer.push_mint_entry(m, amt, p8, cnt)? }
             if matched_sum == cnt.to_u64() && is_as_told {
                 if owners.len() > 1u64 {
                     owners.sort_by { a, b => compare_keys(a.0, b.0) }
@@ -2423,8 +2430,9 @@ priv fn flush_backfill_batch(
                     for meta in metas.view_of() { there = "$there ${codec.key_to_base58(meta.mint)}:${meta.amount}:${codec.key_to_base58(meta.owner)}" }
                 }
                 let told = match from_index { .Some(owner) => codec.key_to_base58(owner), .None => "nobody" }
-                misfits.push("mint=${codec.key_to_base58(m)} amount=$amt account=$p8 entries=$cnt owner_by_the_wallets=$told in_the_accounts=[$there ]")
-                if misfits.len() >= MOST_MISFITS { backfill_ok = false }
+                let what = if is_gone { "it is taken out" } else { "the shard gets no file of owners" }
+                misfits.push("mint=${codec.key_to_base58(m)} amount=$amt account=$p8 entries=$cnt owner_by_the_wallets=$told in_the_accounts=[$there ]: $what")
+                if !is_gone || misfits.len() >= MOST_MISFITS { backfill_ok = false }
             }
         }
     }
@@ -2435,7 +2443,7 @@ priv fn flush_backfill_batch(
 /// stream-merges `old_bsix + delta_mint_rows` and resolves exact owners from `acct_view`
 /// (verified at `acct_view.slot == slot` with exact per-entry cardinality check).
 /// Always writes `gen+1 .bsix`; writes `gen+1 .bsio` iff 100% of entries verified cleanly!
-/// `misfits` gets the first entries that did not, in words.
+/// `misfits` gets the entries that did not, in words. That of an account that is gone is left out of both files; any other leaves the shard without a `.bsio`.
 pub fn compact_mint_shard_backfill_stream(
     dir: str,
     shard_id: u64,
@@ -2566,7 +2574,6 @@ pub fn compact_mint_shard_backfill_stream(
         fail err
     }
 
-    if !misfits.is_empty() { backfill_ok = false }
     if !backfill_ok && !has_bsix_deltas {
         bsix_writer.abort()
         bsio_writer.abort()

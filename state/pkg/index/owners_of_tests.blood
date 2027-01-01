@@ -231,3 +231,50 @@ test "an entry that does not fit its account leaves the shard without owners, an
         assert ot_leftovers(idx_dir)? == 0u64
     }
 }
+
+test "an entry whose account is gone is taken out, and the shard gets its owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("owners-gone-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        let wallets_dir = std.path.join(tmp.path(), "wallets")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+        std.sys.Fs.make_dir_all(wallets_dir)?
+        // The index still has an entry for the third account. Neither the accounts nor the wallets' index know it.
+        let base: Vec<(codec.Key, codec.StoredAccount)> = []
+        let first = IndexStore.open(idx_dir)?
+        let wallets = IndexStore.open(wallets_dir)?
+        for i in [0u64, 4u64, 12u64] {
+            first.apply_changes(200u64, [(ot_account(i), .None)], [(ot_account(i), .Some(ot_made(i, ot_owner(i), 30u64 + i)))])?
+            if i < 12u64 {
+                wallets.apply_changes(200u64, [(ot_account(i), .None)], [(ot_account(i), .Some(ot_made(i, ot_owner(i), 30u64 + i)))])?
+                base.push((ot_account(i), ot_made(i, ot_owner(i), 30u64 + i)))
+            }
+        }
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 200u64, base)?
+        first.flush_deltas()?
+        wallets.flush_deltas()?
+        for sh in 0u64..INDEX_SHARDS {
+            let _ = first.compact_one_shard(INDEX_FAMILY_MINT, sh)?
+            let _ = wallets.compact_one_shard(INDEX_FAMILY_OWNER, sh)?
+        }
+        std.sys.Fs.remove(std.path.join(idx_dir, mint_owner_shard_filename(OT_SHARD, 1u64)))?
+        let idx = IndexStore.open(idx_dir)?
+        let .Some(fold) = idx.begin_fold(INDEX_FAMILY_MINT, OT_SHARD)? else { assert false; return }
+        let all: Vec<u64> = [key_prefix8(ot_account(0u64)), key_prefix8(ot_account(4u64)), key_prefix8(ot_account(12u64))]
+        let known = wallets.snapshot_view().owners_of(move all, { => true })?
+        let misfits: Vec<str> = []
+        let made = compact_mint_shard_backfill_stream(
+            fold.dir, fold.shard, fold.gen, fold.slot, fold.last_frame, fold.old, fold.mint_rows.view_of(), store.view(), false, .Some(move known), mut misfits,
+        )?
+        assert misfits.len() == 1u64 && misfits[0].contains("amount=42 ") && misfits[0].contains("in_the_accounts=[ ]") && misfits[0].contains("taken out")
+        let _ = idx.finish_fold(move fold, move made)?
+        assert idx.has_mint_owners_for_shard(OT_SHARD)
+        let e = idx.snapshot_view().mint_entries(key_in_idx_shard(OT_SHARD, 1u64), 100u64, 100u64)?
+        assert e.has_all_owners && e.items.len() == 2u64
+        assert ot_leftovers(idx_dir)? == 0u64
+    }
+}
