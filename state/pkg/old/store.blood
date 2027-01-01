@@ -339,6 +339,9 @@ priv fn open_from(h: PartHead, b: [u8], block: BlockSeen, only: Option<u64>) -> 
     )?
 }
 
+/// Whether our own record has told it, and not the archive.
+pub fn OldStore.is_own(s: OldStore, at: TxPlace) -> bool { s.parts[at.part].head.own == 1 }
+
 /// A transaction with all that is known about it, its slot and its time.
 pub fn OldStore.transaction(s: OldStore, at: TxPlace) -> (u64, i64, rpc_chain.ToldTx) fails { OldError } {
     let h = s.parts[at.part].head

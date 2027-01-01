@@ -80,6 +80,50 @@ priv fn ask(s: OldStore, q: str) needs { std.sys.Stdio, std.sys.Clock } {
     std.sys.Stdio.eprintln("$q: ${ns / 1000} us, ${out.len()} bytes: ${pb_text(out.view_of()[..std.num.min(out.len(), 3000)])}")
 }
 
+/// Goes over blocks of our own record without writing anything: how long each step takes, how small it gets, and what would not be told the same.
+priv fn try_keep(database: str, from: u64, count: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { OldError } {
+    let db = rpc_chain.HistoryOlderClient.with_timeout_ms(database, ASK_MS)
+    let (slots, holes) = ask_slots(db, from, from + count - 1)?
+    std.sys.Stdio.eprintln("${slots.len()} blocks, ${holes.len()} holes")
+    let asked: u64 = 0
+    let read: u64 = 0
+    let packed: u64 = 0
+    let text: u64 = 0
+    let largest: u64 = 0
+    let wrong: u64 = 0
+    let txs: u64 = 0
+    let small: u64 = 0
+    let whole: u64 = 0
+    let unknown: u64 = 0
+    let blocks: Vec<OldBlock> = []
+    for i in 0u64..slots.len() {
+        let t0 = std.sys.Clock.now()
+        let answer = ask_block(db, slots[i])?
+        let t1 = std.sys.Clock.now()
+        asked += t1 - t0
+        text += answer.len()
+        largest = std.num.max(largest, answer.len())
+        match try block_of(slots[i], answer.view_of()) {
+            .Ok(b) => blocks.push(b),
+            .Err(e) => { wrong += 1; if wrong <= 12 { std.sys.Stdio.eprintln(e.message()) } },
+        }
+        read += std.sys.Clock.now() - t1
+        if blocks.len() == GROUP_BLOCKS || (i + 1 == slots.len() && !blocks.is_empty()) {
+            let t2 = std.sys.Clock.now()
+            let g = pack_group(GroupJob { seq: 0, part: 0, blocks: std.mem.replace(mut blocks, []), ends_part: false, is_own: true })
+            packed += std.sys.Clock.now() - t2
+            if !g.fault.is_empty() { std.sys.Stdio.eprintln("FAULT: ${g.fault}") }
+            txs += g.sigs.len() / 64
+            small += g.frame.len() + g.keys.len() * 3
+            whole += g.whole
+            unknown += g.unknown
+        }
+    }
+    let n = std.num.max(slots.len(), 1)
+    std.sys.Stdio.eprintln("$wrong blocks would not be told the same. $txs transactions, ${small / std.num.max(txs, 1)} bytes each without tables, $whole kept whole, $unknown without an ending; answers of ${text / n} bytes, the largest $largest")
+    std.sys.Stdio.eprintln("each block: asked ${asked / n / 1000} us, read and compared ${read / n / 1000} us, packed ${packed / n / 1000} us")
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let args = std.os.args()
@@ -114,6 +158,21 @@ pub fn main() -> u8 {
                 .Err(e) => { std.sys.Stdio.eprintln("epoch $epoch: ${e.message()}"); 1u8 },
             }
         }
+        if a.len() > 3 && a[0] == "try" {
+            return match try try_keep(a[1], arg_u64(a, 2, 0), arg_u64(a, 3, 8)) {
+                .Ok(_) => 0u8,
+                .Err(e) => { std.sys.Stdio.eprintln(e.message()); 1u8 },
+            }
+        }
+        if a.len() > 4 && a[0] == "keep" {
+            let plan = KeepPlan { database: a[1].clone(), store: a[2].clone(), from_part: arg_u64(a, 3, 0), to_part: arg_u64(a, 4, 0), workers: arg_u64(a, 5, 4) }
+            return match try keep_parts(plan) {
+                .Ok(n) => { std.sys.Stdio.eprintln("$n parts of our own record"); 0u8 },
+                .Err(e) => { std.sys.Stdio.eprintln(e.message()); 1u8 },
+            }
+        }
+        std.sys.Stdio.eprintln("blood-old keep <address of the database> <parts> <first part> <last part> [<workers>]")
+        std.sys.Stdio.eprintln("blood-old try <address of the database> <first slot> <slots>")
         std.sys.Stdio.eprintln("blood-old read <pieces> <parts> <epoch> <workers> [keep|give] [<from piece>] [<so many pieces>]")
         std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>]")
         std.sys.Stdio.eprintln("blood-old ask <parts> <slot, signature or address> ...")

@@ -10,6 +10,10 @@ pub struct GroupJob {
     pub blocks: Vec<OldBlock>
     /// This is the last group of its part.
     pub ends_part: bool
+    /// It comes from our own record, not from the archive.
+    pub is_own: bool = false
+    /// Slots of the part about which our own record knows nothing.
+    pub missing: u64 = 0
 }
 
 pub struct BlockRow {
@@ -45,6 +49,10 @@ pub struct GroupDone {
     pub whole: u64
     /// Transactions that the entries name and the archive does not have (votes).
     pub votes: u64
+    pub is_own: bool
+    pub missing: u64
+    /// Transactions of which nobody knows how they ended.
+    pub unknown: u64
     /// What went wrong while it was packed, or nothing.
     pub fault: str
 }
@@ -71,7 +79,7 @@ pub fn pack_group(move job: GroupJob) -> GroupDone {
 pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
     let g = GroupDone {
         seq: job.seq, part: job.part, ends_part: job.ends_part, next_at: 0, frame: [], plain: 0, blocks: [], sigs: [], failed: [],
-        memos: [], keys: [], rows: [], wrong: 0, unread: 0, whole: 0, votes: 0, fault: "",
+        memos: [], keys: [], rows: [], wrong: 0, unread: 0, whole: 0, votes: 0, is_own: job.is_own, missing: job.missing, unknown: 0, fault: "",
     }
     let sigs = std.bytes.Bytes.with_capacity(300_000)
     let all: Vec<Option<OldDid>> = []
@@ -86,7 +94,7 @@ pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
         taker.begin_block(votes, b.txs.len(), rewards.view_of())
         for t in b.txs {
             let raw = t.raw.view_of()
-            let did = match unpack_did(t.did.view_of()) {
+            let did = match t.message() {
                 .Some(d) => d,
                 .None => { g.unread += 1; [] },
             }
@@ -97,6 +105,7 @@ pub fn take_group(job: GroupJob, mut taker: Taker) -> GroupDone {
                 move plain
             }
             let told = OldDid.read(did.view_of())
+            if did.is_empty() { g.unknown += 1 }
             taker.take(t.place.to_u64(), raw, did.view_of(), told)
             if tx is .Some(p) {
                 if p.signatures.is_empty() { sigs.push_bytes([0u8; 64]) } else { sigs.push_bytes(p.signatures[0].bytes) }

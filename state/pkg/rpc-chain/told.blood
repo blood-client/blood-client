@@ -172,8 +172,8 @@ pub fn told_rest_block(head: ToldHead, rows: [ToldRow], votes: u64) -> codec.Jso
     ])
 }
 
-/// `GET /state/tx/:sig` of a transaction that is known already.
-pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx) -> codec.JsonValue {
+/// `GET /state/tx/:sig` of a transaction that is known already. `is_archived`: how it ended stands in the archive, our engine did not run it.
+pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx, is_archived: bool) -> codec.JsonValue {
     let is_known = t.effect is .Some(_)
     let err: Option<str> = match t.effect {
         .Some(e) => match e.err_json { .Some(j) => .Some(j.clone()), .None => .None },
@@ -198,9 +198,8 @@ pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx) -> codec.JsonValue {
         ("fee", .Uint(fee)),
         ("execVerified", .Bool(is_known)),
         ("status", .Str(move word)),
-        // How it ended stands in the archive: our engine did not run it.
-        ("source", .Str("archive")),
     ]
+    if is_archived { fields.push(("source", .Str("archive"))) }
     if is_known { fields.push(("err", err_option_to_json(err))) }
     fields.push(("rawBase64", .Str(codec.base64_encode(t.raw.view_of()))))
     fields.push(("signers", .Array(move signers)))

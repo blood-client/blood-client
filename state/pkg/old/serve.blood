@@ -286,7 +286,7 @@ priv fn told_rest(s: OldStore, beside: rpc_chain.HistoryOlderClient, path: str, 
         let sig: Option<codec.Signature> = try codec.sig_from_base58(text)
         let .Some(at) = place_of(s, sig) else { return .None }
         return match try s.transaction(at) {
-            .Ok(t) => .Some(json_response(200u16, rpc_chain.told_rest_tx(t.0, t.1, t.2))),
+            .Ok(t) => .Some(json_response(200u16, rpc_chain.told_rest_tx(t.0, t.1, t.2, !s.is_own(at)))),
             .Err(e) => { std.sys.Stdio.eprintln("a transaction cannot be read: ${e.message()}"); .None },
         }
     }

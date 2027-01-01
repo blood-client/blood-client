@@ -1,0 +1,551 @@
+// Our own days in the small form. Whole blocks are read from the database that has them, through the door that everybody uses, and packed like those of
+// the archive. A block is only taken if the small form tells it again word for word; otherwise its part is not written, and the large one has to stay.
+namespace old
+
+/// So many slots on both sides of a part are looked at too: only then it is known that nothing is missing at its ends.
+priv const AROUND: u64 = 200
+priv const ASK_MS: u64 = 20_000
+/// The database is away for a minute or two when it gets a new program.
+priv const ASK_TRIES: u64 = 90
+priv const ASK_AGAIN_MS: u64 = 10_000
+/// So much of two answers is shown where they are not the same.
+priv const SHOWN: u64 = 90
+
+pub struct KeepPlan {
+    /// The address of the database that has the blocks.
+    pub database: str
+    pub store: str
+    pub from_part: u64
+    /// The last one.
+    pub to_part: u64
+    pub workers: u64
+}
+
+// ---- what the database says of a transaction ----
+
+priv fn error_bytes(json: str) -> Vec<u8> {
+    if bank.transaction_error_bytes(json) is .Some(b) { return b.clone() }
+    let out = std.bytes.Bytes.with_capacity(json.len() + 4)
+    out.push_u32_le(ERROR_AS_TEXT)
+    out.push_str(json)
+    out.into_vec()
+}
+
+priv fn numbers_in(v: codec.JsonValue) -> Option<Vec<u64>> {
+    match v {
+        .Array(items) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for x in items { let .Some(n) = x.as_u64() else { return .None }; out.push(n) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn keys_in(v: codec.JsonValue) -> Option<Vec<codec.Key>> {
+    match v {
+        .Array(items) => {
+            let out: Vec<codec.Key> = Vec.with_capacity(items.len())
+            for x in items {
+                let key: Option<codec.Key> = try codec.key_from_base58(x.as_str() ?? "")
+                let .Some(k) = key else { return .None }
+                out.push(k)
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn coin_in(v: codec.JsonValue) -> Option<OldCoin> {
+    let c = OldCoin { account: 0, mint: "", owner: "", program: "", amount: "", decimals: 0, shown: "" }
+    match v {
+        .Object(fields) => {
+            for f in fields {
+                if f.0 == "accountIndex" { let .Some(n) = f.1.as_u64() else { return .None }; c.account = n }
+                else if f.0 == "mint" { c.mint = f.1.as_str() ?? "" }
+                else if f.0 == "owner" { c.owner = f.1.as_str() ?? "" }
+                else if f.0 == "programId" { c.program = f.1.as_str() ?? "" }
+                else if f.0 == "uiTokenAmount" {
+                    match f.1 {
+                        .Object(inner) => for g in inner {
+                            if g.0 == "amount" { c.amount = g.1.as_str() ?? "" }
+                            else if g.0 == "decimals" { let .Some(n) = g.1.as_u64() else { return .None }; c.decimals = n }
+                            else if g.0 == "uiAmountString" { c.shown = g.1.as_str() ?? "" }
+                            else if g.0 != "uiAmount" { return .None }
+                        },
+                        _ => return .None,
+                    }
+                } else { return .None }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(c)
+}
+
+priv fn coins_in(v: codec.JsonValue) -> Option<Vec<OldCoin>> {
+    match v {
+        .Array(items) => {
+            let out: Vec<OldCoin> = Vec.with_capacity(items.len())
+            for x in items { let .Some(c) = coin_in(x) else { return .None }; out.push(c) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn call_in(v: codec.JsonValue) -> Option<OldCall> {
+    let c = OldCall { program: 0, accounts: [], data: [], height: .None }
+    match v {
+        .Object(fields) => {
+            for f in fields {
+                if f.0 == "programIdIndex" { let .Some(n) = f.1.as_u64() else { return .None }; c.program = n }
+                else if f.0 == "accounts" {
+                    let .Some(list) = numbers_in(f.1) else { return .None }
+                    for n in list { if n > 255 { return .None }; c.accounts.push(n.to_u8()) }
+                } else if f.0 == "data" {
+                    let data: Option<Vec<u8>> = try codec.base58_decode(f.1.as_str() ?? "?")
+                    let .Some(d) = move data else { return .None }
+                    c.data = move d
+                } else if f.0 == "stackHeight" { c.height = f.1.as_u64() }
+                else { return .None }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(c)
+}
+
+priv fn calls_in(v: codec.JsonValue) -> Option<Vec<(u64, Vec<OldCall>)>> {
+    let out: Vec<(u64, Vec<OldCall>)> = []
+    match v {
+        .Array(groups) => for g in groups {
+            let index: u64 = 0
+            let calls: Vec<OldCall> = []
+            match g {
+                .Object(fields) => for f in fields {
+                    if f.0 == "index" { let .Some(n) = f.1.as_u64() else { return .None }; index = n }
+                    else if f.0 == "instructions" {
+                        match f.1 {
+                            .Array(items) => for x in items { let .Some(c) = call_in(x) else { return .None }; calls.push(c) },
+                            _ => return .None,
+                        }
+                    } else { return .None }
+                },
+                _ => return .None,
+            }
+            out.push((index, move calls))
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+priv fn returned_in(v: codec.JsonValue) -> Option<(codec.Key, Vec<u8>)> {
+    let who: Option<codec.Key> = .None
+    let data: Option<Vec<u8>> = .None
+    match v {
+        .Object(fields) => for f in fields {
+            if f.0 == "programId" { who = try codec.key_from_base58(f.1.as_str() ?? "") }
+            else if f.0 == "data" {
+                match f.1 {
+                    .Array(two) => if two.len() == 2 { data = try codec.base64_decode_strict(two[0].as_str() ?? "?") },
+                    _ => return .None,
+                }
+            }
+        },
+        _ => return .None,
+    }
+    let .Some(k) = who else { return .None }
+    let .Some(d) = move data else { return .None }
+    .Some((k, move d))
+}
+
+/// What a transaction did, out of `meta`. `.None` if it says something that this form has no place for.
+pub fn OldDid.of_meta(meta: codec.JsonValue) -> Option<OldDid> {
+    let d = empty_did()
+    match meta {
+        .Object(fields) => for f in fields {
+            if f.0 == "err" { if !f.1.is_null() { d.err = error_bytes(codec.json_to_str(f.1)) } }
+            else if f.0 == "fee" { let .Some(n) = f.1.as_u64() else { return .None }; d.fee = n }
+            else if f.0 == "preBalances" { let .Some(x) = numbers_in(f.1) else { return .None }; d.sol_before = move x }
+            else if f.0 == "postBalances" { let .Some(x) = numbers_in(f.1) else { return .None }; d.sol_after = move x }
+            else if f.0 == "preTokenBalances" { let .Some(x) = coins_in(f.1) else { return .None }; d.coins_before = move x }
+            else if f.0 == "postTokenBalances" { let .Some(x) = coins_in(f.1) else { return .None }; d.coins_after = move x }
+            else if f.0 == "innerInstructions" { if !f.1.is_null() { let .Some(x) = calls_in(f.1) else { return .None }; d.calls = .Some(move x) } }
+            else if f.0 == "logMessages" {
+                match f.1 {
+                    .Array(lines) => {
+                        let all: Vec<str> = Vec.with_capacity(lines.len())
+                        for x in lines { let .Some(line) = x.as_str() else { return .None }; all.push(line) }
+                        d.logs = .Some(move all)
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+            else if f.0 == "computeUnitsConsumed" { d.units = f.1.as_u64() }
+            else if f.0 == "returnData" { let .Some(x) = returned_in(f.1) else { return .None }; d.returned = .Some(move x) }
+            else if f.0 == "loadedAddresses" {
+                match f.1 {
+                    .Object(two) => for g in two {
+                        let .Some(list) = keys_in(g.1) else { return .None }
+                        if g.0 == "writable" { d.loaded_writable = move list } else if g.0 == "readonly" { d.loaded_readonly = move list } else { return .None }
+                    },
+                    _ => return .None,
+                }
+            }
+            // It says the same as `err`.
+            else if f.0 != "status" { return .None }
+        },
+        _ => return .None,
+    }
+    .Some(d)
+}
+
+// ---- a whole block ----
+
+priv fn block_question(slot: u64) -> codec.JsonValue {
+    .Array([.Uint(slot), .Object([
+        ("transactionDetails", .Str("full")), ("encoding", .Str("base64")), ("maxSupportedTransactionVersion", .Uint(1)), ("rewards", .Bool(false)),
+    ])])
+}
+
+/// Where the value of `result` begins in an answer.
+priv fn result_at(answer: [u8]) -> Option<u64> {
+    let want = b"\"result\":"
+    let i: u64 = 0
+    while i < 200 && i + want.len() < answer.len() {
+        if std.bytes.eq(answer[i..(i + want.len())], want) { return .Some(i + want.len()) }
+        i += 1
+    }
+    .None
+}
+
+/// Nothing if `answer` has exactly `again` at `from`, and otherwise the two where they part.
+priv fn unlike(answer: [u8], from: u64, again: [u8]) -> str {
+    let most = std.num.min(answer.len() - from, again.len())
+    if most == again.len() && std.bytes.eq(answer[from..(from + most)], again) { return "" }
+    let i: u64 = 0
+    while i < most && answer[from + i] == again[i] { i += 1 }
+    let begin = if i > SHOWN { i - SHOWN } else { 0 }
+    "at byte $i the database says …${pb_text(answer[(from + begin)..std.num.min(from + i + SHOWN, answer.len())])}… and the small form …${pb_text(again[begin..std.num.min(i + SHOWN, again.len())])}…"
+}
+
+/// Whether both say the same. The fields of an object may stand in another order: until 1 January 2027 the database wrote some of them that way.
+pub fn same_json(a: codec.JsonValue, b: codec.JsonValue) -> bool {
+    match a {
+        .Object(fields) => match b {
+            .Object(others) => {
+                if fields.len() != others.len() { return false }
+                for f in fields {
+                    let .Some(o) = b.get_field_view(f.0) else { return false }
+                    if !same_json(f.1, o) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Array(items) => match b {
+            .Array(others) => {
+                if items.len() != others.len() { return false }
+                for i in 0u64..items.len() { if !same_json(items[i], others[i]) { return false } }
+                true
+            },
+            _ => false,
+        },
+        _ => a == b,
+    }
+}
+
+/// Takes a block out of the answer to `getBlock`, and holds what the small form will say of it against the answer itself.
+pub fn block_of(slot: u64, answer: [u8]) -> OldBlock fails { OldError } {
+    let read: Option<codec.JsonValue> = try codec.json_parse(answer)
+    let .Some(all) = move read else { fail OldError.Torn { what: "the answer about block $slot is broken" } }
+    let .Some(from) = result_at(answer) else { fail OldError.Torn { what: "nobody tells block $slot: ${pb_text(answer[..std.num.min(answer.len(), 200)])}" } }
+    let b = OldBlock { slot, parent: 0, time: 0, height: 0, blockhash: codec.Key.zero(), txs: [], rewards: [], named: 0, next_at: 0 }
+    let previous = codec.Key.zero()
+    let has: u64 = 0
+    if all.get_field_view("result") is .Some(r) {
+        match r {
+            .Object(fields) => for f in fields {
+                if f.0 == "blockHeight" { b.height = f.1.as_u64() ?? 0; has += 1 }
+                else if f.0 == "blockTime" { b.time = f.1.as_i64() ?? 0; has += 1 }
+                else if f.0 == "parentSlot" { b.parent = f.1.as_u64() ?? 0; has += 1 }
+                else if f.0 == "blockhash" || f.0 == "previousBlockhash" {
+                    let key: Option<codec.Key> = try codec.key_from_base58(f.1.as_str() ?? "")
+                    let .Some(k) = key else { fail OldError.Torn { what: "a hash of block $slot is none" } }
+                    if f.0 == "blockhash" { b.blockhash = k } else { previous = k }
+                    has += 1
+                } else if f.0 == "transactions" {
+                    match f.1 {
+                        .Array(items) => for x in items { b.txs.push(transaction_of(slot, b.txs.len(), x)?) },
+                        _ => {},
+                    }
+                    has += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    if has != 6 { fail OldError.Torn { what: "the answer about block $slot does not have all of it: ${pb_text(answer[..std.num.min(answer.len(), 200)])}" } }
+    b.named = b.txs.len()
+    let told: Vec<rpc_chain.ToldTx> = Vec.with_capacity(b.txs.len())
+    for t in b.txs {
+        if t.did.is_empty() {
+            told.push(rpc_chain.ToldTx { raw: t.raw.clone(), loaded_writable: [], loaded_readonly: [], effect: .None })
+        } else {
+            let d = OldDid.read(t.did.view_of())
+            told.push(rpc_chain.ToldTx { raw: t.raw.clone(), loaded_writable: d.loaded_writable.clone(), loaded_readonly: d.loaded_readonly.clone(), effect: .Some(d.effect()) })
+        }
+    }
+    let head = rpc_chain.ToldHead { slot, parent: b.parent, time: b.time, height: b.height, blockhash: b.blockhash, previous }
+    let again: Option<rpc_chain.ChainRpcOutcome> = try rpc_chain.told_block(block_question(slot), head, [], told.view_of())
+    let .Some(said) = move again else { fail OldError.Torn { what: "the small form cannot tell block $slot" } }
+    let text = std.bytes.Bytes.with_capacity(answer.len())
+    codec.json_write(said.result, mut text)
+    let other = unlike(answer, from, text.view_of())
+    if !other.is_empty() {
+        let mine: Option<codec.JsonValue> = try codec.json_parse(text.view_of())
+        let is_same = match mine {
+            .Some(m) => match all.get_field_view("result") { .Some(r) => same_json(r, m), .None => false },
+            .None => false,
+        }
+        if !is_same { fail OldError.Torn { what: "block $slot is not told the same: $other" } }
+    }
+    b
+}
+
+priv fn transaction_of(slot: u64, place: u64, v: codec.JsonValue) -> OldTx fails { OldError } {
+    let raw: Option<Vec<u8>> = .None
+    let did: Option<Vec<u8>> = .None
+    match v {
+        .Object(fields) => for f in fields {
+            if f.0 == "transaction" {
+                match f.1 {
+                    .Array(two) => if two.len() == 2 { raw = try codec.base64_decode_strict(two[0].as_str() ?? "?") },
+                    _ => {},
+                }
+            } else if f.0 == "meta" {
+                if f.1.is_null() { did = .Some([]) } else if OldDid.of_meta(f.1) is .Some(d) { did = .Some(d.write()) }
+            }
+        },
+        _ => {},
+    }
+    let .Some(r) = move raw else { fail OldError.Torn { what: "transaction $place of block $slot cannot be read" } }
+    let .Some(d) = move did else { fail OldError.Torn { what: "what transaction $place of block $slot did has no place in the small form" } }
+    OldTx { place: place.to_u32(), raw: move r, did: move d, is_plain: true }
+}
+
+// ---- asking the database ----
+
+/// The answer to `getBlock` as it comes.
+pub fn ask_block(db: rpc_chain.HistoryOlderClient, slot: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OldError } {
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBlock\",\"params\":")
+    codec.json_write(block_question(slot), mut body)
+    body.push_str("}")
+    let tries: u64 = 0
+    let why = ""
+    while tries < ASK_TRIES {
+        match try db.http_exchange("POST", "/", body.view_of(), [("Content-Type", "application/json")], "getBlock") {
+            .Ok(r) => { if r.status == 200u16 { return r.body.clone() }; why = "status ${r.status}" },
+            .Err(e) => why = e.message(),
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS.to_i64()))
+    }
+    fail OldError.Disk { what: "the database does not tell block $slot: $why" }
+}
+
+/// The slots from `from` to `to` that have a block, and the stretches about which the database knows nothing.
+pub fn ask_slots(db: rpc_chain.HistoryOlderClient, from: u64, to: u64) -> (Vec<u64>, Vec<(u64, u64)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OldError } {
+    let slots: Vec<u64> = []
+    let holes: Vec<(u64, u64)> = []
+    let at = from
+    let tries: u64 = 0
+    while at <= to {
+        match try db.call_jsonrpc("getBlocks", .Array([.Uint(at), .Uint(to)])) {
+            .Ok(o) => {
+                let .Some(list) = numbers_in(o.result) else { fail OldError.Torn { what: "the list of blocks from $at on is broken" } }
+                for s in list { slots.push(s) }
+                break
+            },
+            .Err(e) => {
+                let first = number(e.data ?? .Null, "firstMissingSlot")
+                let last = number(e.data ?? .Null, "lastMissingSlot")
+                if e.code == rpc_chain.ERR_BLOCK_NOT_AVAILABLE && first >= at && last >= first && last <= to {
+                    if first > at {
+                        let (before, none) = ask_slots(db, at, first - 1)?
+                        if !none.is_empty() { fail OldError.Torn { what: "the database names one hole behind another from $at on" } }
+                        for s in before { slots.push(s) }
+                    }
+                    holes.push((first, last))
+                    at = last + 1
+                    continue
+                }
+                tries += 1
+                if tries == ASK_TRIES { fail OldError.Disk { what: "the database does not say which blocks it has from $at on: ${e.message}" } }
+                std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS.to_i64()))
+            },
+        }
+    }
+    (move slots, move holes)
+}
+
+// ---- a part ----
+
+/// A block to fetch, and the slot of the one before it. `.None` behind a hole.
+@derive(Copy)
+pub struct Wanted { pub slot: u64, pub parent: Option<u64> }
+
+priv struct KeepJob { seq: u64, part: u64, blocks: Vec<Wanted>, missing: u64, ends_part: bool }
+
+/// What is to be fetched for a part: its blocks, and how many slots of it nobody knows here. `.None` if the part has not passed yet.
+pub fn wanted_of(part: u64, slots: [u64], holes: [(u64, u64)]) -> Option<(Vec<Wanted>, u64)> {
+    let first = part * PART_SLOTS
+    let end = first + PART_SLOTS
+    if slots.is_empty() || slots[slots.len() - 1] < end { return .None }
+    let out: Vec<Wanted> = []
+    let before: Option<u64> = .None
+    for s in slots {
+        let torn = false
+        for h in holes { if h.0 < s && (match before { .Some(b) => h.1 > b, .None => false }) { torn = true } }
+        if s >= first && s < end { out.push(Wanted { slot: s, parent: if torn { .None } else { before } }) }
+        before = .Some(s)
+    }
+    let missing: u64 = 0
+    for h in holes { for s in h.0..(h.1 + 1) { if s >= first && s < end { missing += 1 } } }
+    .Some((move out, missing))
+}
+
+priv fn keep_group(db: rpc_chain.HistoryOlderClient, job: KeepJob) -> GroupDone needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let blocks: Vec<OldBlock> = Vec.with_capacity(job.blocks.len())
+    let fault = ""
+    for w in job.blocks {
+        match try one_block(db, w) {
+            .Ok(b) => blocks.push(b),
+            .Err(e) => { fault = e.message(); break },
+        }
+    }
+    let g = pack_group(GroupJob { seq: job.seq, part: job.part, blocks: move blocks, ends_part: job.ends_part, is_own: true, missing: job.missing })
+    if !fault.is_empty() { g.fault = fault }
+    g
+}
+
+pub fn one_block(db: rpc_chain.HistoryOlderClient, w: Wanted) -> OldBlock needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OldError } {
+    let b = block_of(w.slot, ask_block(db, w.slot)?.view_of())?
+    if w.parent is .Some(p) {
+        if b.parent != p { fail OldError.Torn { what: "block ${w.slot} stands behind ${b.parent}, and the last one here is $p" } }
+    }
+    b
+}
+
+priv linear struct KeeperArg {
+    jobs: std.sync.Receiver<KeepJob>
+    done: std.sync.Sink<GroupDone>
+    database: str
+}
+
+priv fn keeper_entry(move arg: KeeperArg) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let KeeperArg { jobs, done, database } = move arg
+    let db = rpc_chain.HistoryOlderClient.with_timeout_ms(database, ASK_MS)
+    let n: u64 = 0
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        match done.send(keep_group(db, job)) {
+            .Ok(_) => { n += 1 },
+            .Err(_) => break,
+        }
+    }
+    jobs.release()
+    done.release()
+    n
+}
+
+priv linear struct KeptArg {
+    done: std.sync.Receiver<GroupDone>
+    stop: std.sync.Sink<KeepJob>
+    store: str
+}
+
+priv fn kept_entry(move arg: KeptArg) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let KeptArg { done, stop, store } = move arg
+    let plan = ReadPlan { raw: "", store, epoch: 0, workers: 0, keeps: true, from_piece: 0, pieces: 0 }
+    let fault = match try write_groups(done, plan) {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+    if !fault.is_empty() { std.sys.Stdio.eprintln("nothing more is written: $fault") }
+    stop.close()
+    stop.release()
+    while (try done.recv()) is .Ok(_) {}
+    done.release()
+    fault
+}
+
+/// Writes the parts that are not there yet and have passed. Gives how many it has written.
+pub fn keep_parts(plan: KeepPlan) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { OldError } {
+    let jobs = std.sync.Channel.new<KeepJob>(AT_ONCE)
+    let done = std.sync.Channel.new<GroupDone>(AT_ONCE)
+    let sink = jobs.sink()
+    let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+    for i in 0u64..plan.workers {
+        let arg = KeeperArg { jobs: jobs.with_receiver { r => r.share() }, done: done.sink(), database: plan.database.clone() }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("keep-$i"), stack_bytes: .None }, keeper_entry) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                let KeeperArg { jobs: j, done: d, database: _ } = move back
+                j.release()
+                d.release()
+            },
+        }
+    }
+    let kept_arg = KeptArg { done: done.with_receiver { r => r.share() }, stop: jobs.sink(), store: plan.store.clone() }
+    let writer: Option<std.sys.Thread<str>> = match std.sys.Thread.spawn(move kept_arg, std.sys.Thread.Options { name: .Some("write"), stack_bytes: .None }, kept_entry) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+            let KeptArg { done: d, stop: s, store: _ } = move back
+            d.release()
+            s.close()
+            s.release()
+            .None
+        },
+    }
+    let result: Result<u64, OldError> = try send_parts(plan, sink)
+    sink.close()
+    sink.release()
+    threads.drain_with { move t => let _ = t.join() }
+    done.close()
+    let fault = match move writer { .Some(t) => t.join(), .None => "no thread for writing" }
+    jobs.release()
+    done.release()
+    let n = result?
+    if !fault.is_empty() { fail OldError.Disk { what: fault.clone() } }
+    n
+}
+
+priv fn send_parts(plan: KeepPlan, sink: std.sync.Sink<KeepJob>) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { OldError } {
+    let db = rpc_chain.HistoryOlderClient.with_timeout_ms(plan.database, ASK_MS)
+    let seq: u64 = 0
+    let n: u64 = 0
+    for part in plan.from_part..(plan.to_part + 1) {
+        if read_part_head(part_path(plan.store, part)) is .Some(_) { continue }
+        let first = part * PART_SLOTS
+        let (slots, holes) = ask_slots(db, first - AROUND, first + PART_SLOTS + AROUND)?
+        let .Some((blocks, missing)) = wanted_of(part, slots.view_of(), holes.view_of()) else { break }
+        if blocks.is_empty() { std.sys.Stdio.eprintln("part $part has no block here"); continue }
+        if missing > 0 { std.sys.Stdio.eprintln("part $part: the database knows nothing about $missing of its slots") }
+        let at: u64 = 0
+        while at < blocks.len() {
+            let to = std.num.min(at + GROUP_BLOCKS, blocks.len())
+            let job = KeepJob { seq, part, blocks: blocks.view_of()[at..to].to_vec(), missing: if at == 0 { missing } else { 0 }, ends_part: to == blocks.len() }
+            if sink.send(move job) is .Err(_) { return n }
+            seq += 1
+            at = to
+        }
+        n += 1
+    }
+    n
+}

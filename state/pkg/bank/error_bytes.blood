@@ -1,0 +1,90 @@
+// The way back from an error as Solana's RPC writes it to the bytes in which the chain keeps it.
+namespace bank
+
+priv const TX_ERRORS: u32 = 39
+priv const IX_ERRORS: u32 = 54
+
+/// The bytes of the `TransactionError` that reads exactly as `json`. `.None` if the chain has no such error.
+pub fn transaction_error_bytes(json: str) -> Option<Vec<u8>> {
+    let read: Option<codec.JsonValue> = try codec.json_parse(json)
+    let .Some(v) = move read else { return .None }
+    let out = std.bytes.Bytes.with_capacity(32)
+    if !put_transaction_error(v, mut out) { return .None }
+    let at: u64 = 0
+    let back: Option<str> = try decode_transaction_error_json(out.view_of(), mut at)
+    if back is .Some(text) { if text == json && at == out.len() { return .Some(out.into_vec()) } }
+    .None
+}
+
+/// Solana counts instructions and accounts in one byte.
+priv fn put_place(v: codec.JsonValue, mut out: std.bytes.Bytes) -> bool {
+    let .Some(n) = v.as_u64() else { return false }
+    if n > 255 { return false }
+    out.push_byte(n.to_u8())
+    true
+}
+
+priv fn put_transaction_error(v: codec.JsonValue, mut out: std.bytes.Bytes) -> bool {
+    match v {
+        .Str(name) => {
+            for code in 0u32..TX_ERRORS {
+                if tx_error_unit_name(code) is .Some(n) { if n == name { out.push_u32_le(code); return true } }
+            }
+            false
+        },
+        .Object(fields) => {
+            if fields.len() != 1 { return false }
+            if fields[0].0 == "InstructionError" {
+                let first = rest_of(fields[0].1, 0)
+                let second = rest_of(fields[0].1, 1)
+                out.push_u32_le(8u32)
+                return put_place(first, mut out) && put_instruction_error(second, mut out)
+            }
+            if fields[0].0 == "DuplicateInstruction" { out.push_u32_le(30u32); return put_place(fields[0].1, mut out) }
+            let code: u32 = if fields[0].0 == "InsufficientFundsForRent" { 31 } else if fields[0].0 == "ProgramExecutionTemporarilyRestricted" { 35 } else { 0 }
+            if code == 0 { return false }
+            out.push_u32_le(code)
+            match fields[0].1 {
+                .Object(inner) => inner.len() == 1 && put_place(inner[0].1, mut out),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn rest_of(v: codec.JsonValue, i: u64) -> codec.JsonValue {
+    match v {
+        .Array(items) => if i < items.len() && items.len() == 2 { items[i].clone() } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn put_instruction_error(v: codec.JsonValue, mut out: std.bytes.Bytes) -> bool {
+    match v {
+        .Str(name) => {
+            if name == "BorshIoError" { out.push_u32_le(44u32); return true }
+            for code in 0u32..IX_ERRORS {
+                if ix_error_unit_name(code) is .Some(n) { if n == name { out.push_u32_le(code); return true } }
+            }
+            false
+        },
+        .Object(fields) => {
+            if fields.len() != 1 { return false }
+            if fields[0].0 == "Custom" {
+                let .Some(n) = fields[0].1.as_u64() else { return false }
+                if n > 0xffff_ffff { return false }
+                out.push_u32_le(25u32)
+                out.push_u32_le(n.to_u32())
+                return true
+            }
+            if fields[0].0 != "BorshIoError" { return false }
+            let .Some(text) = fields[0].1.as_str() else { return false }
+            out.push_u32_le(44u32)
+            out.push_u64_le(text.len())
+            out.push_str(text)
+            true
+        },
+        _ => false,
+    }
+}

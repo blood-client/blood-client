@@ -1,0 +1,245 @@
+// Our own record in the small form. The database is played by the three blocks of the archive, told in the database's own words.
+namespace old
+
+priv fn test_blocks() -> Vec<OldBlock> needs { std.sys.Fs } fails { OldError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(FIXTURE)?
+    read_blocks(raw.view_of())?
+}
+
+/// The answer to `getBlock` as our database would write it.
+priv fn answer_of(b: OldBlock, previous: codec.Key) -> Vec<u8> {
+    let told: Vec<rpc_chain.ToldTx> = []
+    for t in b.txs {
+        let d = did_of(t)
+        told.push(rpc_chain.ToldTx { raw: t.raw.clone(), loaded_writable: d.loaded_writable.clone(), loaded_readonly: d.loaded_readonly.clone(), effect: .Some(d.effect()) })
+    }
+    let head = rpc_chain.ToldHead { slot: b.slot, parent: b.parent, time: b.time, height: b.height, blockhash: b.blockhash, previous }
+    let said: Option<rpc_chain.ChainRpcOutcome> = try rpc_chain.told_block(block_question(b.slot), head, [], told.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":")
+    if said is .Some(s) { codec.json_write(s.result, mut out) }
+    out.push_str("}")
+    out.into_vec()
+}
+
+priv fn bare_did() -> OldDid {
+    OldDid {
+        err: [], fee: 5_000, sol_before: [], sol_after: [], coins_before: [], coins_after: [], calls: .None, logs: .None,
+        loaded_writable: [], loaded_readonly: [], returned: .None, units: .None, cost: .None,
+    }
+}
+
+test "what a transaction did is written as it is read" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for b in test_blocks()? {
+            for t in b.txs {
+                let d = did_of(t)
+                assert OldDid.read(d.write().view_of()) == d
+                n += 1
+            }
+        }
+        assert n == 42
+        let few = bare_did()
+        assert OldDid.read(few.write().view_of()) == few
+        few.calls = .Some([])
+        few.logs = .Some(["", "ab"])
+        few.units = .Some(0)
+        few.cost = .Some(7)
+        few.returned = .Some((codec.Key.zero(), []))
+        few.sol_before = [0, 0xffff_ffff_ffff_ffff]
+        few.err = error_bytes("{\"InstructionError\":[2,{\"Custom\":6001}]}")
+        assert few.err.len() == 13
+        assert OldDid.read(few.write().view_of()) == few
+    }
+}
+
+test "an error that the chain does not have is kept as its text" {
+    let d = bare_did()
+    d.err = error_bytes("{\"SomethingNew\":{\"at\":3}}")
+    assert d.err_json() == .Some("{\"SomethingNew\":{\"at\":3}}")
+    assert OldDid.read(d.write().view_of()).err_json() == .Some("{\"SomethingNew\":{\"at\":3}}")
+    d.err = error_bytes("\"AccountInUse\"")
+    assert d.err.len() == 4 && d.err_json() == .Some("\"AccountInUse\"")
+}
+
+test "a block comes out of the database's answer with everything that it says" {
+    provide { std.sys.Host } {
+        let blocks = test_blocks()?
+        for i in 0u64..3 {
+            let before = if i == 0 { codec.Key.zero() } else { blocks[i - 1].blockhash }
+            let b = block_of(blocks[i].slot, answer_of(blocks[i], before).view_of())?
+            assert b.parent == blocks[i].parent && b.time == blocks[i].time && b.height == blocks[i].height && b.blockhash == blocks[i].blockhash
+            assert b.txs.len() == 14 && b.named == 14
+            for n in 0u64..14 {
+                let was = did_of(blocks[i].txs[n])
+                // Our database does not tell it.
+                was.cost = .None
+                assert b.txs[n].raw == blocks[i].txs[n].raw
+                assert did_of(b.txs[n]) == was
+            }
+            let g = pack_group(GroupJob { seq: 0, part: 0, blocks: [move b], ends_part: true, is_own: true, missing: 3 })
+            assert g.fault == "" && g.whole == 0 && g.unknown == 0 && g.is_own && g.missing == 3
+        }
+    }
+}
+
+priv fn refused(slot: u64, text: str) -> bool { match try block_of(slot, text) { .Ok(_) => false, .Err(_) => true } }
+
+test "a block that the small form would tell otherwise is refused" {
+    provide { std.sys.Host } {
+        let blocks = test_blocks()?
+        let text = pb_text(answer_of(blocks[1], blocks[0].blockhash).view_of())
+        let slot = blocks[1].slot
+        assert !refused(slot, text)
+        // Another order of the fields is no difference.
+        assert text.contains("{\"index\":")
+        assert !refused(slot, text.replace("{\"amount\":", "{\"amount\": "))
+        assert !refused(slot, text.replace("\"err\":null,\"status\":{\"Ok\":null},", "\"status\":{\"Ok\":null},\"err\":null,"))
+        // Something that has no place in it.
+        assert refused(slot, text.replace("\"err\":null,", "\"err\":null,\"news\":1,"))
+        assert refused(slot, text.replace("\"blockHeight\":", "\"rewards\":[],\"blockHeight\":"))
+        assert refused(slot, text.replace("\"status\":{\"Ok\":null}", "\"status\":{\"Ok\":1}"))
+        // The number of a coin is worked out from its amount. Another one would get lost.
+        assert text.contains("\"uiAmount\":null,")
+        assert refused(slot, text.replace("\"uiAmount\":null,", "\"uiAmount\":0.5,"))
+        assert refused(slot, text.replace("\"parentSlot\":", "\"parent\":"))
+        assert refused(slot, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32004,\"message\":\"Block not available\"}}")
+        assert refused(slot, pb_text(std.bytes.of_str(text).view_of()[..1_000]))
+        assert refused(slot, "")
+    }
+}
+
+test "a transaction without an ending stays one" {
+    provide { std.sys.Host } {
+        let blocks = test_blocks()?
+        let read: Option<codec.JsonValue> = try codec.json_parse(answer_of(blocks[2], blocks[1].blockhash).view_of())
+        let all = read ?? .Null
+        let txs: Vec<codec.JsonValue> = []
+        if field(field(all, "result"), "transactions") is .Array(list) {
+            for t in list { txs.push(.Object([("transaction", field(t, "transaction")), ("meta", if txs.len() == 5 { .Null } else { field(t, "meta") }), ("version", field(t, "version"))])) }
+        }
+        let fields: Vec<(str, codec.JsonValue)> = []
+        for name in ["blockHeight", "blockTime", "blockhash", "parentSlot", "previousBlockhash"] { fields.push((name.clone(), field(field(all, "result"), name))) }
+        fields.push(("transactions", .Array(move txs)))
+        let b = block_of(blocks[2].slot, codec.json_to_str(.Object([("result", .Object(move fields))])))?
+        assert b.txs[5].did.is_empty() && !b.txs[4].did.is_empty()
+        let g = pack_group(GroupJob { seq: 0, part: 0, blocks: [move b], ends_part: true, is_own: true })
+        assert g.fault == "" && g.unknown == 1
+    }
+}
+
+test "a part is only fetched when it has passed, and a hole is counted" {
+    let first = 122_148 * PART_SLOTS
+    let end = first + PART_SLOTS
+    // Not there yet, or its end is not.
+    assert wanted_of(122_148, [], []) is .None
+    assert wanted_of(122_148, [first - 1, first, end - 1], []) is .None
+    let .Some((all, none)) = wanted_of(122_148, [first - 2, first - 1, first + 1, end - 1, end, end + 1], []) else { assert false; return }
+    assert none == 0 && all.len() == 2
+    assert all[0].slot == first + 1 && all[0].parent == .Some(first - 1)
+    assert all[1].slot == end - 1 && all[1].parent == .Some(first + 1)
+    // Nobody knows what stands before the first block behind a hole.
+    let .Some((some, missing)) = wanted_of(122_148, [first - 9, first + 5, first + 6, first + 20, end], [(first - 3, first + 4), (first + 8, first + 9)]) else { assert false; return }
+    assert missing == 7 && some.len() == 3
+    assert some[0].parent == .None && some[1].parent == .Some(first + 5) && some[2].parent == .None
+}
+
+priv linear struct TellerArg { server: http.HttpServer, slots: Vec<u64>, hole: (u64, u64), answers: Vec<(u64, Vec<u8>)> }
+
+priv fn teller_says(req: http.HttpRequest, slots: [u64], hole: (u64, u64), answers: [(u64, Vec<u8>)]) -> http.HttpResponse {
+    let read: Option<codec.JsonValue> = try codec.json_parse(req.body.view_of())
+    let asked = read ?? .Null
+    let params = field(asked, "params")
+    let at = (rpc_chain.json_at_cloned(params, 0) ?? .Null).as_u64() ?? 0
+    if word(asked, "method") == "getBlock" {
+        for a in answers { if a.0 == at { return http.HttpResponse.json(200u16, a.1.clone()) } }
+        return rpc_response(.Uint(1), .Err(rpc_chain.block_not_available_err(at)))
+    }
+    let to = (rpc_chain.json_at_cloned(params, 1) ?? .Null).as_u64() ?? 0
+    if at <= hole.1 && to >= hole.0 {
+        let data: codec.JsonValue = .Object([("firstMissingSlot", .Uint(std.num.max(at, hole.0))), ("lastMissingSlot", .Uint(std.num.min(to, hole.1)))])
+        return rpc_response(.Uint(1), .Err(rpc_chain.ChainRpcError.with_data(rpc_chain.ERR_BLOCK_NOT_AVAILABLE, "a hole", data)))
+    }
+    let list: Vec<codec.JsonValue> = []
+    for s in slots { if s >= at && s <= to { list.push(.Uint(s)) } }
+    rpc_response(.Uint(1), .Ok(.Array(move list)))
+}
+
+priv fn teller_entry(move arg: TellerArg) -> u64 needs { std.sys.Net } {
+    let TellerArg { server, slots, hole, answers } = move arg
+    let n: u64 = 0
+    let is_last = false
+    while !is_last {
+        let served: Option<u64> = try server.serve_once_net({ req =>
+            if req.path == "/stop" { is_last = true }
+            teller_says(req, slots.view_of(), hole, answers.view_of())
+        })
+        if served is .None { break }
+        n += 1
+    }
+    server.close()
+    n
+}
+
+test "a part of our own record is written from the database and tells the same as the database" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = "/tmp/blood_old_own_test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let blocks = test_blocks()?
+        let answers: Vec<(u64, Vec<u8>)> = []
+        for i in 0u64..3 { answers.push((blocks[i].slot, answer_of(blocks[i], if i == 0 { codec.Key.zero() } else { blocks[i - 1].blockhash }))) }
+        let first: u64 = 121_824 * PART_SLOTS
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, MAX_BODY)?
+        let port = server.port
+        let arg = TellerArg {
+            server: move server, slots: [first - 9, blocks[0].slot, blocks[1].slot, blocks[2].slot, first + PART_SLOTS + 3], hole: (first - 8, blocks[0].slot - 1), answers: answers.clone(),
+        }
+        let fault = "nobody answered"
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("teller"), stack_bytes: .None }, teller_entry) {
+            .Ok(thread) => {
+                let plan = KeepPlan { database: "http://127.0.0.1:$port", store: dir.clone(), from_part: 121_824, to_part: 121_825, workers: 2 }
+                fault = kept_faults(plan, answers.view_of())
+                let _ = try rpc_chain.HistoryOlderClient.from_url(plan.database).get_rest("/stop", "stop")
+                let _ = thread.join()
+            },
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                let TellerArg { server: s, slots: _, hole: _, answers: _ } = move back
+                s.close()
+            },
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert fault == ""
+    }
+}
+
+priv fn kept_faults(plan: KeepPlan, answers: [(u64, Vec<u8>)]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    // The second part has not passed: the database has nothing behind it.
+    let n: Option<u64> = try keep_parts(plan)
+    if n != .Some(1) { return "how many parts were written" }
+    let again: Option<u64> = try keep_parts(plan)
+    if again != .Some(0) { return "a part was written twice" }
+    let .Some(h) = read_part_head(part_path(plan.store, 121_824)) else { return "the part is not there" }
+    if h.own != 1 || h.txs != 42 || h.blocks != 3 || h.unknown != 0 || h.missing != answers[0].0 - 121_824 * PART_SLOTS { return "the part's head: ${h.line(0)}" }
+    let s = OldStore.open(plan.store)
+    let _ = s.refresh()
+    let fault = told_faults(s, answers)
+    s.close()
+    fault
+}
+
+priv fn told_faults(s: OldStore, answers: [(u64, Vec<u8>)]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let nobody = rpc_chain.HistoryOlderClient.disabled()
+    for i in 0u64..answers.len() {
+        let got = told(answer(s, nobody, post("getBlock", codec.json_to_str(block_question(answers[i].0)))))
+        let want: Option<codec.JsonValue> = try codec.json_parse(answers[i].1.view_of())
+        // The hash before the first block stands in no part.
+        if i > 0 && codec.json_to_str(field(got, "result")) != codec.json_to_str(field(want ?? .Null, "result")) { return "block ${answers[i].0}" }
+        for sig in s.signatures(answers[i].0) {
+            let rest = told(answer(s, nobody, get("/state/tx/${codec.sig_to_base58(sig)}", "")))
+            if !(field(rest, "source") is .Null) || number(rest, "slot") != answers[i].0 { return "who tells ${codec.sig_to_base58(sig)}" }
+        }
+    }
+    ""
+}

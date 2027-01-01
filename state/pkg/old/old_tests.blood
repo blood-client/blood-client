@@ -16,7 +16,7 @@ priv fn read_blocks(raw: [u8]) -> Vec<OldBlock> fails { OldError } {
 }
 
 priv fn did_of(t: OldTx) -> OldDid {
-    let packed = unpack_did(t.did.view_of()) ?? []
+    let packed = t.message() ?? []
     OldDid.read(packed.view_of())
 }
 

@@ -1,0 +1,47 @@
+namespace bank
+
+/// Every error the chain knows, in its bytes.
+priv fn all_errors() -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for code in 0u32..TX_ERRORS {
+        if code == 8 { continue }
+        let b = std.bytes.Bytes.with_capacity(16)
+        b.push_u32_le(code)
+        if code == 30 || code == 31 || code == 35 { b.push_byte(7u8) }
+        all.push(b.into_vec())
+    }
+    for code in 0u32..IX_ERRORS {
+        for place in [0u8, 3, 255] {
+            let b = std.bytes.Bytes.with_capacity(16)
+            b.push_u32_le(8u32)
+            b.push_byte(place)
+            b.push_u32_le(code)
+            if code == 25 { b.push_u32_le(if place == 0u8 { 0u32 } else if place == 3u8 { 6_001u32 } else { 0xffff_ffffu32 }) }
+            all.push(b.into_vec())
+        }
+    }
+    let old = std.bytes.Bytes.with_capacity(32)
+    old.push_u32_le(8u32)
+    old.push_byte(1u8)
+    old.push_u32_le(44u32)
+    old.push_u64_le(4)
+    old.push_bytes(b"a\"\\b")
+    all.push(old.into_vec())
+    all
+}
+
+test "every error comes back from its text to the same bytes" {
+    for raw in all_errors() {
+        let at: u64 = 0
+        let json = decode_transaction_error_json(raw.view_of(), mut at)?
+        assert transaction_error_bytes(json) == .Some(raw.clone())
+    }
+}
+
+test "what is no error of the chain gives no bytes" {
+    for text in ["", "null", "\"NoSuchError\"", "{\"InstructionError\":[256,\"InvalidArgument\"]}", "{\"InstructionError\":[1,\"NoSuchError\"]}", "{\"InstructionError\":[1]}",
+        "{\"InstructionError\":[1,{\"Custom\":4294967296}]}", "{\"InstructionError\":[1,{\"Custom\":1}],\"more\":1}", "{\"InstructionError\": [1,{\"Custom\":1}]}", "{\"DuplicateInstruction\":300}",
+        "{\"InsufficientFundsForRent\":{\"index\":1}}", "[1]", "7"] {
+        assert transaction_error_bytes(text) == .None
+    }
+}

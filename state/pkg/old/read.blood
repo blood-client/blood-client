@@ -160,7 +160,7 @@ priv fn write_groups(done: std.sync.Receiver<GroupDone>, plan: ReadPlan) needs {
 /// One line about a part, for the log.
 pub fn PartHead.line(h: PartHead, seconds: u64) -> str {
     let each = if h.txs == 0 { 0 } else { h.end / h.txs }
-    "part ${h.part}: slots ${h.first_slot} to ${h.last_slot}, ${h.blocks} blocks, ${h.txs} transactions, ${h.end / 1_000_000} MB, $each bytes each, ${h.keys} addresses, ${h.wrong} wrong signatures, ${h.unread} unread, ${h.votes} votes left out, ${h.whole} kept whole; after $seconds s"
+    "part ${h.part}: slots ${h.first_slot} to ${h.last_slot}, ${h.blocks} blocks, ${h.txs} transactions, ${h.end / 1_000_000} MB, $each bytes each, ${h.keys} addresses, ${h.wrong} wrong signatures, ${h.unread} unread, ${h.votes} votes left out, ${h.whole} kept whole, ${h.unknown} without an ending${if h.own == 0 { "" } else { ", ${h.missing} slots unknown" }}; after $seconds s"
 }
 
 pub fn read_part_head(path: str) -> Option<PartHead> needs { std.sys.Fs } {

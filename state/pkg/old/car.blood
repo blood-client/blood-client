@@ -23,6 +23,13 @@ pub struct OldTx {
     pub raw: Vec<u8>
     /// What it did: Solana's `TransactionStatusMeta` as protobuf, packed with zstd as the archive has it. Empty if nobody knows.
     pub did: Vec<u8>
+    /// `did` is not packed: it comes from our own record.
+    pub is_plain: bool = false
+}
+
+/// The protobuf message, empty if nobody knows what it did. `.None` if it does not open.
+pub fn OldTx.message(t: OldTx) -> Option<Vec<u8>> {
+    if t.is_plain { .Some(t.did.clone()) } else { unpack_did(t.did.view_of()) }
 }
 
 pub struct OldBlock {

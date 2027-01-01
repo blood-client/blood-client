@@ -4,6 +4,9 @@ namespace old
 /// One field of a protobuf message: its number, its value if it is one, and where its bytes stand.
 priv struct PbField { no: u64, wire: u8, value: u64, from: u64, to: u64 }
 
+/// An error that the chain's list does not have stands behind these four bytes as its text.
+priv const ERROR_AS_TEXT: u32 = 0xffff_ffff
+
 priv fn pb_varint(b: [u8], mut p: u64) -> Option<u64> {
     let n: u64 = 0
     let shift: u64 = 0
@@ -167,6 +170,86 @@ pub fn OldDid.read(b: [u8]) -> OldDid {
     d
 }
 
+priv fn pb_put_number(mut out: std.bytes.Bytes, no: u64, value: u64) {
+    push_varint(mut out, no << 3)
+    push_varint(mut out, value)
+}
+
+priv fn pb_put(mut out: std.bytes.Bytes, no: u64, b: [u8]) {
+    push_varint(mut out, (no << 3) | 2)
+    push_varint(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn pb_put_text(mut out: std.bytes.Bytes, no: u64, text: str) { if !text.is_empty() { pb_put(mut out, no, text) } }
+
+priv fn pb_put_numbers(mut out: std.bytes.Bytes, no: u64, list: [u64]) {
+    if list.is_empty() { return }
+    let all = std.bytes.Bytes.with_capacity(list.len() * 5)
+    for n in list { push_varint(mut all, n) }
+    pb_put(mut out, no, all.view_of())
+}
+
+priv fn pb_put_coins(mut out: std.bytes.Bytes, no: u64, coins: [OldCoin]) {
+    for c in coins {
+        let shown = std.bytes.Bytes.with_capacity(48)
+        pb_put_number(mut shown, 2, c.decimals)
+        pb_put_text(mut shown, 3, c.amount)
+        pb_put_text(mut shown, 4, c.shown)
+        let one = std.bytes.Bytes.with_capacity(200)
+        pb_put_number(mut one, 1, c.account)
+        pb_put_text(mut one, 2, c.mint)
+        pb_put(mut one, 3, shown.view_of())
+        pb_put_text(mut one, 4, c.owner)
+        pb_put_text(mut one, 5, c.program)
+        pb_put(mut out, no, one.view_of())
+    }
+}
+
+/// The message that `OldDid.read` reads.
+pub fn OldDid.write(d: OldDid) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2_048)
+    if !d.err.is_empty() {
+        let one = std.bytes.Bytes.with_capacity(d.err.len() + 4)
+        pb_put(mut one, 1, d.err.view_of())
+        pb_put(mut out, 1, one.view_of())
+    }
+    pb_put_number(mut out, 2, d.fee)
+    pb_put_numbers(mut out, 3, d.sol_before.view_of())
+    pb_put_numbers(mut out, 4, d.sol_after.view_of())
+    if d.calls is .Some(groups) {
+        for g in groups {
+            let all = std.bytes.Bytes.with_capacity(256)
+            pb_put_number(mut all, 1, g.0)
+            for c in g.1 {
+                let one = std.bytes.Bytes.with_capacity(c.data.len() + 64)
+                pb_put_number(mut one, 1, c.program)
+                pb_put(mut one, 2, c.accounts.view_of())
+                pb_put(mut one, 3, c.data.view_of())
+                if c.height is .Some(h) { pb_put_number(mut one, 4, h) }
+                pb_put(mut all, 2, one.view_of())
+            }
+            pb_put(mut out, 5, all.view_of())
+        }
+    } else { pb_put_number(mut out, 10, 1) }
+    if d.logs is .Some(lines) {
+        for line in lines { pb_put(mut out, 6, line) }
+    } else { pb_put_number(mut out, 11, 1) }
+    pb_put_coins(mut out, 7, d.coins_before.view_of())
+    pb_put_coins(mut out, 8, d.coins_after.view_of())
+    for k in d.loaded_writable { pb_put(mut out, 12, k.bytes) }
+    for k in d.loaded_readonly { pb_put(mut out, 13, k.bytes) }
+    if d.returned is .Some(r) {
+        let one = std.bytes.Bytes.with_capacity(r.1.len() + 40)
+        pb_put(mut one, 1, r.0.bytes)
+        pb_put(mut one, 2, r.1.view_of())
+        pb_put(mut out, 14, one.view_of())
+    }
+    if d.units is .Some(n) { pb_put_number(mut out, 16, n) }
+    if d.cost is .Some(n) { pb_put_number(mut out, 17, n) }
+    out.into_vec()
+}
+
 priv fn coins_json(coins: [OldCoin]) -> str {
     if coins.is_empty() { return "" }
     let arr: Vec<codec.JsonValue> = []
@@ -201,6 +284,8 @@ priv fn coins_json(coins: [OldCoin]) -> str {
 /// The error as Solana's RPC says it, or nothing if it worked. An error that this program does not know is told as such.
 pub fn OldDid.err_json(d: OldDid) -> Option<str> {
     if d.err.is_empty() { return .None }
+    let b = d.err.view_of()
+    if b.len() > 4 && std.bytes.load_u32_le(b, 0) == ERROR_AS_TEXT { return .Some(pb_text(b[4..])) }
     let p: u64 = 0
     let told: Option<str> = try bank.decode_transaction_error_json(d.err.view_of(), mut p)
     .Some(told ?? "\"Unknown\"")
