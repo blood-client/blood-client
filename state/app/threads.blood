@@ -6463,6 +6463,7 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
 priv linear struct CompactionWorkerArg {
     stop_flag: evloop.StopFlag
     history_free_gb: u64
+    kept: KeptSmall
     stores_lock: std.sync.Shared<std.sync.Mutex<DiskStores>>
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
     hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>
@@ -6477,6 +6478,7 @@ priv fn release_compaction_worker_arg(move arg: CompactionWorkerArg) {
     let CompactionWorkerArg {
         stop_flag,
         history_free_gb: _,
+        kept: _,
         stores_lock,
         hist_lock,
         hist_append_lock,
@@ -6523,10 +6525,11 @@ priv linear struct PendingIndexFold {
     pinned_views: Option<std.sync.Shared<StoreViews>>
 }
 
-priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let CompactionWorkerArg {
         stop_flag,
         history_free_gb,
+        kept,
         stores_lock,
         hist_lock,
         hist_append_lock,
@@ -6579,7 +6582,7 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
             ticks_since_evict = 0u64
             // Check free disk space and hardlinks 100% OFF `hist_lock`; persist `meta.bin` OFF
             // `hist_lock`; delete 25 GB volume directories 100% OFF ALL LOCKS!
-            let evicted = run_offlock_history_eviction(hist_lock, hist_append_lock, hist_write_lock)
+            let evicted = run_offlock_history_eviction(hist_lock, hist_append_lock, hist_write_lock, mut kept)
             if evicted {
                 let first_s = hist_lock.with_mutex { h => h.first_available_slot() }
                 let old_ref = chain_lock.with_mutex { mut cm =>
@@ -7787,13 +7790,24 @@ priv fn run_offlock_history_eviction(
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
     hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> bool needs { std.sys.Fs } {
+    mut kept: KeptSmall,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let .Some((dir, floor_bytes)) = hist_lock.with_mutex { h => h.evict_dir_and_floor() } else {
         return false
     }
     if !history.needs_eviction_offlock(dir, floor_bytes) {
         return false
     }
+    evict_one_offlock(hist_lock, hist_append_lock, hist_write_lock, mut kept)
+}
+
+/// Takes the oldest of what may go. Whether the disk needs it has been looked at before.
+priv fn evict_one_offlock(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    mut kept: KeptSmall,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let .Some(cand) = hist_lock.with_mutex { h => h.pick_evict_candidate() } else {
         // Whole volumes always drop first; only once no multi-volume full history remains
         // under disk pressure may already-dropped oldest summary rows give way.
@@ -7805,6 +7819,9 @@ priv fn run_offlock_history_eviction(
             }
         }
     }
+    // Whoever keeps all of it small is asked before any of it goes. Without a plain yes it stays.
+    let span = hist_lock.with_mutex { h => h.evict_span(cand) }
+    if !kept.allows(span) { return false }
     let checked = history.check_evict_hardlinks_offlock(move cand)
     let ready_cand = match move checked {
         .Proceed { cand: c } => move c,
@@ -8066,7 +8083,10 @@ pub fn run_multithreaded_server_with_older(
     let moved_hist = std.mem.replace(mut s.rpc_ctx.hist, history.HistoryStore.empty(""))
     moved_hist.set_cache_cap(320u64)
     moved_hist.set_summary_most_gb(cfg.summary_most_gb)
-    moved_hist.set_require_summary_before_drop(true)
+    // Where the whole of it is kept small, nobody needs its rows once more.
+    let keeps_all_small = !cfg.history_kept_url.is_empty()
+    moved_hist.set_require_summary_before_drop(!keeps_all_small)
+    moved_hist.set_whole_volumes_only(keeps_all_small)
     let moved_exact = std.mem.replace(mut s.rpc_ctx.exact, tap.ExactState.new(0u64, 0u64))
     let moved_bank = std.mem.replace(mut s.rpc_ctx.bank_state, bank.BankManifest.empty())
     let moved_sched = std.mem.replace(mut s.rpc_ctx.sched, leaders.LeaderScheduleCache.empty())
@@ -8326,6 +8346,7 @@ pub fn run_multithreaded_server_with_older(
     let compact_arg = CompactionWorkerArg {
         stop_flag: stop_flag.share(),
         history_free_gb: cfg.history_free_gb,
+        kept: KeptSmall.at(cfg.history_kept_url),
         stores_lock: stores_lock.share(),
         hist_lock: hist_lock.share(),
         hist_append_lock: hist_append_lock.share(),
@@ -8347,8 +8368,10 @@ pub fn run_multithreaded_server_with_older(
     if start_index_worker(stop_flag, hist_lock, hist_append_lock, hist_write_lock) is .Some(t) {
         worker_threads.push_linear(move t)
     }
-    if start_summary_worker(stop_flag, hist_lock, stores_cell) is .Some(t) {
-        worker_threads.push_linear(move t)
+    if !keeps_all_small {
+        if start_summary_worker(stop_flag, hist_lock, stores_cell) is .Some(t) {
+            worker_threads.push_linear(move t)
+        }
     }
     if start_supply_counter(cfg.state_dir, stores_cell, meta_cell, chain_lock, stop_flag) is .Some(t) {
         worker_threads.push_linear(move t)
@@ -8372,7 +8395,7 @@ pub fn run_multithreaded_server_with_older(
     if start_live_heal_worker_with_settlement(
         cfg,
         LiveHealOptions.from_config(cfg),
-        FullPickOptions.production(),
+        FullPickOptions.with_limit(cfg.full_pick_max_bps),
         layer_tx,
         .Some(settle_tx.share()),
         meta_cell,

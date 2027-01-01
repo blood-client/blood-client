@@ -1,0 +1,115 @@
+namespace state_app
+
+/// What the keeper of the small form says, one question after the other.
+priv fn kept_teller_entry(move server: http.HttpServer) -> u64 needs { std.sys.Net } {
+    let n: u64 = 0
+    let is_last = false
+    while !is_last {
+        let served: Option<u64> = try server.serve_once_net({ req =>
+            if req.path == "/stop" { is_last = true }
+            let body = if req.path != "/old/has" {
+                "{}"
+            } else if n == 0 {
+                "{\"from\":10,\"to\":19,\"has\":false}"
+            } else if n == 1 {
+                // A yes, but for other slots.
+                "{\"from\":10,\"to\":18,\"has\":true}"
+            } else if n == 2 {
+                "{\"from\":10,\"to\":19,\"has\":\"true\"}"
+            } else if n == 3 {
+                "not json"
+            } else if req.query == "from=10&to=19" {
+                "{\"from\":10,\"to\":19,\"has\":true}"
+            } else {
+                "{\"error\":\"another question\"}"
+            }
+            http.HttpResponse.json(if n == 4 { 500u16 } else { 200u16 }, std.bytes.of_str(body))
+        })
+        if served is .None { break }
+        n += 1
+    }
+    server.close()
+    n
+}
+
+/// Three volumes of ten slots with a block each.
+priv fn kept_store(dir: str) -> history.HistoryStore needs { std.sys.Fs } fails { history.HistoryError } {
+    let hist = history.HistoryStore.open_with_volume_slots(dir, 1u64, 10u64)?
+    hist.set_require_summary_before_drop(false)
+    hist.set_whole_volumes_only(true)
+    for i in 1u64..4 {
+        let slot = i * 10
+        let before = if i == 1 { 9u64 } else { slot - 10 }
+        let sig = sw_make_sig(slot, 0u32, 0x01u8)
+        let raw = sw_build_v0_transfer_tx(sig, sw_make_key(0x11, 1u64), sw_make_key(0x33, 3u64), sw_make_key(0x90, before), 888_000u64)
+        kept_put(mut hist, slot, before, sig, raw)?
+    }
+    hist
+}
+
+test "nothing is deleted before the small copy stands, and then the whole volume goes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("app-kept-small-")?
+        defer tmp.close_quiet()
+        let server = http.HttpServer.bind_tcp("127.0.0.1", 0, 4_096)?
+        let url = "http://127.0.0.1:${server.port}"
+        let hist_lock = std.sync.Shared.new_mutex(kept_store(tmp.path())?)
+        let append_lock = std.sync.Shared.new_mutex(0u64)
+        let write_lock = std.sync.Shared.new_mutex(0u64)
+        let fault = ""
+        match std.sys.Thread.spawn(move server, std.sys.Thread.Options { name: .Some("keeper"), stack_bytes: .None }, kept_teller_entry) {
+            .Ok(thread) => {
+                let kept = KeptSmall.at(url)
+                // Not yet, other slots, a word instead of a yes, no JSON, a server in trouble: each of them is a no.
+                for i in 0u64..5 {
+                    if evict_one_offlock(hist_lock, append_lock, write_lock, mut kept) { fault = "answer $i was taken for a yes" }
+                }
+                let still = hist_lock.with_mutex { h => h.volume_count() }
+                if fault == "" && still != 3 { fault = "$still volumes are left before anybody said yes" }
+                let went = evict_one_offlock(hist_lock, append_lock, write_lock, mut kept)
+                let (left, first) = hist_lock.with_mutex { h => (h.volume_count(), h.first_available_slot()) }
+                if fault == "" && (!went || left != 2 || first != 20) { fault = "after the yes: $went, $left volumes, the first slot is $first" }
+                let _ = try rpc_chain.HistoryOlderClient.from_url(url).get_rest_net("/stop", "stop")
+                let asked = thread.join()
+                if fault == "" && asked != 7 { fault = "it was asked ${asked - 1} times" }
+                // The keeper is away: the next volume stays, as long as it takes.
+                let gone = evict_one_offlock(hist_lock, append_lock, write_lock, mut kept)
+                let at_last = hist_lock.with_mutex { h => h.volume_count() }
+                if fault == "" && (gone || at_last != 2) { fault = "a volume went while nobody answered" }
+                // With nobody who keeps it small it goes as it always did.
+                let nobody = KeptSmall.at("")
+                let plain = evict_one_offlock(hist_lock, append_lock, write_lock, mut nobody)
+                if fault == "" && !plain { fault = "without a keeper nothing goes any more" }
+            },
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                back.close()
+                fault = "no thread"
+            },
+        }
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move append_lock)
+        std.sync.Shared.release_mutex(move write_lock)
+        if fault != "" { std.sys.Stdio.eprintln("KEPT: $fault") }
+        assert fault == ""
+    }
+}
+
+test "the address of the keeper comes from HISTORY_KEPT_URL" {
+    let none = ServerConfig.default_with_dir("/tmp/blood_kept_none")
+    assert none.history_kept_url == "" && !KeptSmall.at(none.history_kept_url).client.is_enabled()
+    assert KeptSmall.at("http://127.0.0.1:8191").client.is_enabled()
+}
+
+priv fn kept_put(mut h: history.HistoryStore, slot: u64, before: u64, sig: codec.Signature, raw: Vec<u8>) needs { std.sys.Fs } fails { history.HistoryError } {
+    h.put_block(history.StoredBlockRecord {
+        slot,
+        parent_slot: before,
+        blockhash: sw_make_key(0x90, slot),
+        parent_blockhash: sw_make_key(0x90, before),
+        block_time: .Some(1_798_700_000i64 + slot.to_i64()),
+        block_height: slot,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [history.StoredTxRecord { rank: 0u32, signature: sig, raw_tx: raw.clone(), has_memo: false }],
+    }, [(sw_make_key(0x11, 1u64), [0u32])])?
+}

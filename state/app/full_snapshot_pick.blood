@@ -88,6 +88,14 @@ pub fn FullPickOptions.production() -> FullPickOptions {
     }
 }
 
+/// The same with a limit of one's own, for a line that others need too. With 0 the grace never ends, so no snapshot is ever read.
+pub fn FullPickOptions.with_limit(bps: u64) -> FullPickOptions {
+    let o = FullPickOptions.production()
+    o.rate_limit_bps = std.num.min(bps, FULL_PICK_MAX_BPS)
+    if bps == 0u64 { o.spawn_grace_ms = std.u64.MAX }
+    o
+}
+
 /// Full snapshot archive advertised by a validator peer after `HEAD` redirect resolution.
 pub struct ProbedFullOffer {
     pub slot: u64

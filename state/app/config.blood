@@ -55,6 +55,10 @@ pub struct ServerConfig {
     /// The door of the full replay (`svm full-replay-live`): accounts as the chain's own bank hash proves them, block by block. Blank: none.
     pub replay_url: str = ""
     pub history_older_url: str
+    /// Who keeps all blocks small (`blood-old serve`). With it no volume goes from here before that one says it has the whole of it.
+    pub history_kept_url: str
+    /// How many bytes a second a validator's whole snapshot may take when accounts stay in doubt. 0: it is never read.
+    pub full_pick_max_bps: u64
     pub history_free_gb: u64
     pub summary_most_gb: u64
     pub worker_threads: u64
@@ -345,6 +349,8 @@ pub fn ServerConfig.default_with_dir(state_dir: str) -> ServerConfig {
         node_url: "",
         replay_url: "",
         history_older_url: "",
+        history_kept_url: "",
+        full_pick_max_bps: FULL_PICK_MAX_BPS,
         history_free_gb: DEFAULT_HISTORY_FREE_GB,
         summary_most_gb: DEFAULT_SUMMARY_MOST_GB,
         worker_threads: 0u64,
@@ -416,6 +422,8 @@ pub fn ServerConfig.duplicate(c: ServerConfig) -> ServerConfig {
         node_url: c.node_url.clone(),
         replay_url: c.replay_url.clone(),
         history_older_url: c.history_older_url.clone(),
+        history_kept_url: c.history_kept_url.clone(),
+        full_pick_max_bps: c.full_pick_max_bps,
         history_free_gb: c.history_free_gb,
         summary_most_gb: c.summary_most_gb,
         worker_threads: c.worker_threads,
@@ -521,6 +529,11 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
     let node_url = env_str_or("NODE_URL", DEFAULT_NODE_URL)
     let replay_url = env_str_or("REPLAY_URL", "")
     let history_older_url = match env_trimmed("HISTORY_OLDER_URL") {
+        .Some(u) => trim_trailing_slash_str(u),
+        .None => "",
+    }
+    let full_pick_max_bps = env_u64_range_or("FULL_PICK_MAX_BPS", 0u64, FULL_PICK_MAX_BPS, FULL_PICK_MAX_BPS)
+    let history_kept_url = match env_trimmed("HISTORY_KEPT_URL") {
         .Some(u) => trim_trailing_slash_str(u),
         .None => "",
     }
@@ -633,6 +646,8 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         node_url: move node_url,
         replay_url: move replay_url,
         history_older_url: move history_older_url,
+        history_kept_url: move history_kept_url,
+        full_pick_max_bps,
         history_free_gb,
         summary_most_gb,
         worker_threads,

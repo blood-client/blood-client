@@ -73,6 +73,8 @@ Three tests ask the system how much an ordinary user may still write, and fail w
 | `HISTORY_FREE_GB` | So much of the disk stays free. When there is less, the oldest full volume goes. 200 unless set |
 | `SUMMARY_MOST_GB` | Cap on compact transaction summary rows kept after full volumes drop. Oldest summary volumes drop when exceeded. 600 unless set |
 | `HISTORY_OLDER_URL` | Who is asked for blocks from before this one began: `blood-old serve`, or a second server of this kind |
+| `FULL_PICK_MAX_BPS` | How many bytes a second a validator's whole snapshot may take when accounts stay in doubt although the replay and the engine were asked. 64,000,000 unless set, 0 for never |
+| `HISTORY_KEPT_URL` | Who keeps every block in its small form (`blood-old serve`). With it nothing is lost when the disk is short: a volume goes only when that one says it has the whole of it, and no summaries are written. Without an answer everything stays |
 | `BLOOD_RPC_RATE_LIMIT_RPS` | Questions a second for one address. 500 unless set |
 | `BLOOD_PROOF_SIGNER_KEY_FILE` | The key that signs receipts for accounts |
 

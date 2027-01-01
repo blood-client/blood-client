@@ -226,3 +226,5 @@ A part has 4,000 slots, about 14 minutes, and lies in one file that never change
 Nothing is believed. Every signature is verified while a part is written, and each group is opened again: the bytes of every transaction and everything it did must be what went in. Whatever cannot be taken apart and put together again is kept whole. A file gets its name when it is complete, and its head has its own sum.
 
 A list runs from the database into the parts and ends where a part is missing: it never skips days without saying so.
+
+**Our own days** become parts too. `blood-old keep` asks the database for one block after the other, writes it, and tells it again out of what it has written: the two answers must be the same, word for word, otherwise the part is refused. A transaction needs 330 to 380 bytes there, with its signature and every list it stands in, and 1,280 in the database. So the database has only the last days in its fast form, and with `HISTORY_KEPT_URL` it deletes a volume only after asking `GET /old/has?from=<slot>&to=<slot>`, which says yes when every part of it stands there to its last byte.

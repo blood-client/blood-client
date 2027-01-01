@@ -1,0 +1,51 @@
+/// The lock on deleting. Everything that was ever recorded is kept, in the small form (`blood-old serve`, `HISTORY_KEPT_URL`). The large copy of a
+/// stretch may only go when the small one stands: this asks for it, and whatever is not a plain yes is a no.
+namespace state_app
+
+priv const KEPT_ASK_MS: u64 = 3_000
+/// So often the log says that something had to stay.
+priv const KEPT_TELL_NS: u64 = 600_000_000_000
+
+pub struct KeptSmall {
+    client: rpc_chain.HistoryOlderClient
+    told_at: u64
+}
+
+pub fn KeptSmall.at(url: str) -> KeptSmall {
+    KeptSmall { client: if url.is_empty() { rpc_chain.HistoryOlderClient.disabled() } else { rpc_chain.HistoryOlderClient.with_timeout_ms(url, KEPT_ASK_MS) }, told_at: 0 }
+}
+
+/// Why the slots from `from` to `to` have to stay, or nothing if all of them stand small.
+pub fn KeptSmall.objection(k: KeptSmall, from: u64, to: u64) -> Option<str> needs { std.sys.Net } {
+    match try k.client.get_rest_net("/old/has?from=$from&to=$to", "/old/has") {
+        .Err(e) => .Some(e.message()),
+        .Ok(r) => {
+            if r.status != 200u16 { return .Some("it answers ${r.status}") }
+            let read: Option<codec.JsonValue> = try codec.json_parse(r.body.view_of())
+            let all = read ?? .Null
+            // It has to be the answer to this question.
+            let is_ours = kept_field(all, "from") == .Uint(from) && kept_field(all, "to") == .Uint(to)
+            match kept_field(all, "has") {
+                .Bool(true) => if is_ours { .None } else { .Some("it answers for other slots") },
+                .Bool(false) => .Some("they do not stand there yet"),
+                _ => .Some("its answer is none"),
+            }
+        },
+    }
+}
+
+priv fn kept_field(v: codec.JsonValue, name: str) -> codec.JsonValue { rpc_chain.json_get_cloned(v, name) ?? .Null }
+
+/// Whether this stretch may go. Where nobody keeps it small, it is nobody's to forbid.
+pub fn KeptSmall.allows(mut k: KeptSmall, span: Option<(u64, u64)>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if !k.client.is_enabled() { return true }
+    let why: Option<str> = match span { .Some((from, to)) => k.objection(from, to), .None => .Some("nobody knows which slots these are") }
+    let .Some(reason) = why else { return true }
+    let now = std.sys.Clock.now()
+    if k.told_at == 0 || now - k.told_at >= KEPT_TELL_NS {
+        k.told_at = now
+        let (from, to) = span ?? (0u64, 0u64)
+        std.sys.Stdio.eprintln("the disk is short of room, and nothing is deleted: the slots $from to $to are not kept small. $reason")
+    }
+    false
+}

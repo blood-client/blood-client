@@ -141,6 +141,8 @@ pub struct HistoryStore {
     priv warning_log: Vec<str>
     priv summaries: SummaryStore
     priv require_summary_before_drop: bool = false
+    /// Somebody else keeps the whole of what goes from here. Then a volume never stays behind without what its transactions did.
+    priv whole_volumes_only: bool = false
 }
 
 // ============================================================================
@@ -4584,6 +4586,10 @@ pub fn HistoryStore.set_require_summary_before_drop(mut h: HistoryStore, require
     h.require_summary_before_drop = require
 }
 
+pub fn HistoryStore.set_whole_volumes_only(mut h: HistoryStore, only: bool) {
+    h.whole_volumes_only = only
+}
+
 pub fn HistoryStore.has_summary_for_volume(h: HistoryStore, vol_from: u64) -> bool {
     h.summaries.has_volume(vol_from)
 }
@@ -4871,7 +4877,7 @@ pub fn needs_eviction_offlock(dir: str, floor_bytes: u64) -> bool needs { std.sy
 
 /// Picks the next eviction candidate (old effects first, then oldest volume) purely in RAM.
 pub fn HistoryStore.pick_evict_candidate(h: HistoryStore) -> Option<EvictCandidate> {
-    if h.volumes.len() > WHOLE_EFFECT_VOLUMES {
+    if !h.whole_volumes_only && h.volumes.len() > WHOLE_EFFECT_VOLUMES {
         let limit_idx: u64 = h.volumes.len() - WHOLE_EFFECT_VOLUMES
         for vi in 0u64..limit_idx {
             let v = h.volumes[vi]
@@ -4906,6 +4912,18 @@ pub fn HistoryStore.pick_evict_candidate(h: HistoryStore) -> Option<EvictCandida
                 })
             }
         }
+    }
+    .None
+}
+
+/// The slots that go with a candidate: from the first one of its volume to the last one before the next volume.
+pub fn HistoryStore.evict_span(h: HistoryStore, cand: EvictCandidate) -> Option<(u64, u64)> {
+    let from = match cand {
+        .DropEffects { dir: _, vol_from, eff_path: _, bsei_paths: _ } => vol_from,
+        .DropVolume { dir: _, vol_from } => vol_from,
+    }
+    for vi in 1u64..h.volumes.len() {
+        if h.volumes[vi - 1].from == from && h.volumes[vi].from > from { return .Some((from, h.volumes[vi].from - 1)) }
     }
     .None
 }

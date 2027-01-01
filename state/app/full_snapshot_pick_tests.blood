@@ -1162,6 +1162,10 @@ test "full_pick: 64 MB/s default rate limit constant and real timed streaming pa
         assert prod.rate_limit_bps == FULL_PICK_MAX_BPS
         assert FULL_PICK_MAX_BPS <= 67_108_864u64
         assert FULL_PICK_MAX_BPS == 64_000_000u64
+        // A limit of one's own may only be lower, and with none at all it never begins.
+        assert FullPickOptions.with_limit(30_000_000u64).rate_limit_bps == 30_000_000u64 && FullPickOptions.with_limit(30_000_000u64).spawn_grace_ms == prod.spawn_grace_ms
+        assert FullPickOptions.with_limit(std.u64.MAX).rate_limit_bps == FULL_PICK_MAX_BPS
+        assert FullPickOptions.with_limit(0u64).spawn_grace_ms == std.u64.MAX
 
         // Pacer math: 64 MB transferred instantaneously schedules exact 1.0 s wait.
         let p = DownloadPacer.new(FULL_PICK_MAX_BPS, 1_000_000_000u64)

@@ -1091,6 +1091,38 @@ pub fn validate_and_describe_startup_env(
         notice: move older_notice,
     })
 
+    // HISTORY_KEPT_URL: a wrong one would mean that nothing is ever deleted, so it is refused here.
+    let raw_kept = raw_env_opt("HISTORY_KEPT_URL")
+    let asked_kept: str = match raw_kept { .Some(rk) => rk.clone(), .None => cfg.history_kept_url.clone() }
+    let eff_kept: str = ""
+    if !asked_kept.is_empty() {
+        eff_kept = validate_http_url("HISTORY_KEPT_URL", asked_kept)?
+        if rpc_chain.HistoryOlderClient.from_url(eff_kept).validate() is .Err(client_err) {
+            fail AppError.Config { msg: "invalid HISTORY_KEPT_URL: ${client_err}" }
+        }
+        if is_self_server_url(eff_kept, cfg.host, cfg.port) {
+            fail AppError.Config { msg: "invalid HISTORY_KEPT_URL: must not point to this server's own address (${cfg.host}:${cfg.port})" }
+        }
+    }
+    entries.push(StartupEnvEntry {
+        name: "HISTORY_KEPT_URL",
+        kind: .Active,
+        is_set: raw_kept is .Some(_),
+        effective: if eff_kept.is_empty() { "(unset)" } else { "${eff_kept}: no volume goes before it stands there, and no summaries are written" },
+        notice: "",
+    })
+
+    // FULL_PICK_MAX_BPS: how fast a validator's whole snapshot may come when accounts stay in doubt.
+    let raw_pick = raw_env_opt("FULL_PICK_MAX_BPS")
+    let eff_pick = match raw_pick { .Some(rp) => parse_strict_u64("FULL_PICK_MAX_BPS", rp, 0u64, FULL_PICK_MAX_BPS)?, .None => cfg.full_pick_max_bps }
+    entries.push(StartupEnvEntry {
+        name: "FULL_PICK_MAX_BPS",
+        kind: .Active,
+        is_set: raw_pick is .Some(_),
+        effective: if eff_pick == 0u64 { "0 (never read)" } else { "${eff_pick / 1_000_000u64} MB/s" },
+        notice: "",
+    })
+
     // 26. SUMMARY_MOST_GB (Active — caps total persistent summary-row bytes on disk, default 600 GiB)
     let raw_summary_gb = raw_env_opt("SUMMARY_MOST_GB")
     let eff_summary_gb = match raw_summary_gb {
