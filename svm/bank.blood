@@ -1584,7 +1584,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         if size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
         if refusal is .None {
             refusal = r.check_programs(t)
-            if refusal == .Some(NOT_A_PROGRAM) {
+            if refusal == .Some(PROGRAM_MISSING) || refusal == .Some(NOT_A_PROGRAM) {
                 for order in t.orders {
                     if r.held[order.program].key != NATIVE_LOADER && r.held[order.program].place == NO_PLACE {
                         r.doubt = true
@@ -1782,6 +1782,8 @@ fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
     for order in t.orders {
         let program: view Held = r.held[order.program]
         if program.key == NATIVE_LOADER { continue }
+        // An account without a lamport is none: the chain says that the program is missing, and not that it is no program.
+        if program.lamports == 0 { return .Some(PROGRAM_MISSING) }
         if !program.executable || program.owner != NATIVE_LOADER && !program.owner.loads() { return .Some(NOT_A_PROGRAM) }
     }
     .None

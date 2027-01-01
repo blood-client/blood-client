@@ -716,7 +716,7 @@ test "Bank.simulate reports sure == false with stale and missing keys, while all
     // Missing invoked program -> sure == false with program in missing.
     let missing_prog = who(77)
     let sim_prog = b.simulate(draft(who(1), [Step { program: missing_prog, accounts: [(who(1), true, true)], data: [1] }], who(99)), false)
-    assert !sim_prog.sure && sim_prog.refusal == .Some(NOT_A_PROGRAM)
+    assert !sim_prog.sure && sim_prog.refusal == .Some(PROGRAM_MISSING)
     assert holds(sim_prog.missing, missing_prog)
 
     // Read-only unknown guard account (e.g. jitodontfront) on a succeeding tx stays sure == true.
@@ -725,6 +725,28 @@ test "Bank.simulate reports sure == false with stale and missing keys, while all
     xfer.accounts.push((guard, false, false))
     let sim_guard = b.simulate(draft(who(1), [xfer], who(99)), false)
     assert sim_guard.sure && sim_guard.refusal is .None && sim_guard.missing.is_empty() && sim_guard.stale.is_empty()
+}
+
+/// A transaction of `who(1)` that calls `program`.
+priv fn calling(program: Key) -> Vec<u8> {
+    draft(who(1), [Step { program, accounts: [(who(1), true, true)], data: [1] }], who(99))
+}
+
+test "Bank.run tells a program that does not exist from an account that is no program" {
+    let b = small_bank()
+    // Known to be empty, like a mistyped address of the memo program: the engine is sure, and the fee is paid all the same.
+    let gone = who(78)
+    b.store.put_empty_at(gone, 100)
+    let sim_gone = b.simulate(calling(gone), false)
+    assert sim_gone.sure && sim_gone.refusal == .Some(PROGRAM_MISSING)
+    let before = b.store.balance(who(1))
+    let o = b.run(calling(gone))
+    assert o.refusal == .Some(PROGRAM_MISSING) && !o.doubt
+    assert b.store.balance(who(1)) < before
+
+    // A wallet is there, but it is no program.
+    let sim_wallet = b.simulate(calling(who(2)), false)
+    assert sim_wallet.sure && sim_wallet.refusal == .Some(NOT_A_PROGRAM)
 }
 
 test "Store provenance tracks guessed state, write-through put_at/put_empty_at, and prevents RICHES leaks" {
