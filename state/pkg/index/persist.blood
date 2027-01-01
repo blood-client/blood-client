@@ -1373,6 +1373,7 @@ pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { Inde
         }
         if active_seg < std.u64.MAX {
             cleanup_orphan_idx_logs(dir, active_seg + 1u64)
+            cleanup_unfinished_shards(dir)
             cleanup_orphan_idx_ologs(dir, active_seg + 1u64)
         }
 

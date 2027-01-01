@@ -159,6 +159,12 @@ test "a stop breaks the reading of the owners off and leaves nothing behind" {
         commit_accounts_base(mut store, 300u64, [(ot_account(0u64), ot_made(0u64, ot_owner(0u64), 3u64))])?
         assert (try fold.write_with_owners(store.view(), idx.snapshot_view(), { => true })) is .Err(_)
         assert !idx.has_mint_owners_for_shard(OT_SHARD)
+        // A program that was ended in the middle of it leaves half a file. The next one puts it away.
+        let half = std.path.join(idx_dir, ".${index_shard_filename(INDEX_FAMILY_MINT, OT_SHARD, 2u64)}.blood-tmp-77-1")
+        std.sys.Fs.write_atomic(half, std.bytes.of_str("half").view_of())?
+        assert ot_leftovers(idx_dir)? == 1u64
+        let next = IndexStore.open(idx_dir)?
+        assert ot_leftovers(idx_dir)? == 0u64 && next.mint_shard_needing_owners_from(0u64) == .Some(OT_SHARD)
     }
 }
 

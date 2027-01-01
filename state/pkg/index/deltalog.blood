@@ -283,6 +283,16 @@ pub fn truncate_stale_idx_log_tail_if_needed(
     }
 }
 
+/// Removes what folds had written when the program was ended. Such a file gets its name only when it is whole, and nobody goes on with half of one.
+pub fn cleanup_unfinished_shards(dir: str) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for ent in entries {
+        if ent.name.starts_with(".idx_f") && ent.name.contains(".blood-tmp-") {
+            let _ = try { std.sys.Fs.remove(std.path.join(dir, ent.name))? } catch { _ => {} }
+        }
+    }
+}
+
 /// Removes orphan `idx_log_<seg>.bin` files with `seg >= min_orphan_seg` left by interrupted rotations.
 pub fn cleanup_orphan_idx_logs(dir: str, min_orphan_seg: u64) needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = try {
