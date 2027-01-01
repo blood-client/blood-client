@@ -59,6 +59,8 @@ pub struct ServerConfig {
     pub history_kept_url: str
     /// How many bytes a second a validator's whole snapshot may take when accounts stay in doubt. 0: it is never read.
     pub full_pick_max_bps: u64
+    /// Whether a mint shard without its owners looks them up account by account while it is folded.
+    pub mint_owner_backfill: bool
     pub history_free_gb: u64
     pub summary_most_gb: u64
     pub worker_threads: u64
@@ -351,6 +353,7 @@ pub fn ServerConfig.default_with_dir(state_dir: str) -> ServerConfig {
         history_older_url: "",
         history_kept_url: "",
         full_pick_max_bps: FULL_PICK_MAX_BPS,
+        mint_owner_backfill: true,
         history_free_gb: DEFAULT_HISTORY_FREE_GB,
         summary_most_gb: DEFAULT_SUMMARY_MOST_GB,
         worker_threads: 0u64,
@@ -424,6 +427,7 @@ pub fn ServerConfig.duplicate(c: ServerConfig) -> ServerConfig {
         history_older_url: c.history_older_url.clone(),
         history_kept_url: c.history_kept_url.clone(),
         full_pick_max_bps: c.full_pick_max_bps,
+        mint_owner_backfill: c.mint_owner_backfill,
         history_free_gb: c.history_free_gb,
         summary_most_gb: c.summary_most_gb,
         worker_threads: c.worker_threads,
@@ -533,6 +537,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         .None => "",
     }
     let full_pick_max_bps = env_u64_range_or("FULL_PICK_MAX_BPS", 0u64, FULL_PICK_MAX_BPS, FULL_PICK_MAX_BPS)
+    let mint_owner_backfill = env_u64_range_or("MINT_OWNER_BACKFILL", 0u64, 1u64, 1u64) == 1u64
     let history_kept_url = match env_trimmed("HISTORY_KEPT_URL") {
         .Some(u) => trim_trailing_slash_str(u),
         .None => "",
@@ -648,6 +653,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         history_older_url: move history_older_url,
         history_kept_url: move history_kept_url,
         full_pick_max_bps,
+        mint_owner_backfill,
         history_free_gb,
         summary_most_gb,
         worker_threads,

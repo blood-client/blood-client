@@ -6490,6 +6490,7 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
 priv linear struct CompactionWorkerArg {
     stop_flag: evloop.StopFlag
     history_free_gb: u64
+    mint_owner_backfill: bool
     kept: KeptSmall
     stores_lock: std.sync.Shared<std.sync.Mutex<DiskStores>>
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
@@ -6505,6 +6506,7 @@ priv fn release_compaction_worker_arg(move arg: CompactionWorkerArg) {
     let CompactionWorkerArg {
         stop_flag,
         history_free_gb: _,
+        mint_owner_backfill: _,
         kept: _,
         stores_lock,
         hist_lock,
@@ -6556,6 +6558,7 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
     let CompactionWorkerArg {
         stop_flag,
         history_free_gb,
+        mint_owner_backfill,
         kept,
         stores_lock,
         hist_lock,
@@ -6670,7 +6673,7 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                             ds.publish_store_views_with_retired(stores_cell, move retired_logs)
                         }
                     }
-                    if mint_backfill_wait_ticks == 0u64 {
+                    if mint_owner_backfill && mint_backfill_wait_ticks == 0u64 {
                         if ds.idx.mint_shard_needing_owners_from(next_mint_backfill_shard) is .Some(msh) {
                             let idx_slot = ds.idx.slot
                             let probe_sv = stores_cell.load()
@@ -6696,7 +6699,7 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                 }
                 match move chosen {
                     .Some(f) => {
-                        let pv: Option<std.sync.Shared<StoreViews>> = if f.needs_owner_backfill() {
+                        let pv: Option<std.sync.Shared<StoreViews>> = if mint_owner_backfill && f.needs_owner_backfill() {
                             .Some(stores_cell.load())
                         } else {
                             .None
@@ -8372,6 +8375,7 @@ pub fn run_multithreaded_server_with_older(
     let compact_arg = CompactionWorkerArg {
         stop_flag: stop_flag.share(),
         history_free_gb: cfg.history_free_gb,
+        mint_owner_backfill: cfg.mint_owner_backfill,
         kept: KeptSmall.at(cfg.history_kept_url),
         stores_lock: stores_lock.share(),
         hist_lock: hist_lock.share(),
