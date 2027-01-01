@@ -1,0 +1,149 @@
+// The days before our own first block may stand on another machine, in the same form and behind the same program. Whoever asks us does not notice: a
+// transaction that is not here is looked for there, and a list goes on there where ours ends.
+namespace old
+
+/// Whoever asks us waits two seconds, and the database beside us may still have to be asked.
+priv const OLDER_MS: u64 = 1_500
+priv const LOOK_THERE_EVERY_NS: u64 = 30_000_000_000
+/// A look may not keep those waiting who ask for something else.
+priv const LOOK_THERE_MS: u64 = 400
+
+pub struct Older {
+    priv client: rpc_chain.HistoryOlderClient
+    priv quick: rpc_chain.HistoryOlderClient
+    priv looked: u64
+    /// Its first block.
+    priv first: u64
+    /// Whether it has the slots right before our first part. Only then a list may go on there, otherwise it would have a hole that nobody sees.
+    pub joins: bool
+}
+
+pub fn Older.nobody() -> Older { Older.at("") }
+
+pub fn Older.at(address: str) -> Older {
+    Older {
+        client: rpc_chain.HistoryOlderClient.with_timeout_ms(address, OLDER_MS), quick: rpc_chain.HistoryOlderClient.with_timeout_ms(address, LOOK_THERE_MS),
+        looked: 0, first: 0, joins: false,
+    }
+}
+
+/// Asks from time to time how far it goes.
+pub fn Older.look(mut o: Older, s: OldStore, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !o.client.is_enabled() || (o.looked != 0 && now - o.looked < LOOK_THERE_EVERY_NS) { return }
+    o.looked = now
+    o.joins = false
+    let .Some(span) = s.span() else { return }
+    // Parts are whole: it has to have the one before our first.
+    let part = span.0 / PART_SLOTS
+    if part == 0 { return }
+    let last = part * PART_SLOTS - 1
+    let got: Option<http.HttpResponse> = try o.quick.get_rest("/old/has?from=$last&to=$last", "/old/has")
+    let .Some(r) = got else { return }
+    let read: Option<codec.JsonValue> = try codec.json_parse(r.body.view_of())
+    if r.status != 200u16 || field(read ?? .Null, "has").as_bool() != .Some(true) { return }
+    let told: Option<rpc_chain.ChainRpcOutcome> = try o.quick.call_jsonrpc("getFirstAvailableBlock", .Array([]))
+    let .Some(out) = told else { return }
+    let .Some(first) = out.result.as_u64() else { return }
+    o.first = first
+    o.joins = first < span.0
+}
+
+/// The first block that can be asked for, here or there.
+pub fn Older.first_slot(o: Older, ours: u64) -> u64 { if o.joins { std.num.min(o.first, ours) } else { ours } }
+
+/// What it answers, if it has something to say. While it is away nothing is said for it: then it is as if it were not there.
+pub fn Older.tells(o: Older, method: str, params: codec.JsonValue) -> Option<codec.JsonValue> needs { std.sys.Net, std.sys.Poll } {
+    if !o.client.is_enabled() { return .None }
+    let got: Option<rpc_chain.ChainRpcOutcome> = try o.client.call_jsonrpc(method, params)
+    match move got {
+        .Some(out) => if out.result is .Null { .None } else { .Some(move out.result) },
+        .None => .None,
+    }
+}
+
+/// What it says about a slot from before our first one, an error too. `.None`: the slot is not its business.
+pub fn Older.tells_of_slot(o: Older, s: OldStore, slot: u64, method: str, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(span) = s.span() else { return .None }
+    if !o.client.is_enabled() || slot >= span.0 { return .None }
+    match try o.client.call_jsonrpc(method, params) { .Ok(out) => .Some(.Ok(move out.result)), .Err(e) => .Some(.Err(move e)) }
+}
+
+/// A transaction that is not ours. `.None`: the older server does not have it either. If that server cannot be asked and nobody beside us knows the
+/// transaction, the question stays open: nobody may hear then that it does not exist.
+pub fn Older.finds(o: Older, beside: rpc_chain.HistoryOlderClient, method: str, params: codec.JsonValue) -> Option<Result<codec.JsonValue, rpc_chain.ChainRpcError>> needs { std.sys.Net, std.sys.Poll } {
+    if !o.client.is_enabled() { return .None }
+    match try o.client.call_jsonrpc(method, params) {
+        .Ok(out) => if out.result is .Null { .None } else { .Some(.Ok(move out.result)) },
+        .Err(e) => {
+            if beside.is_enabled() {
+                let got: Option<rpc_chain.ChainRpcOutcome> = try beside.call_jsonrpc(method, params)
+                if got is .Some(out) && !(out.result is .Null) { return .Some(.Ok(rpc_chain.json_clone(out.result))) }
+            }
+            .Some(.Err(move e))
+        },
+    }
+}
+
+/// What it says over the other door, whatever that is. Its silence is an error too.
+pub fn Older.says(o: Older, path: str, query: str) -> http.HttpResponse needs { std.sys.Net, std.sys.Poll } {
+    match try o.client.get_rest(if query.is_empty() { path } else { "$path?$query" }, path) {
+        .Ok(r) => http.HttpResponse.json(r.status, r.body),
+        .Err(e) => refusal(e.http_status(), e.message()),
+    }
+}
+
+/// As `lines`, over the other door, or the answer that has to be given instead.
+pub fn Older.lines_rest(o: Older, path: str, before: Option<codec.Signature>, until: Option<codec.Signature>, most: u64) -> Result<Vec<codec.JsonValue>, http.HttpResponse> needs { std.sys.Net, std.sys.Poll } {
+    let query = "limit=$most"
+    if before is .Some(x) { query = "$query&before=${codec.sig_to_base58(x)}" }
+    if until is .Some(x) { query = "$query&until=${codec.sig_to_base58(x)}" }
+    let r = o.says(path, query)
+    if r.status != 200u16 { return .Err(move r) }
+    let read: Option<codec.JsonValue> = try codec.json_parse(r.body.view_of())
+    let out: Vec<codec.JsonValue> = []
+    if field(read ?? .Null, "signatures") is .Array(rows) { for x in rows { out.push(rpc_chain.json_clone(x)) } }
+    .Ok(move out)
+}
+
+/// As `finds`, over the other door.
+pub fn Older.finds_rest(o: Older, beside: rpc_chain.HistoryOlderClient, path: str, query: str) -> Option<http.HttpResponse> needs { std.sys.Net, std.sys.Poll } {
+    if !o.client.is_enabled() { return .None }
+    let r = o.says(path, query)
+    if r.status == 200u16 { return .Some(move r) }
+    if r.status == 404u16 { return .None }
+    if beside.is_enabled() {
+        let got: Option<http.HttpResponse> = try beside.get_rest(if query.is_empty() { path } else { "$path?$query" }, path)
+        if got is .Some(x) && x.status == 200u16 { return .Some(http.HttpResponse.json(200u16, x.body)) }
+    }
+    .Some(move r)
+}
+
+pub fn Older.is_there(o: Older) -> bool { o.client.is_enabled() }
+
+/// What it shows over the other door, if it has something.
+pub fn Older.shows(o: Older, path: str, query: str) -> Option<http.HttpResponse> needs { std.sys.Net, std.sys.Poll } {
+    if !o.client.is_enabled() { return .None }
+    let got: Option<http.HttpResponse> = try o.client.get_rest(if query.is_empty() { path } else { "$path?$query" }, path)
+    match move got { .Some(r) => if r.status == 200u16 { .Some(http.HttpResponse.json(200u16, r.body)) } else { .None }, .None => .None }
+}
+
+/// Puts the slots from before our first one into `out`.
+pub fn Older.slots(o: Older, method: str, start: u64, end: u64, most: u64, settings: codec.JsonValue, ours: u64, mut out: Vec<codec.JsonValue>) needs { std.sys.Net, std.sys.Poll } fails { rpc_chain.ChainRpcError } {
+    if !o.joins || start >= ours { return }
+    let second = if method == "getBlocks" { std.num.min(end, ours - 1) } else { most }
+    let got = o.client.call_jsonrpc(method, .Array([.Uint(start), .Uint(second), rpc_chain.json_clone(settings)]))?
+    if got.result is .Array(rows) {
+        for x in rows { if (x.as_u64() ?? ours) < ours && out.len() < most { out.push(rpc_chain.json_clone(x)) } }
+    }
+}
+
+/// The lines of an address that come behind ours: all it has, or those behind `before`, which only it knows then.
+pub fn Older.lines(o: Older, address: str, before: Option<codec.Signature>, until: Option<codec.Signature>, most: u64) -> Vec<codec.JsonValue> needs { std.sys.Net, std.sys.Poll } fails { rpc_chain.ChainRpcError } {
+    let form: Vec<(str, codec.JsonValue)> = [("limit", .Uint(most))]
+    if before is .Some(x) { form.push(("before", .Str(codec.sig_to_base58(x)))) }
+    if until is .Some(x) { form.push(("until", .Str(codec.sig_to_base58(x)))) }
+    let got = o.client.call_jsonrpc("getSignaturesForAddress", .Array([.Str(address.clone()), .Object(move form)]))?
+    let out: Vec<codec.JsonValue> = []
+    if got.result is .Array(rows) { for r in rows { out.push(rpc_chain.json_clone(r)) } }
+    out
+}

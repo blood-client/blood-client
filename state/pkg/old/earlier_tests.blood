@@ -1,0 +1,184 @@
+// The days before ours stand with another server here. Whatever is asked, the answer has to be the one that a single store with all parts gives.
+namespace old
+
+priv linear struct Before { server: http.HttpServer, dir: str }
+
+priv fn before_entry(move arg: Before) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let Before { server, dir } = move arg
+    let s = OldStore.open(dir)
+    let _ = s.refresh()
+    let nobody = rpc_chain.HistoryOlderClient.disabled()
+    let n: u64 = 0
+    let is_last = false
+    while !is_last {
+        let served: Option<u64> = try server.serve_once_net({ req =>
+            if req.path == "/stop" { is_last = true }
+            answer(s, nobody, req)
+        })
+        if served is .None { break }
+        n += 1
+    }
+    s.close()
+    server.close()
+    n
+}
+
+/// Everything that somebody can ask about these blocks.
+priv fn all_questions(list: [Seen]) -> Vec<http.HttpRequest> {
+    let asks: Vec<http.HttpRequest> = [post("getFirstAvailableBlock", "[]"), post("minimumLedgerSlot", "[]"), get("/state/tx/${newer(9u8)}", "")]
+    let keys: Vec<codec.Key> = []
+    for x in list {
+        let sig = codec.sig_to_base58(x.sig)
+        asks.push(post("getTransaction", "[\"$sig\",{\"maxSupportedTransactionVersion\":1}]"))
+        asks.push(post("getTransaction", "[\"$sig\",{\"maxSupportedTransactionVersion\":1,\"encoding\":\"base64\"}]"))
+        asks.push(post("getSignatureStatuses", "[[\"$sig\",\"${newer(2u8)}\",\"${newer(9u8)}\"],{\"searchTransactionHistory\":true}]"))
+        asks.push(get("/state/tx/$sig", ""))
+        for k in x.keys { if !keys.contains(k) { keys.push(k) } }
+    }
+    let both = "[[\"${codec.sig_to_base58(list[0].sig)}\",\"${codec.sig_to_base58(list[list.len() - 1].sig)}\"],{\"searchTransactionHistory\":true}]"
+    asks.push(post("getSignatureStatuses", both))
+    for slot in [487_298_563u64, 487_298_564, 487_298_565, 487_299_999, 487_300_000, 487_302_564, 487_302_565, 487_302_566, 487_303_000] {
+        asks.push(post("getBlock", "[$slot,{\"maxSupportedTransactionVersion\":1,\"rewards\":false}]"))
+        asks.push(post("getBlockTime", "[$slot]"))
+        asks.push(get("/state/block/$slot", ""))
+    }
+    for range in [(487_298_000u64, 487_302_566u64), (487_298_564, 487_298_564), (487_298_000, 487_299_000), (487_298_000, 487_400_002), (487_298_565, 487_302_565), (487_302_000, 487_302_565)] {
+        asks.push(post("getBlocks", "[${range.0},${range.1}]"))
+    }
+    for most in 1u64..7u64 {
+        asks.push(post("getBlocksWithLimit", "[487298000,$most]"))
+        asks.push(post("getBlocksWithLimit", "[487298565,$most]"))
+    }
+    for i in 0u64..keys.len() {
+        let k = codec.key_to_base58(keys[i])
+        for most in [1u64, 2, 3, 5, 1_000] {
+            asks.push(post("getSignaturesForAddress", "[\"$k\",{\"limit\":$most}]"))
+            asks.push(get("/state/signatures/$k", "limit=$most"))
+        }
+    }
+    // The busiest address with every beginning and every end.
+    let k = codec.Key.zero()
+    let own: Vec<str> = [newer(3u8), newer(1u8)]
+    let i = list.len()
+    while i > 0 { i -= 1; if names(list[i], k) { own.push(codec.sig_to_base58(list[i].sig)) } }
+    let address = codec.key_to_base58(k)
+    for a in own {
+        for most in [1u64, 4, 1_000] {
+            asks.push(post("getSignaturesForAddress", "[\"$address\",{\"limit\":$most,\"before\":\"$a\"}]"))
+            asks.push(post("getSignaturesForAddress", "[\"$address\",{\"limit\":$most,\"until\":\"$a\"}]"))
+            asks.push(get("/state/signatures/$address", "limit=$most&before=$a"))
+            asks.push(get("/state/signatures/$address", "limit=$most&until=$a"))
+        }
+        for b in own { asks.push(post("getSignaturesForAddress", "[\"$address\",{\"before\":\"$a\",\"until\":\"$b\"}]")) }
+    }
+    asks
+}
+
+/// An answer in a few words: a list as the places of its transactions in the chain.
+priv fn told_shortly(r: http.HttpResponse, list: [Seen]) -> str {
+    let rows = signatures_in(result(r))
+    if rows.is_empty() { rows = signatures_in(field(told(r), "signatures")) }
+    if rows.is_empty() { return "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}" }
+    let out = "${r.status}:"
+    for x in rows {
+        let at = "new"
+        for i in 0u64..list.len() { if codec.sig_to_base58(list[i].sig) == x { at = "$i" } }
+        out = "$out $at"
+    }
+    out
+}
+
+/// A question without the part that is the same in all of them, its transactions as their places in the chain.
+priv fn asked_shortly(req: http.HttpRequest, list: [Seen]) -> str {
+    let out = "${req.path} ${req.query} ${std.text.from_utf8_lossy(req.body.view_of())}".replace("{\"jsonrpc\":\"2.0\",\"id\":\"q\",", "")
+    for i in 0u64..list.len() { out = out.replace(codec.sig_to_base58(list[i].sig), "#$i") }
+    out
+}
+
+priv fn split_faults(whole: OldStore, ours: OldStore, other: rpc_chain.HistoryOlderClient, older: Older, list: [Seen]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if !older.joins { return "the older one does not join" }
+    let n: u64 = 0
+    for req in all_questions(list) {
+        let want = answer(whole, other, req)
+        let got = answer_with(ours, other, older, req)
+        if want.status != got.status || want.body != got.body {
+            return "got ${told_shortly(got, list)} want ${told_shortly(want, list)} for ${asked_shortly(req, list)}"
+        }
+        n += 1
+    }
+    if n < 400 { return "only $n questions" }
+    ""
+}
+
+/// The older server is away: what it has is not there then, and a list does not end as if that were all.
+priv fn away_then(ours: OldStore, other: rpc_chain.HistoryOlderClient, mut older: Older, list: [Seen]) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let k = codec.key_to_base58(codec.Key.zero())
+    if error_of(answer_with(ours, other, older, post("getSignaturesForAddress", "[\"$k\"]"))) == 0 { return "a list ended too early" }
+    if error_of(answer_with(ours, other, older, post("getBlockTime", "[487298564]"))) == 0 { return "a time without its block" }
+    if answer_with(ours, other, older, get("/state/signatures/$k", "")).status < 500u16 { return "a list ended too early at the other door" }
+    if answer_with(ours, other, older, get("/state/block/487298564", "")).status < 500u16 { return "a block does not exist" }
+    // Nobody beside us either, or somebody who does not know it: then it is not said that the transaction does not exist.
+    let (sig, nobody) = (codec.sig_to_base58(list[0].sig), rpc_chain.HistoryOlderClient.disabled())
+    if error_of(answer_with(ours, nobody, older, post("getTransaction", "[\"$sig\"]"))) == 0 { return "a transaction does not exist" }
+    if answer_with(ours, nobody, older, get("/state/tx/$sig", "")).status < 500u16 { return "a transaction does not exist at the other door" }
+    if answer_with(ours, other, older, get("/state/tx/$sig", "")).status < 500u16 { return "the one beside us decides alone" }
+    if error_of(answer_with(ours, other, older, post("getTransaction", "[\"$sig\"]"))) != 0 { return "the one beside us knows it" }
+    older.look(ours, 31_000_000_001)
+    if older.joins { return "it still joins" }
+    let first: u64 = match ours.span() { .Some(x) => x.0, .None => 0 }
+    if result(answer_with(ours, other, older, post("getFirstAvailableBlock", "[]"))).as_u64() != .Some(first) { return "the first block" }
+    if signatures_in(result(answer_with(ours, other, older, post("getSignaturesForAddress", "[\"$k\"]")))).is_empty() { return "nothing at all" }
+    ""
+}
+
+test "the days before ours stand with another server, and nobody notices" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (all, now, then) = ("/tmp/blood_old_whole_test", "/tmp/blood_old_ours_test", "/tmp/blood_old_before_test")
+        let list = test_store(all)?
+        let _ = test_store(now)?
+        let _ = test_store(then)?
+        std.sys.Fs.remove(part_path(now, 121_824))?
+        std.sys.Fs.remove(part_path(then, 121_825))?
+        let newest = http.HttpServer.bind_tcp("127.0.0.1", 0, MAX_BODY)?
+        let port = newest.port
+        let fault = "no server"
+        let gone = "no server"
+        match std.sys.Thread.spawn(move newest, std.sys.Thread.Options { name: .Some("stand-in"), stack_bytes: .None }, stand_in_entry) {
+            .Ok(thread) => {
+                let other = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$port", 3_000)
+                match try http.HttpServer.bind_tcp("127.0.0.1", 0, MAX_BODY) {
+                    .Ok(server) => {
+                        let there = server.port
+                        match std.sys.Thread.spawn(Before { server: move server, dir: then.clone() }, std.sys.Thread.Options { name: .Some("before"), stack_bytes: .None }, before_entry) {
+                            .Ok(second) => {
+                                let whole = OldStore.open(all)
+                                let _ = whole.refresh()
+                                let ours = OldStore.open(now)
+                                let _ = ours.refresh()
+                                let older = Older.at("http://127.0.0.1:$there")
+                                older.look(ours, 1)
+                                fault = split_faults(whole, ours, other, older, list.view_of())
+                                let _ = older.shows("/stop", "")
+                                let _ = second.join()
+                                gone = away_then(ours, other, mut older, list.view_of())
+                                whole.close()
+                                ours.close()
+                            },
+                            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                                let Before { server: unused, dir: _ } = move back
+                                unused.close()
+                            },
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                let _ = try other.get_rest("/stop", "stop")
+                let _ = thread.join()
+            },
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => back.close(),
+        }
+        for dir in [all, now, then] { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert fault == ""
+        assert gone == ""
+    }
+}
