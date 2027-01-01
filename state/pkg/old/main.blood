@@ -158,6 +158,12 @@ pub fn main() -> u8 {
                 .Err(e) => { std.sys.Stdio.eprintln("epoch $epoch: ${e.message()}"); 1u8 },
             }
         }
+        if a.len() > 1 && a[0] == "find" {
+            return match write_finders(a[1]) {
+                .Ok(_) => 0u8,
+                .Err(e) => { std.sys.Stdio.eprintln(e.message()); 1u8 },
+            }
+        }
         if a.len() > 3 && a[0] == "try" {
             return match try try_keep(a[1], arg_u64(a, 2, 0), arg_u64(a, 3, 8)) {
                 .Ok(_) => 0u8,
@@ -172,6 +178,7 @@ pub fn main() -> u8 {
             }
         }
         std.sys.Stdio.eprintln("blood-old keep <address of the database> <parts> <first part> <last part> [<workers>]")
+        std.sys.Stdio.eprintln("blood-old find <parts>")
         std.sys.Stdio.eprintln("blood-old try <address of the database> <first slot> <slots>")
         std.sys.Stdio.eprintln("blood-old read <pieces> <parts> <epoch> <workers> [keep|give] [<from piece>] [<so many pieces>]")
         std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>] [<parts that wait>]")

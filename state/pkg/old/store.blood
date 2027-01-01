@@ -11,7 +11,7 @@ pub linear struct OpenPart { head: PartHead, map: std.ReadMap }
 
 /// All parts of a folder, the oldest first. Each thread has its own. `aside` is a folder with parts that wait until the ones before them are here:
 /// they are not told from, but they are there.
-pub linear struct OldStore { dir: str, aside: str, parts: Vec<OpenPart> }
+pub linear struct OldStore { dir: str, aside: str, parts: Vec<OpenPart>, finders: Vec<OpenFinder> }
 
 /// Where a transaction stands: the place of its part in the store, and its number in there.
 @derive(Copy)
@@ -33,11 +33,48 @@ pub struct BlockSeen {
 
 pub fn OldStore.open(dir: str) -> OldStore { OldStore.open_with(dir, "") }
 
-pub fn OldStore.open_with(dir: str, aside: str) -> OldStore { OldStore { dir: dir.clone(), aside: aside.clone(), parts: Vec.new_linear<OpenPart>() } }
+pub fn OldStore.open_with(dir: str, aside: str) -> OldStore {
+    OldStore { dir: dir.clone(), aside: aside.clone(), parts: Vec.new_linear<OpenPart>(), finders: Vec.new_linear<OpenFinder>() }
+}
 
 pub fn OldStore.close(move s: OldStore) {
-    let OldStore { dir: _, aside: _, parts } = move s
+    let OldStore { dir: _, aside: _, parts, finders } = move s
     parts.drain_with { move p => close_part(move p) }
+    finders.drain_with { move f => close_finder(move f) }
+}
+
+priv fn close_finder(move f: OpenFinder) {
+    let OpenFinder { head: _, map } = move f
+    let _ = try map.close()
+}
+
+/// How many parts stand before the one with this number.
+pub fn OldStore.before(s: OldStore, part: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.parts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.parts[mid].head.part < part { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The place of a part, if it is here.
+pub fn OldStore.place_of_part(s: OldStore, part: u64) -> Option<u64> {
+    let i = s.before(part)
+    if i < s.parts.len() && s.parts[i].head.part == part { .Some(i) } else { .None }
+}
+
+/// The finder that says which parts of its stretch know a number, if there is one over this part.
+pub fn OldStore.finder_over(s: OldStore, part: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = s.finders.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let h = s.finders[mid].head
+        if part < h.first_part { hi = mid } else if part >= h.first_part + h.parts { lo = mid + 1 } else { return .Some(mid) }
+    }
+    .None
 }
 
 priv fn close_part(move p: OpenPart) {
@@ -45,22 +82,19 @@ priv fn close_part(move p: OpenPart) {
     let _ = try map.close()
 }
 
-/// Opens the parts that have come since the last look. Gives how many there are now.
+/// Opens the parts and the finders that have come since the last look. Gives how many parts there are now.
 pub fn OldStore.refresh(mut s: OldStore) -> u64 needs { std.sys.Fs } {
     let names = std.sys.Fs.list(s.dir) catch { _ => return s.parts.len() }
+    let parts: Vec<u64> = []
     for n in names {
         if !n.name.ends_with(".old") { continue }
         let number: Option<u64> = try std.num.parse_u64(n.name.replace(".old", ""))
-        let .Some(part) = number else { continue }
-        let at: u64 = 0
-        let known = false
-        while at < s.parts.len() {
-            if s.parts[at].head.part == part { known = true }
-            if s.parts[at].head.part >= part { break }
-            at += 1
-        }
-        if known { continue }
-        let fd = std.sys.Fs.open("${s.dir}/${n.name}", .Read) catch { _ => continue }
+        if number is .Some(part) && s.place_of_part(part) is .None { parts.push(part) }
+    }
+    parts.sort_u64()
+    for part in parts {
+        let at = s.before(part)
+        let fd = std.sys.Fs.open(part_path(s.dir, part), .Read) catch { _ => continue }
         let map = std.sys.Fs.mmap_ro_fd(fd) catch { _ => { std.sys.Fs.close_quiet(move fd); continue } }
         std.sys.Fs.close_quiet(move fd)
         let head = PartHead.read(map.view_of())
@@ -70,6 +104,20 @@ pub fn OldStore.refresh(mut s: OldStore) -> u64 needs { std.sys.Fs } {
             while i > at { s.parts.swap(i, i - 1); i -= 1 }
         } else {
             let _ = try map.close()
+        }
+    }
+    for n in names {
+        if !n.name.ends_with(".find") { continue }
+        let first: Option<u64> = try std.num.parse_u64(n.name.split("-")[0])
+        let .Some(part) = first else { continue }
+        if s.finder_over(part) is .Some(_) { continue }
+        match open_finder(s, "${s.dir}/${n.name}") {
+            .Some(f) => {
+                s.finders.push_linear(move f)
+                let i = s.finders.len() - 1
+                while i > 0 && s.finders[i - 1].head.first_part > s.finders[i].head.first_part { s.finders.swap(i, i - 1); i -= 1 }
+            },
+            .None => {},
         }
     }
     s.parts.len()
@@ -123,9 +171,8 @@ priv fn find_sig(h: PartHead, b: [u8], sig: [u8]) -> Option<u64> {
 
 /// Looks for a transaction, in the newest part first.
 pub fn OldStore.find(s: OldStore, sig: codec.Signature) -> Option<TxPlace> {
-    let i = s.parts.len()
-    while i > 0 {
-        i -= 1
+    let w = walk(false, sig_number(sig.bytes), s.parts.len())
+    while s.next(mut w) is .Some(i) {
         if find_sig(s.parts[i].head, s.parts[i].map.view_of(), sig.bytes) is .Some(tx) { return .Some(TxPlace { part: i, tx }) }
     }
     .None
@@ -153,33 +200,26 @@ priv fn block_of_tx(h: PartHead, b: [u8], tx: u64) -> u64 {
 
 /// The place of a slot's part in the store, and of its block in there.
 priv fn OldStore.place_of_slot(s: OldStore, slot: u64) -> Option<(u64, u64)> {
-    for i in 0u64..s.parts.len() {
-        let h = s.parts[i].head
-        if h.part != slot / PART_SLOTS { continue }
-        let b = s.parts[i].map.view_of()
-        let lo: u64 = 0
-        let hi = h.blocks
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if std.bytes.load_u64_le(b, h.at_blocks + mid * BLOCK_ROW) < slot { lo = mid + 1 } else { hi = mid }
-        }
-        return if lo < h.blocks && std.bytes.load_u64_le(b, h.at_blocks + lo * BLOCK_ROW) == slot { .Some((i, lo)) } else { .None }
+    let .Some(i) = s.place_of_part(slot / PART_SLOTS) else { return .None }
+    let h = s.parts[i].head
+    let b = s.parts[i].map.view_of()
+    let lo: u64 = 0
+    let hi = h.blocks
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.load_u64_le(b, h.at_blocks + mid * BLOCK_ROW) < slot { lo = mid + 1 } else { hi = mid }
     }
-    .None
+    if lo < h.blocks && std.bytes.load_u64_le(b, h.at_blocks + lo * BLOCK_ROW) == slot { .Some((i, lo)) } else { .None }
 }
 
 /// Whether the part of this slot is here. If it is and the block is not, the slot had none.
-pub fn OldStore.has_slot(s: OldStore, slot: u64) -> bool {
-    for i in 0u64..s.parts.len() { if s.parts[i].head.part == slot / PART_SLOTS { return true } }
-    false
-}
+pub fn OldStore.has_slot(s: OldStore, slot: u64) -> bool { s.place_of_part(slot / PART_SLOTS) is .Some(_) }
 
 /// The slots of the blocks from `from` to `to`, in order, `most` of them at most.
 pub fn OldStore.slots_between(s: OldStore, from: u64, to: u64, most: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0u64..s.parts.len() {
+    for i in s.before(from / PART_SLOTS)..s.parts.len() {
         let h = s.parts[i].head
-        if h.part < from / PART_SLOTS { continue }
         let b = s.parts[i].map.view_of()
         for n in 0u64..h.blocks {
             let slot = std.bytes.load_u64_le(b, h.at_blocks + n * BLOCK_ROW)
@@ -290,7 +330,7 @@ pub fn OldStore.about(s: OldStore) -> codec.JsonValue {
     let bytes: u64 = 0
     for i in 0u64..s.parts.len() { txs += s.parts[i].head.txs; blocks += s.parts[i].head.blocks; bytes += s.parts[i].head.end }
     let (first, last) = s.span() ?? (0u64, 0u64)
-    .Object([("parts", .Uint(s.parts.len())), ("blocks", .Uint(blocks)), ("transactions", .Uint(txs)), ("bytes", .Uint(bytes)), ("firstSlot", .Uint(first)), ("lastSlot", .Uint(last))])
+    .Object([("parts", .Uint(s.parts.len())), ("finders", .Uint(s.finders.len())), ("blocks", .Uint(blocks)), ("transactions", .Uint(txs)), ("bytes", .Uint(bytes)), ("firstSlot", .Uint(first)), ("lastSlot", .Uint(last))])
 }
 
 /// The numbers of an address's transactions in a part, below `under`, the newest first, `most` at most.
@@ -328,11 +368,14 @@ priv fn txs_of_key(h: PartHead, b: [u8], number: u64, under: u64, most: u64) -> 
 pub fn OldStore.list(s: OldStore, address: codec.Key, before: Option<TxPlace>, until: Option<TxPlace>, limit: u64) -> Vec<rpc_chain.ToldRow> {
     let number = key_number(address)
     let out: Vec<rpc_chain.ToldRow> = []
-    let i = match before { .Some(p) => p.part + 1, .None => s.parts.len() }
-    while i > 0 && out.len() < limit {
-        i -= 1
-        if until is .Some(u) && u.part > i { break }
-        if i + 1 < s.parts.len() && !(before is .Some(p) && p.part == i) && s.parts[i].head.part + 1 != s.parts[i + 1].head.part { break }
+    let below = match before { .Some(p) => p.part + 1, .None => s.parts.len() }
+    // The oldest part that the newest one is reached from without a gap.
+    let oldest = if below == 0 { 0 } else { below - 1 }
+    while oldest > 0 && s.parts[oldest - 1].head.part + 1 == s.parts[oldest].head.part { oldest -= 1 }
+    let w = walk(true, number, below)
+    while out.len() < limit {
+        let .Some(i) = s.next(mut w) else { break }
+        if i < oldest || (until is .Some(u) && u.part > i) { break }
         let h = s.parts[i].head
         let b = s.parts[i].map.view_of()
         let under = if before is .Some(p) && p.part == i { p.tx } else { h.txs }

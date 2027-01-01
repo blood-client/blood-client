@@ -1,0 +1,223 @@
+// Says which parts know a signature or an address. Without it every question goes through all the parts, and a year has 36,000 of them; with it one
+// look is enough for each epoch. It stands beside the parts as <first part>-<last part>.find and is made when an epoch has all of its parts.
+//   head (2,048 bytes) | where the shelves of the signatures begin (4) | their cards (2) | where the shelves of the addresses begin (4) | their cards (2)
+// The first bits of a number say on which shelf its card stands. The card has the next nine bits, and the part counted from the first one. Two numbers
+// can have the same card: then a part is looked at in vain. No part that knows the number is missed.
+namespace old
+
+/// An epoch has so many parts.
+pub const EPOCH_PARTS: u64 = EPOCH_SLOTS / PART_SLOTS
+priv const FINDER_HEAD: u64 = 2_048
+priv const FINDER_MAGIC: u64 = 0x3130_3030_444e_4642u64 // "BFND0001"
+priv const FINDER_MOST_PARTS: u64 = 128
+/// Behind the numbers of the head stands a stamp for each part.
+priv const AT_STAMPS: u64 = 128
+/// So many cards stand on a shelf, more or less.
+priv const CARDS: u64 = 12
+
+/// One of the two tables. The numbers of signatures have 40 bits, those of addresses 64.
+@derive(Copy)
+pub struct Shelves { pub width: u64, pub bits: u64, pub cards: u64, pub at_starts: u64, pub at_cards: u64 }
+
+pub struct FinderHead { pub first_part: u64, pub parts: u64, pub signatures: Shelves, pub addresses: Shelves, pub end: u64 }
+
+pub linear struct OpenFinder { head: FinderHead, map: std.ReadMap }
+
+/// So many bits that the shelves do not become much longer than they should be.
+priv fn bits_for(cards: u64) -> u64 {
+    let bits: u64 = 1
+    while bits < 30 && (cards >> bits) > CARDS { bits += 1 }
+    bits
+}
+
+priv fn shelf_of(t: Shelves, number: u64) -> u64 { number >> (t.width - t.bits) }
+
+priv fn card_of(t: Shelves, number: u64) -> u64 { (number >> (t.width - t.bits - 9)) & 511 }
+
+priv fn plan_of(first_part: u64, parts: u64, signatures: u64, addresses: u64) -> FinderHead {
+    let s = Shelves { width: 40, bits: bits_for(signatures), cards: signatures, at_starts: FINDER_HEAD, at_cards: 0 }
+    s.at_cards = s.at_starts + ((1u64 << s.bits) + 1) * 4
+    let a = Shelves { width: 64, bits: bits_for(addresses), cards: addresses, at_starts: s.at_cards + signatures * 2, at_cards: 0 }
+    a.at_cards = a.at_starts + ((1u64 << a.bits) + 1) * 4
+    FinderHead { first_part, parts, signatures: s, addresses: a, end: a.at_cards + addresses * 2 }
+}
+
+priv fn write_head(h: FinderHead, stamps: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FINDER_HEAD)
+    for n in [FINDER_MAGIC, h.first_part, h.parts, h.signatures.cards, h.addresses.cards, h.end] { out.push_u64_le(n) }
+    while out.len() < AT_STAMPS { out.push_byte(0u8) }
+    for s in stamps { out.push_u64_le(s) }
+    while out.len() < FINDER_HEAD - 32 { out.push_byte(0u8) }
+    let sum = hash.sha256(out.view_of())
+    out.push_bytes(sum)
+    out.into_vec()
+}
+
+priv fn read_head(raw: [u8]) -> Option<FinderHead> {
+    if raw.len() < FINDER_HEAD || std.bytes.load_u64_le(raw, 0) != FINDER_MAGIC { return .None }
+    let sum = hash.sha256(raw[..(FINDER_HEAD - 32)])
+    for i in 0u64..32 { if sum[i] != raw[FINDER_HEAD - 32 + i] { return .None } }
+    let h = plan_of(std.bytes.load_u64_le(raw, 8), std.bytes.load_u64_le(raw, 16), std.bytes.load_u64_le(raw, 24), std.bytes.load_u64_le(raw, 32))
+    if h.parts == 0 || h.parts > FINDER_MOST_PARTS || h.end != std.bytes.load_u64_le(raw, 40) || h.end > raw.len() { return .None }
+    .Some(h)
+}
+
+/// What tells a part from another one with the same number: the sum over the numbers at its beginning.
+priv fn stamp_of(part: [u8]) -> u64 { std.bytes.load_u64_le(part, HEAD_BYTES - 32) }
+
+priv fn rows_in(h: PartHead, t: Shelves) -> u64 { if t.width == 40 { h.txs } else { h.keys } }
+
+priv fn number_in(h: PartHead, b: [u8], t: Shelves, i: u64) -> u64 {
+    if t.width == 40 { std.bytes.load_u64_le(b, h.at_sig_index + i * 8) >> 24 } else { std.bytes.load_u64_le(b, h.at_keys + i * KEY_ROW) }
+}
+
+/// Puts the numbers of all the parts onto their shelves, part after part. Those of a part stand in order, so each of them goes along the shelves once.
+priv fn shelve(s: OldStore, from: u64, parts: u64, t: Shelves) -> (Vec<u32>, Vec<u8>) {
+    let shelves = 1u64 << t.bits
+    let starts: Vec<u32> = Vec.filled(shelves + 1, 0u32)
+    for p in 0u64..parts {
+        let h = s.parts[from + p].head
+        let b = s.parts[from + p].map.view_of()
+        for i in 0u64..rows_in(h, t) {
+            let next = shelf_of(t, number_in(h, b, t, i)) + 1
+            starts[next] = starts[next] + 1u32
+        }
+    }
+    for i in 0u64..shelves { starts[i + 1] = starts[i + 1] + starts[i] }
+    let free = starts.clone()
+    let cards: Vec<u8> = Vec.filled(t.cards * 2, 0u8)
+    for p in 0u64..parts {
+        let h = s.parts[from + p].head
+        let b = s.parts[from + p].map.view_of()
+        for i in 0u64..rows_in(h, t) {
+            let number = number_in(h, b, t, i)
+            let shelf = shelf_of(t, number)
+            let at = free[shelf].to_u64() * 2
+            let card = (card_of(t, number) << 7) | p
+            cards[at] = (card & 255).to_u8()
+            cards[at + 1] = (card >> 8).to_u8()
+            free[shelf] = free[shelf] + 1u32
+        }
+    }
+    (move starts, move cards)
+}
+
+priv fn write_shelves(path: str, s: OldStore, from: u64, parts: u64, t: Shelves) needs { std.sys.Fs } fails { OldError } {
+    let (starts, cards) = shelve(s, from, parts, t)
+    let raw = std.bytes.Bytes.with_capacity(starts.len() * 4)
+    for n in starts { raw.push_u32_le(n) }
+    write_piece(path, t.at_starts, raw.view_of())?
+    write_piece(path, t.at_cards, cards.view_of())?
+}
+
+priv fn finder_path(dir: str, first_part: u64, parts: u64) -> str { "$dir/$first_part-${first_part + parts - 1}.find" }
+
+/// Makes the finder of the parts that stand in the store from `from` on. Only when it is whole it gets its name.
+pub fn write_finder(s: OldStore, from: u64, parts: u64) -> FinderHead needs { std.sys.Fs } fails { OldError } {
+    if parts == 0 || parts > FINDER_MOST_PARTS || from + parts > s.parts.len() { fail OldError.Torn { what: "no finder for $parts parts" } }
+    let first = s.parts[from].head.part
+    let stamps: Vec<u64> = []
+    let signatures: u64 = 0
+    let addresses: u64 = 0
+    for p in 0u64..parts {
+        let h = s.parts[from + p].head
+        if h.part != first + p { fail OldError.Torn { what: "part ${first + p} is missing" } }
+        stamps.push(stamp_of(s.parts[from + p].map.view_of()))
+        signatures += h.txs
+        addresses += h.keys
+    }
+    let h = plan_of(first, parts, signatures, addresses)
+    let path = finder_path(s.dir, first, parts)
+    let draft = "$path.part"
+    if (std.sys.Fs.exists(draft) catch { _ => false }) { std.sys.Fs.remove(draft) catch { e => fail OldError.Disk { what: "${e}" } } }
+    write_shelves(draft, s, from, parts, h.signatures)?
+    write_shelves(draft, s, from, parts, h.addresses)?
+    write_piece(draft, 0, write_head(h, stamps.view_of()).view_of())?
+    sync_file(draft)?
+    std.sys.Fs.rename(draft, path) catch { e => fail OldError.Disk { what: "${e}" } }
+    h
+}
+
+/// Makes the finders that are missing: one for each epoch whose parts are all here. Gives back how many it has made.
+pub fn write_finders(dir: str) -> Result<u64, OldError> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let s = OldStore.open(dir)
+    let n = s.refresh()
+    let made: u64 = 0
+    let i: u64 = 0
+    let fault: Option<OldError> = .None
+    while i + EPOCH_PARTS <= n {
+        let first = s.parts[i].head.part
+        if first % EPOCH_PARTS != 0 || s.parts[i + EPOCH_PARTS - 1].head.part != first + EPOCH_PARTS - 1 { i += 1; continue }
+        if s.finder_over(first) is .None {
+            let begun = std.sys.Clock.now()
+            match try write_finder(s, i, EPOCH_PARTS) {
+                .Ok(h) => {
+                    made += 1
+                    std.sys.Stdio.eprintln("epoch ${first / EPOCH_PARTS} has its finder: ${h.signatures.cards} signatures, ${h.addresses.cards} addresses, ${h.end / 1_000_000} MB, ${(std.sys.Clock.now() - begun) / 1_000_000} ms")
+                },
+                .Err(e) => { fault = .Some(move e); break },
+            }
+        }
+        i += EPOCH_PARTS
+    }
+    s.close()
+    match move fault { .Some(e) => .Err(move e), .None => .Ok(made) }
+}
+
+/// Opens a finder if it is whole and belongs to the parts that are in the store. Otherwise they are looked at one by one.
+priv fn open_finder(s: OldStore, path: str) -> Option<OpenFinder> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let map = std.sys.Fs.mmap_ro_fd(fd) catch { _ => { std.sys.Fs.close_quiet(move fd); return .None } }
+    std.sys.Fs.close_quiet(move fd)
+    let head = read_head(map.view_of())
+    if head is .Some(h) && belongs(s, h, map.view_of()) { return .Some(OpenFinder { head: h, map: move map }) }
+    let _ = try map.close()
+    .None
+}
+
+priv fn belongs(s: OldStore, h: FinderHead, raw: [u8]) -> bool {
+    let from = s.before(h.first_part)
+    if from + h.parts > s.parts.len() { return false }
+    for p in 0u64..h.parts {
+        if s.parts[from + p].head.part != h.first_part + p { return false }
+        if stamp_of(s.parts[from + p].map.view_of()) != std.bytes.load_u64_le(raw, AT_STAMPS + p * 8) { return false }
+    }
+    true
+}
+
+/// The parts that may know a number, counted from the finder's first one, the oldest first.
+priv fn parts_with(h: FinderHead, b: [u8], is_address: bool, number: u64) -> Vec<u64> {
+    let t = if is_address { h.addresses } else { h.signatures }
+    let shelf = shelf_of(t, number)
+    let card = card_of(t, number)
+    let out: Vec<u64> = []
+    let end = std.num.min(std.bytes.load_u32_le(b, t.at_starts + shelf * 4 + 4).to_u64(), t.cards)
+    for i in std.bytes.load_u32_le(b, t.at_starts + shelf * 4).to_u64()..end {
+        let c = std.bytes.load_u16_le(b, t.at_cards + i * 2).to_u64()
+        if (c >> 7) != card { continue }
+        let part = c & 127
+        if part < h.parts && (out.is_empty() || out[out.len() - 1] != part) { out.push(part) }
+    }
+    out
+}
+
+/// A way through the parts that may know a number, from the newest to the oldest.
+pub struct Walk { is_address: bool, number: u64, below: u64, waiting: Vec<u64> }
+
+priv fn walk(is_address: bool, number: u64, below: u64) -> Walk { Walk { is_address, number, below, waiting: [] } }
+
+/// The place of the next part in the store.
+pub fn OldStore.next(s: OldStore, mut w: Walk) -> Option<u64> {
+    loop {
+        if w.waiting.try_pop() is .Some(i) { return .Some(i) }
+        if w.below == 0 { return .None }
+        let i = w.below - 1
+        let part = s.parts[i].head.part
+        let .Some(f) = s.finder_over(part) else { w.below = i; return .Some(i) }
+        // The parts of a finder stand side by side: that was looked at when it was opened.
+        let h = s.finders[f].head
+        let first = i - (part - h.first_part)
+        for p in parts_with(h, s.finders[f].map.view_of(), w.is_address, w.number) { if first + p <= i { w.waiting.push(first + p) } }
+        w.below = first
+    }
+}

@@ -1,0 +1,120 @@
+// The finder says which parts know a signature or an address. It must never leave one out, and it must not be believed when the parts are other ones.
+namespace old
+
+/// Goes through the store with and without a finder, and says where they differ.
+priv fn finder_faults(dir: str, bare: str, list: [Seen]) -> str needs { std.sys.Fs } fails { OldError } {
+    let plain = OldStore.open(bare)
+    let _ = plain.refresh()
+    let s = OldStore.open(dir)
+    let _ = s.refresh()
+    let fault = compared(s, plain, list)
+    s.close()
+    plain.close()
+    fault
+}
+
+priv fn same_rows(a: [rpc_chain.ToldRow], b: [rpc_chain.ToldRow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i].signature.bytes != b[i].signature.bytes || a[i].slot != b[i].slot { return false } }
+    true
+}
+
+priv fn compared(s: OldStore, plain: OldStore, list: [Seen]) -> str {
+    if s.finders.len() != 1 || plain.finders.len() != 0 { return "${s.finders.len()} finders, and ${plain.finders.len()} without one" }
+    if s.finder_over(121_823) is .Some(_) || s.finder_over(121_824) is .None || s.finder_over(121_825) is .None || s.finder_over(121_826) is .Some(_) { return "the parts of the finder" }
+    for t in list {
+        let (a, b) = (s.find(t.sig), plain.find(t.sig))
+        let .Some(x) = a else { return "a transaction is not found" }
+        let .Some(y) = b else { return "a transaction is not found without a finder" }
+        if x.part != y.part || x.tx != y.tx { return "a transaction is found in another place" }
+        let other = t.sig
+        other.bytes[63] = other.bytes[63] ^ 1u8
+        if s.find(other) is .Some(_) { return "a transaction that is nowhere" }
+        other = t.sig
+        other.bytes[0] = other.bytes[0] ^ 128u8
+        if s.find(other) is .Some(_) { return "a transaction that is nowhere, on another shelf" }
+        for k in t.keys {
+            let (a, b) = (s.list(k, .None, .None, 1_000), plain.list(k, .None, .None, 1_000))
+            if a.is_empty() || !same_rows(a.view_of(), b.view_of()) { return "the list of an address: ${a.len()} rows, ${b.len()} without a finder" }
+            // From each of its transactions on, and up to it.
+            let (a, b) = (s.list(k, .Some(x), .None, 1_000), plain.list(k, .Some(x), .None, 1_000))
+            if !same_rows(a.view_of(), b.view_of()) { return "the list before a transaction" }
+            let (a, b) = (s.list(k, .None, .Some(x), 1_000), plain.list(k, .None, .Some(x), 1_000))
+            if !same_rows(a.view_of(), b.view_of()) { return "the list until a transaction" }
+            if s.list(k, .None, .None, 1).len() != 1 { return "one row of a list" }
+        }
+    }
+    let nobody = codec.Key.zero()
+    nobody.bytes[5] = 77u8
+    if !s.list(nobody, .None, .None, 10).is_empty() { return "the list of an address that is nowhere" }
+    ""
+}
+
+priv fn finders_in(dir: str) -> u64 needs { std.sys.Fs } {
+    let s = OldStore.open(dir)
+    let _ = s.refresh()
+    // A second look opens nothing twice.
+    let _ = s.refresh()
+    let n = s.finders.len()
+    s.close()
+    n
+}
+
+test "a finder leaves no part out, and the answers are the same as without it" {
+    provide { std.sys.Host } {
+        let bare = "/tmp/blood_old_finder_bare"
+        let dir = "/tmp/blood_old_finder_test"
+        let _ = test_store(bare)?
+        let list = test_store(dir)?
+        let s = OldStore.open(dir)
+        let n = s.refresh()
+        let made: Option<FinderHead> = try write_finder(s, 0, 2)
+        s.close()
+        let .Some(h) = made else { assert false; return }
+        assert n == 2 && h.first_part == 121_824 && h.parts == 2 && h.signatures.cards == 42
+        let fault = finder_faults(dir, bare, list.view_of())?
+        assert fault == ""
+        assert finders_in(dir) == 1
+
+        // One that has been cut off is not opened, and neither is one in which a byte of the head has changed.
+        let path = "$dir/121824-121825.find"
+        let whole = std.sys.Fs.read(path)?
+        std.sys.Fs.write_atomic(path, whole.view_of()[..whole.len() - 1])?
+        assert finders_in(dir) == 0
+        let other = whole.clone()
+        other[24] = other[24] ^ 1u8
+        std.sys.Fs.write_atomic(path, other.view_of())?
+        assert finders_in(dir) == 0
+        std.sys.Fs.write_atomic(path, whole.view_of())?
+        assert finders_in(dir) == 1
+
+        // The second part is written anew with one block instead of two: the finder belongs to the old one.
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        blocks[1] = later(blocks[1], 4_000)
+        let _ = write_part(dir, 121_825, blocks.view_of()[1..2])?
+        assert finders_in(dir) == 0
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(bare)
+    }
+}
+
+test "only an epoch that has all of its parts gets a finder by itself" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_finder_epoch"
+        let _ = test_store(dir)?
+        let made = match write_finders(dir) { .Ok(n) => n, .Err(_) => 99 }
+        assert made == 0 && finders_in(dir) == 0
+        // The same two blocks as every part of the epoch.
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        for p in 121_824u64..(121_824u64 + EPOCH_PARTS) {
+            let _ = write_part(dir, p, blocks.view_of()[0..1])?
+        }
+        let made = match write_finders(dir) { .Ok(n) => n, .Err(_) => 99 }
+        assert made == 1 && finders_in(dir) == 1
+        let again = match write_finders(dir) { .Ok(n) => n, .Err(_) => 99 }
+        assert again == 0
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
