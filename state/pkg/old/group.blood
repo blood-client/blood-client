@@ -114,6 +114,8 @@ pub fn take_group(job: GroupJob, mut taker: Taker, mut signatures: hash.Ed25519B
             }
             let told = OldDid.read(did.view_of())
             if did.is_empty() { g.unknown += 1 }
+            // No transaction is without an account. So this one is in neither of the two forms. It is kept as it came.
+            if is_older_form(did.view_of()) && told.sol_before.is_empty() { g.unread += 1 }
             taker.take(t.place.to_u64(), raw, did.view_of(), told)
             if tx is .Some(p) {
                 if p.signatures.is_empty() { sigs.push_bytes([0u8; 64]) } else { sigs.push_bytes(p.signatures[0].bytes) }

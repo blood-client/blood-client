@@ -1,0 +1,132 @@
+// What a transaction did, in the form that Solana's ledger wrote until February 2021 (epoch 157): bincode instead of protobuf. Each version of it says
+// more at its end than the one before. Where such a message ends, nobody has written down the rest.
+namespace old
+
+priv fn bin_number(b: [u8], mut p: u64, bytes: u64) -> Option<u64> {
+    if bytes > b.len() - p { return .None }
+    let at = p
+    p += bytes
+    .Some(if bytes == 8 { std.bytes.load_u64_le(b, at) } else if bytes == 4 { std.bytes.load_u32_le(b, at).to_u64() } else { b[at].to_u64() })
+}
+
+/// How long a list is. Each thing in it takes `least` bytes at least, so a length that cannot be true is none.
+priv fn bin_length(b: [u8], mut p: u64, least: u64) -> Option<u64> {
+    let .Some(n) = bin_number(b, mut p, 8) else { return .None }
+    if n > (b.len() - p) / least { .None } else { .Some(n) }
+}
+
+priv fn bin_text(b: [u8], mut p: u64) -> Option<str> {
+    let .Some(n) = bin_length(b, mut p, 1) else { return .None }
+    let from = p
+    p += n
+    .Some(pb_text(b[from..p]))
+}
+
+/// A short list of bytes. Its length has seven bits in each byte.
+priv fn bin_bytes(b: [u8], mut p: u64) -> Option<Vec<u8>> {
+    let .Some(n) = pb_varint(b, mut p) else { return .None }
+    if n > b.len() - p { return .None }
+    let from = p
+    p += n
+    .Some(b[from..p].to_vec())
+}
+
+priv fn bin_numbers(b: [u8], mut p: u64) -> Option<Vec<u64>> {
+    let .Some(n) = bin_length(b, mut p, 8) else { return .None }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(bin_number(b, mut p, 8) ?? 0) }
+    .Some(move out)
+}
+
+/// Whether the next thing was written down. At the end of the message it was not.
+priv fn bin_has(b: [u8], mut p: u64) -> Option<bool> {
+    if p == b.len() { return .Some(false) }
+    let .Some(n) = bin_number(b, mut p, 1) else { return .None }
+    if n > 1 { .None } else { .Some(n == 1) }
+}
+
+priv fn bin_calls(b: [u8], mut p: u64) -> Option<Option<Vec<(u64, Vec<OldCall>)>>> {
+    let .Some(has) = bin_has(b, mut p) else { return .None }
+    if !has { return .Some(.None) }
+    let .Some(groups) = bin_length(b, mut p, 9) else { return .None }
+    let out: Vec<(u64, Vec<OldCall>)> = Vec.with_capacity(groups)
+    for _ in 0u64..groups {
+        let .Some(index) = bin_number(b, mut p, 1) else { return .None }
+        let .Some(n) = bin_length(b, mut p, 3) else { return .None }
+        let calls: Vec<OldCall> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let .Some(program) = bin_number(b, mut p, 1) else { return .None }
+            let .Some(accounts) = bin_bytes(b, mut p) else { return .None }
+            let .Some(data) = bin_bytes(b, mut p) else { return .None }
+            calls.push(OldCall { program, accounts: move accounts, data: move data, height: .None })
+        }
+        out.push((index, move calls))
+    }
+    .Some(.Some(move out))
+}
+
+priv fn bin_logs(b: [u8], mut p: u64) -> Option<Option<Vec<str>>> {
+    let .Some(has) = bin_has(b, mut p) else { return .None }
+    if !has { return .Some(.None) }
+    let .Some(n) = bin_length(b, mut p, 8) else { return .None }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let .Some(line) = bin_text(b, mut p) else { return .None }
+        out.push(move line)
+    }
+    .Some(.Some(move out))
+}
+
+/// Who owns a coin account, and under which program it stands, was not written down yet.
+priv fn bin_coins(b: [u8], mut p: u64) -> Option<Option<Vec<OldCoin>>> {
+    let .Some(has) = bin_has(b, mut p) else { return .None }
+    if !has { return .Some(.None) }
+    let .Some(n) = bin_length(b, mut p, 26) else { return .None }
+    let out: Vec<OldCoin> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let .Some(account) = bin_number(b, mut p, 1) else { return .None }
+        let .Some(mint) = bin_text(b, mut p) else { return .None }
+        // The amount stands there twice, the first time as a fraction.
+        let .Some(_) = bin_number(b, mut p, 8) else { return .None }
+        let .Some(decimals) = bin_number(b, mut p, 1) else { return .None }
+        let .Some(amount) = bin_text(b, mut p) else { return .None }
+        out.push(OldCoin { account, mint: move mint, owner: "", program: "", amount: move amount, decimals, shown: "" })
+    }
+    .Some(.Some(move out))
+}
+
+/// A protobuf message begins with the number of a field, and there is no field 0. The older form begins with 0 or 1: it worked, or it failed.
+pub fn is_older_form(b: [u8]) -> bool { !b.is_empty() && b[0] < 8u8 }
+
+/// `.None` if it is not that form from its first to its last byte.
+pub fn OldDid.read_older(b: [u8]) -> Option<OldDid> {
+    let p: u64 = 0
+    let .Some(failed) = bin_number(b, mut p, 4) else { return .None }
+    if failed > 1 { return .None }
+    let d = empty_did()
+    if failed == 1 {
+        let from = p
+        let told: Option<str> = try bank.decode_transaction_error_json(b, mut p)
+        if told is .None || p > b.len() { return .None }
+        d.err = b[from..p].to_vec()
+    }
+    let .Some(fee) = bin_number(b, mut p, 8) else { return .None }
+    let .Some(before) = bin_numbers(b, mut p) else { return .None }
+    let .Some(after) = bin_numbers(b, mut p) else { return .None }
+    let .Some(calls) = bin_calls(b, mut p) else { return .None }
+    let .Some(logs) = bin_logs(b, mut p) else { return .None }
+    let .Some(coins_before) = bin_coins(b, mut p) else { return .None }
+    let .Some(coins_after) = bin_coins(b, mut p) else { return .None }
+    // Last come rewards. Only blocks have any.
+    let .Some(has_rewards) = bin_has(b, mut p) else { return .None }
+    if has_rewards && bin_number(b, mut p, 8) != .Some(0) { return .None }
+    if p != b.len() { return .None }
+    d.fee = fee
+    d.sol_before = move before
+    d.sol_after = move after
+    d.calls = move calls
+    d.logs = move logs
+    match move coins_before { .Some(c) => { d.coins_before = move c }, .None => { d.no_coins = d.no_coins | 1 } }
+    match move coins_after { .Some(c) => { d.coins_after = move c }, .None => { d.no_coins = d.no_coins | 2 } }
+    .Some(move d)
+}

@@ -53,6 +53,9 @@ priv const L_TEXT: u8 = 11 // and 12
 @derive(Copy)
 priv struct CoinSeen { mint: u64, owner: u64, program: u64, decimals: u64, amount: u64, known: bool }
 
+/// Stands for a name that is not there: old blocks do not say who owns a coin account, nor under which program it stands.
+priv const NO_NAME: u64 = 0xffff_ffff_ffff_ffff
+
 priv fn no_coin() -> CoinSeen { CoinSeen { mint: 0, owner: 0, program: 0, decimals: 0, amount: 0, known: false } }
 
 @derive(Copy)
@@ -361,7 +364,7 @@ priv fn Taker.coins_fit(t: Taker, n: u64, coins: [OldCoin]) -> bool {
         let amount: Option<u64> = try std.num.parse_u64(c.amount)
         let .Some(a) = amount else { return false }
         if c.account >= n || c.account > 250 || c.decimals > 255 || codec.format_u64(a) != c.amount { return false }
-        if !t.is_name(c.mint) || !t.is_name(c.owner) || !t.is_name(c.program) { return false }
+        if !t.is_name(c.mint) || (!c.owner.is_empty() && !t.is_name(c.owner)) || (!c.program.is_empty() && !t.is_name(c.program)) { return false }
     }
     true
 }
@@ -450,15 +453,21 @@ priv fn Taker.put_did(mut t: Taker, did: [u8], d: OldDid, full: [u64], fits: boo
     }
 }
 
-/// Code 0: as last time. 1: another amount. 2: an address of which nothing was known, or something else has changed. 3 more: another text.
+/// The number of a name that was there before.
+priv fn Taker.id_of(t: Taker, name: str) -> Option<u64> { if name.is_empty() { .Some(NO_NAME) } else { t.names.get_cloned_str(name) } }
+
+priv fn Taker.put_name_if_any(mut t: Taker, row: u64, name: str) -> u64 { if name.is_empty() { NO_NAME } else { t.put_name(row, name) } }
+
+/// Code 0: as last time. 1: another amount. 2: an address of which nothing was known, or something else has changed. 3 more: another text. 6 more: no text.
+/// Only with code 2: 9 more if the owner is missing, 18 more if the program is.
 priv fn Taker.put_coin(mut t: Taker, full: [u64], c: OldCoin, expected: u64) {
     t.rows[R_COINS].push_byte(if c.account == expected { 0u8 } else { (c.account + 1).to_u8() })
     let told: Option<u64> = try std.num.parse_u64(c.amount)
     let amount = told ?? 0
     let id = full[c.account]
     let seen = t.coins[id]
-    let same = seen.known && seen.decimals == c.decimals && t.names.get_cloned_str(c.mint) is .Some(m) && m == seen.mint
-        && t.names.get_cloned_str(c.owner) is .Some(o) && o == seen.owner && t.names.get_cloned_str(c.program) is .Some(p) && p == seen.program
+    let same = seen.known && seen.decimals == c.decimals && t.id_of(c.mint) == .Some(seen.mint) && t.id_of(c.owner) == .Some(seen.owner)
+        && t.id_of(c.program) == .Some(seen.program)
     let odd = !c.shown.is_empty() && c.shown != codec.format_ui_amount_string(amount, c.decimals.to_u8())
     let more: u8 = if c.shown.is_empty() { 6u8 } else if odd { 3u8 } else { 0u8 }
     if same && amount == seen.amount {
@@ -468,11 +477,12 @@ priv fn Taker.put_coin(mut t: Taker, full: [u64], c: OldCoin, expected: u64) {
         put_change(mut t.rows[R_COIN_NUMBERS], seen.amount, amount)
         t.coins[id].amount = amount
     } else {
-        t.rows[R_COIN_CODES].push_byte(2u8 + more)
+        let missing: u8 = (if c.owner.is_empty() { 9u8 } else { 0u8 }) + (if c.program.is_empty() { 18u8 } else { 0u8 })
+        t.rows[R_COIN_CODES].push_byte(2u8 + more + missing)
         t.rows[R_COIN_CODES].push_byte(c.decimals.to_u8())
         let mint = t.put_name(R_COIN_KEYS, c.mint)
-        let owner = t.put_name(R_COIN_KEYS, c.owner)
-        let program = t.put_name(R_COIN_KEYS, c.program)
+        let owner = t.put_name_if_any(R_COIN_KEYS, c.owner)
+        let program = t.put_name_if_any(R_COIN_KEYS, c.program)
         put_varint(mut t.rows[R_COIN_NUMBERS], amount)
         t.coins[id] = CoinSeen { mint, owner, program, decimals: c.decimals, amount, known: true }
     }

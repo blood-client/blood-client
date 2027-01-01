@@ -299,6 +299,7 @@ priv fn Giver.did(mut g: Giver, b: [u8], numbers: [u8], names: [u8], move full: 
 
 /// An address of the group as text. The same few stand in most of the lines.
 priv fn Giver.word(mut g: Giver, numbers: [u8], names: [u8], id: u64) -> str {
+    if id == NO_NAME { return "" }
     if id * 3 + 3 > numbers.len() { return codec.key_to_base58(codec.Key.zero()) }
     while g.words.len() <= id { g.words.push("") }
     if g.words[id].is_empty() { g.words[id] = codec.key_to_base58(name_at(numbers, names, id)) }
@@ -308,16 +309,18 @@ priv fn Giver.word(mut g: Giver, numbers: [u8], names: [u8], id: u64) -> str {
 priv fn Giver.coin(mut g: Giver, b: [u8], numbers: [u8], names: [u8], full: [u64], expected: u64, want: bool) -> (u64, Option<OldCoin>) {
     let a = g.byte(b, R_COINS)
     let account = if a == 0 { expected } else { a - 1 }
-    let code = g.byte(b, R_COIN_CODES)
-    if account >= full.len() || code > 8 { g.broken = true; return (0, .None) }
+    let told = g.byte(b, R_COIN_CODES)
+    let code = told % 9
+    let missing = told / 9
+    if account >= full.len() || missing > 3 || (missing != 0 && code % 3 != 2) { g.broken = true; return (0, .None) }
     let id = full[account]
     let c = g.coins[id]
     if code % 3 == 1 { c.amount = changed(c.amount, g.varint(b, R_COIN_NUMBERS)) }
     if code % 3 == 2 {
         let decimals = g.byte(b, R_COIN_CODES)
         let mint = g.key(b, R_COIN_KEYS)
-        let owner = g.key(b, R_COIN_KEYS)
-        let program = g.key(b, R_COIN_KEYS)
+        let owner = if (missing & 1) != 0 { NO_NAME } else { g.key(b, R_COIN_KEYS) }
+        let program = if (missing & 2) != 0 { NO_NAME } else { g.key(b, R_COIN_KEYS) }
         c = CoinSeen { mint, owner, program, decimals, amount: g.varint(b, R_COIN_NUMBERS), known: true }
     }
     g.coins[id] = c

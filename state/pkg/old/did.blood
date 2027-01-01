@@ -133,10 +133,12 @@ priv fn read_calls(b: [u8]) -> (u64, Vec<OldCall>) {
     (index, move calls)
 }
 
+/// Reads both forms that the ledger has had. Of a message in the older form that cannot be read nothing is known.
 pub fn OldDid.read(b: [u8]) -> OldDid {
-    let d = OldDid {
-        err: [], fee: 0, sol_before: [], sol_after: [], coins_before: [], coins_after: [], calls: .None, logs: .None,
-        loaded_writable: [], loaded_readonly: [], returned: .None, units: .None, cost: .None,
+    let d = empty_did()
+    if is_older_form(b) {
+        d.no_coins = 3
+        return OldDid.read_older(b) ?? d
     }
     let calls: Vec<(u64, Vec<OldCall>)> = []
     let logs: Vec<str> = []

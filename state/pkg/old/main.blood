@@ -52,6 +52,40 @@ priv fn measure(path: str, blocks: u64, most: u64, skip: u64) needs { std.sys.Fs
     for i in 0u64..ROWS { std.sys.Stdio.eprintln("row $i: ${sums[i].0 * 10 / txs} -> ${sums[i].1 * 10 / txs} tenths") }
 }
 
+/// Writes the blocks of a piece of the archive one behind the other, each transaction with what it did as a protobuf message. Whoever works on a smaller form
+/// of the history reads them from there.
+priv fn sample(path: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { OldError } {
+    let raw = std.sys.Fs.read(path) catch { e => fail OldError.Disk { what: "${e}" } }
+    let b = raw.view_of()
+    let st = CarState.new()
+    let pos: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(b.len() * 3)
+    let blocks: u64 = 0
+    let txs: u64 = 0
+    let unread: u64 = 0
+    loop {
+        let .Some(block) = car_next(b, mut pos, 0, mut st)? else { break }
+        let rewards = unpack_did(block.rewards.view_of()) ?? []
+        out.push_byte(2u8)
+        out.push_u64_le(block.slot); out.push_u64_le(block.parent); out.push_u64_le(block.time.to_u64()); out.push_u64_le(block.height)
+        out.push_bytes(block.blockhash.bytes)
+        out.push_u32_le(block.txs.len().to_u32()); out.push_u32_le(rewards.len().to_u32())
+        out.push_bytes(rewards.view_of())
+        for t in block.txs {
+            let did = t.message() ?? []
+            if is_older_form(did.view_of()) {
+                match OldDid.read_older(did.view_of()) { .Some(d) => { did = d.write() }, .None => { did = []; unread += 1 } }
+            }
+            out.push_u32_le(t.place); out.push_u32_le(t.raw.len().to_u32()); out.push_bytes(t.raw.view_of())
+            out.push_u32_le(did.len().to_u32()); out.push_bytes(did.view_of())
+        }
+        blocks += 1
+        txs += block.txs.len()
+    }
+    std.sys.Fs.write_atomic(to, out.view_of()) catch { e => fail OldError.Disk { what: "${e}" } }
+    std.sys.Stdio.eprintln("$to: $blocks blocks, $txs transactions, $unread of them could not be read")
+}
+
 /// For looking at a store by hand: a slot, a signature, or an address.
 priv fn ask(s: OldStore, q: str) needs { std.sys.Stdio, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
@@ -133,6 +167,12 @@ pub fn main() -> u8 {
             let _ = try measure(a[1], arg_u64(a, 2, 8), arg_u64(a, 3, 4), arg_u64(a, 4, 0))
             return 0u8
         }
+        if a.len() > 2 && a[0] == "sample" {
+            return match try sample(a[1], a[2]) {
+                .Ok(_) => 0u8,
+                .Err(e) => { std.sys.Stdio.eprintln(e.message()); 1u8 },
+            }
+        }
         if a.len() > 2 && a[0] == "serve" {
             let plan = ServePlan { store: a[1].clone(), port: arg_u64(a, 2, 8_191).to_u16(), beside: if a.len() > 3 { a[3].clone() } else { "" }, workers: arg_u64(a, 4, 16), aside: if a.len() > 5 { a[5].clone() } else { "" } }
             return match try serve(plan) {
@@ -185,6 +225,7 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("blood-old serve <parts> <port> [<address of the database beside>] [<workers>] [<parts that wait>]")
         std.sys.Stdio.eprintln("blood-old ask <parts> <slot, signature or address> ...")
         std.sys.Stdio.eprintln("blood-old measure <file> <blocks> <groups> <blocks to leave out>")
+        std.sys.Stdio.eprintln("blood-old sample <piece of the archive> <file>")
         2u8
     }
 }

@@ -1,0 +1,148 @@
+// Tests over real transactions of the first two years: one to four of a block out of each of the epochs 2, 40, 90, 110, 140, 155, 165 and 200. The
+// fixture is cut out of the public archive. Nearly each of these epochs has another way of writing down what a transaction did. What is expected here has
+// been read out of the same bytes by another program, in another language.
+namespace old
+
+priv const OLD_FORMS: str = "pkg/old/fixtures/old-forms.car"
+
+priv fn message_at(b: OldBlock, place: u64) -> Vec<u8> {
+    for t in b.txs { if t.place.to_u64() == place { return t.message() ?? [] } }
+    []
+}
+
+priv fn sig_of(b: OldBlock, i: u64) -> str fails { codec.CodecError } {
+    codec.sig_to_base58(codec.parse_transaction(b.txs[i].raw.view_of())?.signatures[0])
+}
+
+priv fn bytes_hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in b { out.push_byte(digits.byte((x >> 4).to_u64())); out.push_byte(digits.byte((x & 15u8).to_u64())) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "blocks of the first two years go into groups and come back, and none of it is kept whole" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(OLD_FORMS)?
+        let blocks = read_blocks(raw.view_of())?
+        let slots: Vec<u64> = []
+        for b in blocks { slots.push(b.slot) }
+        assert slots == [1_078_897u64, 17_497_931, 39_098_049, 47_738_106, 60_706_259, 67_169_056, 71_495_041, 86_617_222]
+        for i in 0u64..blocks.len() {
+            let n = blocks[i].txs.len()
+            // It compares every transaction with what came in.
+            let g = pack_group(GroupJob { seq: 0, part: blocks[i].slot / PART_SLOTS, blocks: [later(blocks[i], 0)], ends_part: false })
+            assert g.fault == "" && g.sigs.len() == n * 64
+            assert g.wrong == 0 && g.unread == 0 && g.whole == 0
+            // The ledger of the first weeks does not say what anything did.
+            assert g.unknown == (if i == 0 { 1 } else { 0 })
+        }
+    }
+}
+
+test "the form of the first year tells what it knows, and no more" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(OLD_FORMS)?
+        let blocks = read_blocks(raw.view_of())?
+        assert message_at(blocks[0], 0).is_empty()
+
+        // Epoch 40: how it ended, its fee and the balances.
+        let d = OldDid.read(message_at(blocks[1], 12).view_of())
+        assert d.err_json() == .Some("{\"InstructionError\":[0,{\"Custom\":0}]}")
+        assert d.fee == 5_000 && d.sol_before.len() == 5 && d.sol_before[0] == 424_644_586_360 && d.sol_after[0] == 424_644_581_360
+        assert d.calls is .None && d.logs is .None && d.no_coins == 3
+
+        // Epoch 90: the calls inside as well.
+        d = OldDid.read(message_at(blocks[2], 2).view_of())
+        assert d.err_json() is .None && d.sol_before.len() == 14 && d.logs is .None && d.no_coins == 3
+        let inside: Vec<(u64, u64)> = []
+        if d.calls is .Some(groups) { for g in groups { inside.push((g.0, g.1.len())) } }
+        assert inside == [(0u64, 2u64), (1, 2), (2, 2), (3, 2), (4, 2)]
+
+        // Epoch 110 and 140: its log.
+        d = OldDid.read(message_at(blocks[3], 0).view_of())
+        assert (d.logs ?? []).len() == 3 && (d.logs ?? [])[0] == "Call BPF program EUqojwWA2rd19FZrzeBncJsm38Jm1hEhE3zsmX3bRc2o"
+        d = OldDid.read(message_at(blocks[4], 45).view_of())
+        assert d.err_json() == .Some("{\"InstructionError\":[1,{\"Custom\":34}]}")
+        assert bytes_hex(d.err.view_of()) == "08000000011900000022000000" && (d.logs ?? []).len() == 11 && d.no_coins == 3
+
+        // Epoch 155: coins, but not yet who owns them.
+        d = OldDid.read(message_at(blocks[5], 54).view_of())
+        assert d.no_coins == 0 && d.calls is .None && (d.logs ?? ["-"]).is_empty() && d.coins_before.len() == 1 && d.coins_after.len() == 1
+        assert d.coins_before[0] == OldCoin { account: 1, mint: "SRMuApVNdxXokk5GT7XD5cUUgXMBCoAz2LHeuAoKWRt", owner: "", program: "", amount: "814842472", decimals: 6, shown: "" }
+
+        // Epoch 165: the form of today, still without the owner.
+        assert !is_older_form(message_at(blocks[6], 28).view_of())
+        d = OldDid.read(message_at(blocks[6], 28).view_of())
+        assert d.coins_before.len() == 4 && d.no_coins == 0
+        assert d.coins_before[0] == OldCoin { account: 7, mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", owner: "", program: "", amount: "13912343291164", decimals: 6, shown: "13912343.291164" }
+        assert d.coins_after[0].amount == "13908598044564"
+    }
+}
+
+test "a message in the older form that is cut off or goes on is not believed" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(OLD_FORMS)?
+        let blocks = read_blocks(raw.view_of())?
+        for m in [message_at(blocks[4], 45), message_at(blocks[5], 54), message_at(blocks[2], 2)] {
+            let whole = m.view_of()
+            assert is_older_form(whole) && OldDid.read_older(whole) is .Some(_)
+            let more = m.clone()
+            more.push(0u8)
+            // Some of them end where one thing more could stand: an empty one is allowed there, and a second one is not.
+            more.push(7u8)
+            assert OldDid.read_older(more.view_of()) is .None
+            let ends: u64 = 0
+            for n in 1u64..whole.len() { if OldDid.read_older(whole[..n]) is .Some(_) { ends += 1 } }
+            // Where an older version ended, and nowhere else.
+            assert ends <= 5
+            for i in 0u64..whole.len() {
+                let bad = m.clone()
+                bad[i] = 255u8
+                let _ = OldDid.read_older(bad.view_of())
+            }
+        }
+        let nothing = OldDid.read([1u8, 0, 0, 0, 99])
+        assert nothing.no_coins == 3 && nothing.calls is .None && nothing.logs is .None && nothing.sol_before.is_empty()
+    }
+}
+
+test "what nobody wrote down in the first years is told as unknown" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood_old_forms_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = std.sys.Fs.read(OLD_FORMS)?
+        let blocks = read_blocks(raw.view_of())?
+        for i in [0u64, 1, 5, 7] { let _ = write_part(dir, blocks[i].slot / PART_SLOTS, [later(blocks[i], 0)])? }
+        let first = sig_of(blocks[0], 0)?
+        let coin = sig_of(blocks[5], 2)?
+        let late = sig_of(blocks[7], 0)?
+        let s = OldStore.open(dir)
+        let parts = s.refresh()
+        let fault = first_years_fault(s, first, coin, late)
+        s.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert parts == 4
+        assert fault == ""
+    }
+}
+
+priv fn first_years_fault(s: OldStore, first: str, coin: str, late: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let nobody = rpc_chain.HistoryOlderClient.disabled()
+    let r = result(answer(s, nobody, post("getTransaction", "[\"$first\"]")))
+    if number(r, "slot") != 1_078_897 || !(field(r, "meta") is .Null) || !(field(r, "blockTime") is .Null) { return "a transaction of the first weeks" }
+    let rest = told(answer(s, nobody, get("/state/tx/$first", "")))
+    if word(rest, "status") != "unknown" || !(field(rest, "blockTime") is .Null) { return "the same at the other door: ${codec.json_to_str(rest)}" }
+    r = result(answer(s, nobody, post("getBlock", "[17497931,{\"transactionDetails\":\"none\"}]")))
+    if !(field(r, "blockHeight") is .Null) || !(field(r, "blockTime") is .Null) || number(r, "parentSlot") != 17_497_930 { return "a block without height and time" }
+    r = result(answer(s, nobody, post("getBlock", "[86617222,{\"transactionDetails\":\"none\"}]")))
+    if number(r, "blockHeight") != 77_813_325 || number(r, "blockTime") != 1_626_011_746 { return "a block with both" }
+    r = field(result(answer(s, nobody, post("getTransaction", "[\"$coin\"]"))), "meta")
+    if !(field(r, "innerInstructions") is .Null) { return "calls that nobody wrote down" }
+    let c = rpc_chain.json_at_cloned(field(r, "preTokenBalances"), 0) ?? .Null
+    if !(field(c, "owner") is .Null) || !(field(c, "programId") is .Null) || word(c, "mint") != "SRMuApVNdxXokk5GT7XD5cUUgXMBCoAz2LHeuAoKWRt" { return "a coin without an owner" }
+    if word(field(c, "uiTokenAmount"), "uiAmountString") != "814.842472" { return "how much of it" }
+    r = field(result(answer(s, nobody, post("getTransaction", "[\"$late\"]"))), "meta")
+    if number(r, "fee") != 5_000 || !(field(r, "innerInstructions") is .Array(_)) { return "a transaction of the second year" }
+    ""
+}

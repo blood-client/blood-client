@@ -147,6 +147,24 @@ test "a transaction with a wrong signature is counted" {
     }
 }
 
+test "wrong signatures of three kinds are all counted, and only they" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read(FIXTURE)?
+        let blocks = read_blocks(raw.view_of())?
+        // One of them has another number in it, one has a number that is too large, and one is made of nothing. They are decided in different places.
+        for b in 0u64..3 {
+            // The first one whose signature stands in front.
+            let at: u64 = 0
+            while blocks[b].txs[at].raw[0] != 1u8 { at += 1 }
+            let (from, to) = if b == 0 { (33u64, 34u64) } else if b == 1 { (33u64, 65u64) } else { (1u64, 65u64) }
+            for i in from..to { blocks[b].txs[at].raw[i] = if b == 0 { blocks[b].txs[at].raw[i] ^ 1u8 } else if b == 1 { 255u8 } else { 0u8 } }
+        }
+        let g = pack_group(GroupJob { seq: 0, part: 0, blocks: move blocks, ends_part: false })
+        assert g.fault == "" && g.unread == 0
+        assert g.wrong == 3
+    }
+}
+
 test "the place in a sorted table is found from any guess" {
     let rows = std.bytes.Bytes.new()
     let plain: Vec<u64> = []

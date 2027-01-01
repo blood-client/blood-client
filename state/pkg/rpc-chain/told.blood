@@ -51,6 +51,9 @@ priv fn ToldTx.state(t: ToldTx) -> history.TxResultState {
 
 priv fn time_json(time: i64) -> codec.JsonValue { if time > 0 { .Int(time) } else { .Null } }
 
+/// Blocks of the first year do not say how many came before them. Only the very first one has none before it.
+priv fn height_json(head: ToldHead) -> codec.JsonValue { if head.height > 0 || head.slot == 0 { .Uint(head.height) } else { .Null } }
+
 /// The signature that `getTransaction` asks for. Fails as the method itself does if the question is no good one.
 pub fn told_transaction_asked(params: codec.JsonValue) -> codec.Signature fails { ChainRpcError } {
     let (sig, _, _) = parse_get_transaction_params(params)?
@@ -61,7 +64,7 @@ pub fn told_transaction_asked(params: codec.JsonValue) -> codec.Signature fails 
 pub fn told_transaction(params: codec.JsonValue, slot: u64, time: i64, t: ToldTx) -> ChainRpcOutcome fails { ChainRpcError } {
     let (_, _, form) = parse_get_transaction_params(params)?
     let written = format_tx_full_resolved(form, t.raw.view_of(), t.resolved(), t.state(), t.effect)?
-    let out = assemble_get_transaction_outcome(slot, .None, .Some(time), move written)
+    let out = assemble_get_transaction_outcome(slot, .None, if time > 0 { .Some(time) } else { .None }, move written)
     ChainRpcOutcome { result: move out.result, blood: .None }
 }
 
@@ -76,7 +79,7 @@ pub fn told_block_asked(params: codec.JsonValue) -> (u64, bool) fails { ChainRpc
 pub fn told_block(params: codec.JsonValue, head: ToldHead, signatures: [codec.Signature], txs: [ToldTx]) -> ChainRpcOutcome fails { ChainRpcError } {
     let form = BlockForm.read(params)?
     let fields: Vec<(str, codec.JsonValue)> = [
-        ("blockHeight", .Uint(head.height)),
+        ("blockHeight", height_json(head)),
         ("blockTime", time_json(head.time)),
         ("blockhash", .Str(codec.key_to_base58(head.blockhash))),
         ("parentSlot", .Uint(head.parent)),
@@ -140,7 +143,7 @@ pub fn ToldRow.rest_json(r: ToldRow) -> codec.JsonValue {
     ]
     if r.is_known { fields.push(("err", err_option_to_json(r.err_json))) }
     fields.push(("memo", json_opt_str(r.memo)))
-    fields.push(("blockTime", .Int(r.time)))
+    fields.push(("blockTime", time_json(r.time)))
     fields.push(("confirmationStatus", .Str("finalized")))
     .Object(move fields)
 }
@@ -165,7 +168,7 @@ pub fn told_rest_block(head: ToldHead, rows: [ToldRow], votes: u64) -> codec.Jso
         ("slot", .Uint(head.slot)),
         ("blockhash", .Str(codec.key_to_base58(head.blockhash))),
         ("parentSlot", .Uint(head.parent)),
-        ("blockTime", .Int(head.time)),
+        ("blockTime", time_json(head.time)),
         ("txCount", .Uint(rows.len() + votes)),
         ("signatures", .Array(move signatures)),
         ("transactions", .Array(move txs)),
@@ -194,7 +197,7 @@ pub fn told_rest_tx(slot: u64, time: i64, t: ToldTx, is_archived: bool) -> codec
     let fields: Vec<(str, codec.JsonValue)> = [
         ("found", .Bool(true)),
         ("slot", .Uint(slot)),
-        ("blockTime", .Int(time)),
+        ("blockTime", time_json(time)),
         ("fee", .Uint(fee)),
         ("execVerified", .Bool(is_known)),
         ("status", .Str(move word)),
