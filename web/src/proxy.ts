@@ -13,7 +13,7 @@ const X_BOT = /^Twitterbot\b/;
 /** Changes whenever `public/og.jpg` does, so apps that cached an older preview fetch the new image. */
 const PICTURE = "/og.jpg?v=9";
 /** Pages with a picture of their own in `public`. */
-const OF_A_PAGE: Record<string, string> = { "/hackathon": "/hackathon.jpg?v=1" };
+const OF_A_PAGE: Record<string, string> = { "/hackathon": "/hackathon.jpg?v=2" };
 /** A coin's address. */
 const COIN = /^\/[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Apps keep a picture for as long as they like, so the card of a coin gets a new address every ten minutes. */
