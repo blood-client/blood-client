@@ -91,6 +91,11 @@ pub fn epoch_began(from: u64, to: u64) -> bool {
     from < start.saturating_add(REWARD_SLOTS) && to >= start
 }
 
+/// Whether the rewards of an epoch may have been paid between the two slots. In the first epoch of a chain there are none.
+priv fn rewards_were_paid(from: u64, to: u64) -> bool {
+    to >= SLOTS_PER_EPOCH && epoch_began(from, to)
+}
+
 /// Accounts written by the Solana runtime without a transaction because of `vote_account`:
 /// the vote account itself, its validator identity (node), and for VoteState v4 (`version == 3`)
 /// the inflation-reward collector and block-fee collector.
@@ -2325,7 +2330,7 @@ priv fn step_layer_exact_core(
     // At the start of an epoch the chain pays the rewards of more than a million stake accounts, and no block names them. That does not make them
     // accounts that it writes all the time.
     let untold_keys: Vec<codec.Key> = []
-    if track_untold && told && last_is_known && !epoch_began(old_x, slot) {
+    if track_untold && told && last_is_known && !rewards_were_paid(old_x, slot) {
         let touched_window = exact_touched_between(e, old_x, slot)
         let check_untold: Map<codec.Key, bool> = Map.new()
         for k in changed_keys {
