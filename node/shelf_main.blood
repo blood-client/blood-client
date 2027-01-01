@@ -6,7 +6,7 @@
 ///   PORT=<number>         where it listens on 127.0.0.1, 8098 unless set
 ///   NODE=<ip:port>        where our node answers, 127.0.0.1:8090 unless set
 ///   URL=<address>         how it is called from outside, https://node.bloodclient.app unless set
-///   OPEN=1                it takes files. Without it they can only be read
+///   OPEN=1                it takes files for coins. Without it they can only be read. Entries for the hackathon are always taken
 ///   LOCAL=1               the page on http://localhost:4725 may hand something in too
 ///
 /// One thread talks with everybody, and another one writes, so nobody who reads has to wait for the disk. The third one is
@@ -623,7 +623,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
     }
     let where = std.sys.Env.var_non_empty("NODE") ?? "127.0.0.1:8090"
     let node = std.sys.SocketAddr.parse(where) ?? fail std.sys.io(.Invalid, where)
-    for folder in ["i", "m", "new/i", "new/m", "new/c"] { std.sys.Fs.make_dir_all("${rules.root}/$folder")? }
+    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries"] { std.sys.Fs.make_dir_all("${rules.root}/$folder")? }
     let port = (digits(std.bytes.of_str(std.sys.Env.var_non_empty("PORT") ?? "")) ?? 8098).to_u16()
     let listener = listen(port)?
     defer std.sys.Net.close_quiet(move listener)
@@ -653,7 +653,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
     }
     defer keeping.join()
     defer line.close()
-    let state = if rules.is_open { "open" } else { "closed, it can only be read" }
+    let state = if rules.is_open { "open" } else { "closed for coins, their files can only be read" }
     std.sys.Stdio.eprintln("the shelf is $state. ${rules.root} has ${free_on(rules.root) / 1_000_000_000} GB of room, port $port")
     while true { desk.turn(listener, mut poll, line, SECOND_NS)? }
 }

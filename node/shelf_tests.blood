@@ -15,7 +15,7 @@ priv fn rules() -> Rules {
 }
 
 priv fn lay_out() needs { std.sys.Fs } fails { std.sys.IoError } {
-    for folder in ["i", "m", "new/i", "new/m", "new/c"] { std.sys.Fs.make_dir_all("/shelf/$folder")? }
+    for folder in ["i", "m", "new/i", "new/m", "new/c", "entries"] { std.sys.Fs.make_dir_all("/shelf/$folder")? }
 }
 
 priv fn count(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/shelf/$folder")?.len() }
@@ -179,6 +179,46 @@ test "a text cannot make a page do something" {
         for _ in 0..1_000 { long.push_str("a") }
         assert said_to("{\"description\":\"${long.to_str()?}\",$rest") == "413 {\"error\":\"The description is too long.\"}"
         assert count("new/m")? == 3
+    }
+}
+
+/// An entry for the hackathon that lacks nothing, with these fields first. Of two with one name the first counts.
+priv fn entry(first: str) -> str { "{$first\"name\":\"Drip\",\"kind\":\"Alerts\",\"about\":\"Rings when a wallet buys.\",\"link\":\"https://drip.example\",\"contact\":\"@drip\",\"wallet\":\"$MINT\"}" }
+
+test "an entry for the hackathon is kept the way it was sent, and nothing else gets in" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        lay_out()?
+        let sent = entry("")
+        let answer = said(.Entry, std.bytes.of_str(entry("\"extra\":[1,{\"name\":\"x\"}],\"video\":\"\",")))
+        assert answer.starts_with("200 {\"entry\":\"")
+        let name = answer[14..answer.len() - 2].clone()
+        assert std.sys.Fs.read_text("/shelf/entries/$name.json")? == sent
+        assert name.ends_with(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(sent))[0..4]))
+        // The same once more, later: both are there, and the name says which one is the later.
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert said(.Entry, std.bytes.of_str(sent)).starts_with("200")
+        assert count("entries")? == 2
+        // No path leads to them.
+        for path in ["/entries/$name.json", "/i/../entries/$name.json", "/m/$name", "/shelf/entry/$name"] { assert !is_name(path) }
+    }
+}
+
+test "an entry needs a name, what it does, where it is, and who made it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        lay_out()?
+        for (first, why) in [
+            ("\"name\":\"\",", "The entry has no name."),
+            ("\"about\":\"\",", "The entry has no about."),
+            ("\"contact\":\"\",", "The entry has no contact."),
+            ("\"wallet\":\"\",", "The entry has no wallet."),
+            ("\"wallet\":\"my wallet\",", "This is not the address of a wallet."),
+            ("\"link\":\"\",", "The entry has neither a link nor a repository."),
+            ("\"link\":\"javascript:alert(1)\",", "The link has to be a link."),
+            ("\"github\":\"github.com/a/b\",", "The github has to be a link."),
+        ] { assert said(.Entry, std.bytes.of_str(entry(first))) == "400 {\"error\":\"$why\"}" }
+        assert said(.Entry, b"{") == "400 {\"error\":\"This is not the JSON of an entry.\"}"
+        assert said(.Entry, std.bytes.of_str(entry("\"link\":\"\",\"github\":\"https://github.com/a/b\","))).starts_with("200")
+        assert count("entries")? == 1
     }
 }
 
@@ -659,6 +699,11 @@ test "a closed shelf takes nothing, and still gives what it has" {
         let answer = s.asked(post("/shelf/picture", 2_000_000, png(2_000_000)))?
         assert starts(answer, "403") && head_of(answer).contains("access-control-allow-origin: https://bloodclient.app\r\n")
         assert starts(s.asked(post("/shelf/coin", 2, b"{}"))?, "403")
+        // That is only about coins. Entries for the hackathon are taken, and another page cannot send one.
+        let sent = entry("")
+        let taken = s.asked(post("/shelf/entry", sent.len(), std.bytes.of_str(sent)))?
+        assert starts(taken, "200") && head_of(taken).contains("access-control-allow-origin: https://bloodclient.app\r\n") && count("entries")? == 1
+        assert starts(s.asked(get("/shelf/entry", ""))?, "405") && starts(s.asked(get("/entries/", ""))?, "404")
         assert starts(s.asked(get("/i/$GIF_NAME", ""))?, "200")
         assert count("new/i")? == 1
         // It also says whether the keeper has seen the chain in the last ten minutes.

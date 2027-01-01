@@ -3,6 +3,7 @@
 ///
 ///   POST /shelf/picture   a png, jpg, gif or webp as it is         {"picture":"<url>/i/<40 hex of its hash>.<ending>"}
 ///   POST /shelf/coin      what a coin says about itself, as JSON   {"uri":"<url>/m/<8 signs of its hash>"}
+///   POST /shelf/entry     a project for the hackathon, as JSON     {"entry":"<when it came>-<8 hex of its hash>"}
 ///   GET  /i/<name>        a picture, whole or a part of it
 ///   GET  /m/<name>        the text of a coin, as pump.fun writes it for its own
 ///   GET  /shelf/health    whether it takes files, and whether it sees which coins are out
@@ -12,6 +13,9 @@
 /// Anybody can hand something in. So it waits in `new` at first, where everybody can read it already, and a mark says which
 /// coin it is for. When that coin is on the chain, its files move to those that stay for good. What nobody launches with
 /// goes again (shelf_keeper.blood).
+///
+/// An entry for the hackathon says how somebody can be reached. So it lies in a folder of its own, which no path leads to, and it
+/// stays there.
 namespace bloodclient.shelf
 
 /// The biggest body that is taken. pump.fun itself takes no bigger picture.
@@ -36,7 +40,7 @@ struct Rules {
     root: str
     /// What stands before /i/ and /m/ when somebody asks from outside.
     url: str
-    /// Whether it takes files. Reading always works.
+    /// Whether it takes files for coins. Reading always works, and entries for the hackathon are always taken.
     is_open: bool
     /// The pages that may hand something in from a browser.
     origins: Vec<str>
@@ -57,7 +61,7 @@ struct No {
 
 /// Where something can be handed in.
 @derive(Copy, Eq)
-enum Door { Picture, Coin }
+enum Door { Picture, Coin, Entry }
 
 /// What the launch page says about a coin.
 struct Coin {
@@ -288,6 +292,46 @@ fn coin_of(body: [u8], rules: Rules) -> Coin needs { std.sys.Fs } fails { No, st
     Coin { mint, text: move text, length: SHORT + pad, picture }
 }
 
+/// What somebody says about a project for the hackathon. The text is written anew out of it, and what is empty is left out.
+fn entry_of(body: [u8]) -> std.bytes.Bytes fails { No } {
+    let text = std.bytes.Bytes.new()
+    let has_place = false
+    try {
+        let said = std.json.Cursor.new(body)
+        for key in ["name", "kind", "about", "link", "github", "video", "contact", "wallet"] {
+            let value = said.str_or(key, "")?
+            if value.is_empty() {
+                if key != "name" && key != "about" && key != "contact" && key != "wallet" { continue }
+                fail No { status: "400 Bad Request", why: "The entry has no $key." }
+            }
+            // Whoever reads this makes a link of it, as with a coin.
+            if (key == "link" || key == "github" || key == "video") && !value.starts_with("https://") && !value.starts_with("http://") {
+                fail No { status: "400 Bad Request", why: "The $key has to be a link." }
+            }
+            if key == "wallet" && !is_address(value) { fail No { status: "400 Bad Request", why: "This is not the address of a wallet." } }
+            has_place = has_place || key == "link" || key == "github"
+            text.push_str(if text.is_empty() { "{" } else { "," })
+            std.json.push_str(mut text, key)
+            text.push_str(":")
+            std.json.push_str(mut text, value)
+        }
+    } catch {
+        std.json.Bad { .. } => fail No { status: "400 Bad Request", why: "This is not the JSON of an entry." },
+        _ => ?
+    }
+    if !has_place { fail No { status: "400 Bad Request", why: "The entry has neither a link nor a repository." } }
+    if text.len() > TEXT_MAX { fail No { status: "413 Content Too Large", why: "The text is too long." } }
+    text.push_str("}")
+    text
+}
+
+/// Puts an entry to the others and says its name. Whoever sends it again has two there, and the later one counts.
+fn keep_entry(text: [u8], root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let name = "${std.sys.Clock.wall().ns / 1_000_000}-${std.enc.hex_str(std.crypto.sha256(text)[0..4])}"
+    std.sys.Fs.write_durable("$root/entries/$name.json", text, .Stable)?
+    name
+}
+
 /// Whether this is an address the way everybody writes it. The node takes no other, and it is asked for many at once.
 priv fn is_address(text: str) -> bool {
     bloodclient.key_from(std.bytes.of_str(text)) is .Some(key) && bloodclient.base58(key) == text
@@ -307,6 +351,7 @@ fn keep(door: Door, body: [u8], more: str, rules: Rules) -> std.bytes.Bytes need
         let said = match door {
             .Picture => "{\"picture\":\"${rules.url}/i/${keep_picture(body, rules.root)?}\"}",
             .Coin => "{\"uri\":\"${rules.url}/m/${keep_coin(coin_of(body, rules)?, rules.root)?}\"}",
+            .Entry => "{\"entry\":\"${keep_entry(entry_of(body)?.view_of(), rules.root)?}\"}",
         }
         return say("200 OK", said, more)
     } catch {
@@ -372,10 +417,17 @@ fn asked(head: [u8]) -> ([u8], [u8]) from { head } {
     (head[0..a], head[from..std.bytes.find_byte(head, from, to, '?')])
 }
 
+/// The door behind a path, if something can be handed in there.
+priv fn door_of(path: [u8]) -> Option<Door> {
+    if path.eq(b"/shelf/picture") { return .Some(.Picture) }
+    if path.eq(b"/shelf/coin") { return .Some(.Coin) }
+    if path.eq(b"/shelf/entry") { .Some(.Entry) } else { .None }
+}
+
 /// Which pages may read the answer: every one what lies here, and only ours what comes of handing something in.
 fn readers(head: [u8], rules: Rules) -> str {
     let (_, path) = asked(head)
-    if !path.eq(b"/shelf/picture") && !path.eq(b"/shelf/coin") { return "access-control-allow-origin: *\r\n" }
+    if door_of(path) is .None { return "access-control-allow-origin: *\r\n" }
     let (from, to) = bloodclient.header(head, b"origin") ?? (0, 0)
     for origin in rules.origins {
         if head[from..to].eq(std.bytes.of_str(origin)) { return "access-control-allow-origin: $origin\r\nvary: origin\r\n" }
@@ -396,11 +448,14 @@ fn plan(head: [u8], more: str, rules: Rules) -> Plan needs { std.sys.Fs, std.sys
         let may = "access-control-allow-methods: GET, HEAD, POST\r\naccess-control-allow-headers: content-type, range\r\naccess-control-max-age: 86400\r\n"
         return .Say(say("200 OK", "{}", "$more$may"))
     }
-    let door: Option<Door> = if path.eq(b"/shelf/picture") { .Some(.Picture) } else if path.eq(b"/shelf/coin") { .Some(.Coin) } else { .None }
-    if door is .Some(door) {
-        let (most, too_long) = if door == .Picture { (BODY_MAX, "A picture can have 15 MB at most.") } else { (6 * TEXT_MAX, "The description is too long.") }
+    if door_of(path) is .Some(door) {
+        let (most, too_long): (u64, str) = match door {
+            .Picture => (BODY_MAX, "A picture can have 15 MB at most."),
+            .Coin => (6 * TEXT_MAX, "The description is too long."),
+            .Entry => (6 * TEXT_MAX, "The text is too long."),
+        }
         if !method.eq(b"POST") { fail No { status: "405 Method Not Allowed", why: "This only takes a POST." } }
-        if !rules.is_open { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
+        if !rules.is_open && door != .Entry { fail No { status: "403 Forbidden", why: "The shelf takes no files at the moment." } }
         let .Some((from, to)) = bloodclient.header(head, b"content-length") else {
             fail No { status: "411 Length Required", why: "The request has to say how long it is." }
         }
