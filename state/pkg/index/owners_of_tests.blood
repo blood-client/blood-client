@@ -1,0 +1,186 @@
+// The owners of a mint shard out of the index of the wallets' token accounts (`owners_of.blood`).
+namespace index
+
+priv const OT_SHARD: u64 = 10u64
+
+priv fn ot_account(i: u64) -> codec.Key { acct_key_spread(i * 7u64 + 1u64) }
+priv fn ot_owner(i: u64) -> codec.Key { key_in_idx_shard(i * 11u64 % 64u64, 100u64 + i % 37u64) }
+/// Four coins in our shard, and every ninth account belongs to a coin of another one.
+priv fn ot_mint(i: u64) -> codec.Key { if i % 9u64 == 8u64 { key_in_idx_shard(OT_SHARD + 1u64, 5u64) } else { key_in_idx_shard(OT_SHARD, 1u64 + i % 4u64) } }
+priv fn ot_made(i: u64, owner: codec.Key, amount: u64) -> codec.StoredAccount { token_acct(codec.SPL_TOKEN_PROGRAM_ID, ot_mint(i), owner, amount, .None) }
+
+/// One wallet and its token accounts, as they stand on a page of the index.
+priv fn ot_row(mut page: std.bytes.Bytes, wallet: codec.Key, list: [(u64, u32)]) {
+    page.push_bytes(wallet.bytes)
+    page.push_u32_le(list.len().to_u32())
+    for r in list { page.push_u64_le(r.0); page.push_u32_le(r.1) }
+}
+
+/// What stands in the folder after the pieces of a fold that came to nothing are gone.
+priv fn ot_leftovers(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0u64
+    for e in std.sys.Fs.list(dir)? { if e.name.contains("blood-tmp") { n += 1u64 } }
+    n
+}
+
+test "the owners out of the wallets' index are those that the accounts say, and only what has changed since is asked from the accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("owners-of-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+        let n: u64 = 900u64
+        let truth: Map<codec.Key, codec.StoredAccount> = Map.new()
+        let base: Vec<(codec.Key, codec.StoredAccount)> = []
+        let none: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let made: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 0u64..n {
+            let a = ot_made(i, ot_owner(i), i * 13u64 % 50u64)
+            truth.insert(ot_account(i), clone_account(a))
+            base.push((ot_account(i), clone_account(a)))
+            none.push((ot_account(i), .None))
+            made.push((ot_account(i), .Some(move a)))
+        }
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 200u64, base)?
+        let first = IndexStore.open(idx_dir)?
+        first.apply_changes(200u64, none, made)?
+        first.flush_deltas()?
+        for sh in 0u64..INDEX_SHARDS {
+            let _ = first.compact_one_shard(INDEX_FAMILY_OWNER, sh)?
+            let _ = first.compact_one_shard(INDEX_FAMILY_MINT, sh)?
+        }
+        // So a shard stands there that was written by the version before.
+        std.sys.Fs.remove(std.path.join(idx_dir, mint_owner_shard_filename(OT_SHARD, 1u64)))?
+        let idx = IndexStore.open(idx_dir)?
+        assert idx.mint_shard_needing_owners_from(0u64) == .Some(OT_SHARD)
+
+        // Meanwhile: one gets another owner, one is closed, one is new, and one only has another amount.
+        let changes: [(u64, Option<codec.StoredAccount>); 4] = [
+            (0u64, .Some(ot_made(0u64, ot_owner(5u64), 0u64))), (1u64, .None),
+            (n, .Some(ot_made(n, ot_owner(9u64), 77u64))), (2u64, .Some(ot_made(2u64, ot_owner(2u64), 88u64))),
+        ]
+        let lth = store.lthash()
+        let batch: Vec<accounts.AccountChange> = []
+        let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for c in changes {
+            let k = ot_account(c.0)
+            let was: Option<codec.StoredAccount> = .None
+            if truth.get_view(k) is .Some(a) {
+                lth.sub_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+                was = .Some(clone_account(a))
+            }
+            old_rows.push((k, move was))
+            let now: Option<codec.StoredAccount> = .None
+            let to_store: Option<codec.StoredAccount> = .None
+            let _ = truth.remove(k)
+            if c.1 is .Some(a) {
+                lth.add_account(k.bytes, a.owner.bytes, a.lamports, a.executable, a.data.view_of())
+                now = .Some(clone_account(a))
+                to_store = .Some(clone_account(a))
+                truth.insert(k, clone_account(a))
+            }
+            new_rows.push((k, move now))
+            batch.push(accounts.AccountChange { key: k, account: move to_store })
+        }
+        let _ = store.apply_layer(accounts.LayerBatch { base_slot: 200u64, slot: 201u64, expected_lthash: .Some(accounts.clone_lthash(lth)), changes: move batch })?
+        idx.apply_changes(201u64, old_rows, new_rows)?
+        idx.flush_deltas()?
+
+        let begun = idx.begin_fold(INDEX_FAMILY_MINT, OT_SHARD)?
+        let .Some(fold) = move begun else { assert false; return }
+        assert fold.needs_owner_backfill()
+        let (shard, known, asked) = fold.write_with_owners(store.view(), idx.snapshot_view(), { => true })?
+        // The closed one still stands in the old file. Nobody asks for it, for the new file has no row of it.
+        assert known == 801u64 && asked == 3u64
+        let retired = idx.finish_fold(move fold, move shard)?
+        remove_paths_quiet(retired.view_of())
+        assert idx.has_mint_owners_for_shard(OT_SHARD)
+
+        let seen: u64 = 0u64
+        for m in 1u64..5u64 {
+            let e = idx.snapshot_view().mint_entries(key_in_idx_shard(OT_SHARD, m), 2_000u64, 2_000u64)?
+            assert e.has_all_owners
+            for item in e.items {
+                let right = false
+                truth.for_each { k, a =>
+                    if key_prefix8(k) == item.prefix8 {
+                        if codec.parse_token_account_meta(a.owner, a.data.view_of()) is .Some(meta) {
+                            right = meta.mint == key_in_idx_shard(OT_SHARD, m) && meta.amount == item.amount && item.owner == .Some(meta.owner)
+                        }
+                    }
+                }
+                assert right
+                seen += 1u64
+            }
+        }
+        assert seen == 800u64
+        // It survives a new start.
+        let again = IndexStore.open(idx_dir)?
+        assert again.has_mint_owners_for_shard(OT_SHARD)
+        assert ot_leftovers(idx_dir)? == 0u64
+    }
+}
+
+test "a stop breaks the reading of the owners off and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("owners-stop-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+        let a = ot_made(0u64, ot_owner(0u64), 3u64)
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 200u64, [(ot_account(0u64), clone_account(a))])?
+        let first = IndexStore.open(idx_dir)?
+        first.apply_changes(200u64, [(ot_account(0u64), .None)], [(ot_account(0u64), .Some(move a))])?
+        first.flush_deltas()?
+        for sh in 0u64..INDEX_SHARDS {
+            let _ = first.compact_one_shard(INDEX_FAMILY_OWNER, sh)?
+            let _ = first.compact_one_shard(INDEX_FAMILY_MINT, sh)?
+        }
+        std.sys.Fs.remove(std.path.join(idx_dir, mint_owner_shard_filename(OT_SHARD, 1u64)))?
+        let idx = IndexStore.open(idx_dir)?
+        let .Some(fold) = idx.begin_fold(INDEX_FAMILY_MINT, OT_SHARD)? else { assert false; return }
+        // Stopped at the first look, and stopped between the two files.
+        assert (try fold.write_with_owners(store.view(), idx.snapshot_view(), { => false })) is .Err(_)
+        let looks: u64 = 0u64
+        let late = try fold.write_with_owners(store.view(), idx.snapshot_view(), { =>
+            looks += 1u64
+            looks < 2u64
+        })
+        assert late is .Err(_) && looks == 2u64
+        assert ot_leftovers(idx_dir)? == 0u64
+        // Views from another slot are no use, and nothing has changed that would be worth a new file.
+        commit_accounts_base(mut store, 300u64, [(ot_account(0u64), ot_made(0u64, ot_owner(0u64), 3u64))])?
+        assert (try fold.write_with_owners(store.view(), idx.snapshot_view(), { => true })) is .Err(_)
+        assert !idx.has_mint_owners_for_shard(OT_SHARD)
+    }
+}
+
+test "an owner that two name, or that stands for two accounts, is not sure" {
+    let o = OwnersOf.new([9u64 << 40u64, 7u64 << 50u64, 7u64 << 50u64, 0u64, 0xffff_ffff_ffff_ffffu64])
+    assert o.counts() == (4u64, 4u64)
+    let a = ot_owner(1u64)
+    let b = ot_owner(2u64)
+    let page = std.bytes.Bytes.with_capacity(400u64)
+    ot_row(mut page, a, [(0u64, 1u32), (5u64, 1u32), (9u64 << 40u64, 2u32)])
+    ot_row(mut page, b, [(7u64 << 50u64, 1u32), (0xffff_ffff_ffff_ffffu64, 1u32)])
+    o.take_page(5u32, page.view_of())?
+    assert o.owner_of(0u64) == .Some(a) && o.owner_of(7u64 << 50u64) == .Some(b) && o.owner_of(0xffff_ffff_ffff_ffffu64) == .Some(b)
+    // Two accounts with the same first bytes, and one that is not ours.
+    assert o.owner_of(9u64 << 40u64) is .None && o.owner_of(5u64) is .None
+    assert o.counts() == (4u64, 1u64)
+    let second = std.bytes.Bytes.with_capacity(100u64)
+    ot_row(mut second, a, [(7u64 << 50u64, 1u32)])
+    o.take_page(1u32, second.view_of())?
+    o.leave_open(0u64)
+    assert o.owner_of(7u64 << 50u64) is .None && o.owner_of(0u64) is .None && o.counts() == (4u64, 3u64)
+    // A page that says another number of rows than it has is broken.
+    assert (try o.take_page(2u32, second.view_of())) is .Err(_)
+    assert (try o.take_page(1u32, second.view_of()[..40u64])) is .Err(_)
+}

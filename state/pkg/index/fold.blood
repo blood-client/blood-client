@@ -25,6 +25,10 @@ pub fn IndexFold.slot(f: IndexFold) -> u64 {
     f.slot
 }
 
+pub fn IndexFold.shard(f: IndexFold) -> u64 {
+    f.shard
+}
+
 /// True when this mint shard lacks a paired `.bsio` companion (or has log frames without owner deltas)
 /// and should resolve owners from `AccountSnapshotView` during off-lock `write_with_accounts`.
 pub fn IndexFold.needs_owner_backfill(f: IndexFold) -> bool {
@@ -332,11 +336,36 @@ pub fn IndexFold.write_with_accounts(
 ) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
     if f.needs_owner_backfill() {
         compact_mint_shard_backfill_stream(
-            f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of(), acct_view, !f.mint_rows.is_empty(),
+            f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of(), acct_view, !f.mint_rows.is_empty(), .None,
         )?
     } else {
         f.write()?
     }
+}
+
+/// The same, but nearly all owners come out of the index of the wallets' token accounts (`owners_of.blood`): minutes on mainnet instead of half an hour.
+/// Both views have to be from the slot of the fold. `go_on` says whether it is still wanted. Also gives how many accounts the shard has, and how many of
+/// them had to be asked themselves.
+pub fn IndexFold.write_with_owners(
+    f: IndexFold,
+    acct_view: accounts.AccountSnapshotView,
+    idx_view: IndexSnapshotView,
+    go_on: () -> bool,
+) -> (Option<IndexShardMeta>, u64, u64) needs { std.sys.Fs } fails { IndexError } {
+    if !f.needs_owner_backfill() { return (f.write()?, 0u64, 0u64) }
+    if idx_view.slot != f.slot || idx_view.dir != f.dir || acct_view.slot != f.slot {
+        if f.mint_rows.is_empty() { fail IndexError.Io { msg: "mint owner backfill skipped: the views are from another slot" } }
+        return (f.write()?, 0u64, 0u64)
+    }
+    let accounts: Vec<u64> = Vec.with_capacity(f.mint_rows.len() + (match f.old { .Some(m) => m.entry_count, .None => 0u64 }))
+    if f.old is .Some(meta) { accounts_of_mint_shard(f.dir, meta, mut accounts, go_on)? }
+    for r in f.mint_rows { if r.3 > 0i64 { accounts.push(r.2) } }
+    let known = idx_view.owners_of(move accounts, go_on)?
+    let (n, open) = known.counts()
+    let made = compact_mint_shard_backfill_stream(
+        f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of(), acct_view, !f.mint_rows.is_empty(), .Some(move known),
+    )?
+    (move made, n, open)
 }
 
 priv fn file_name_of(meta: Option<IndexShardMeta>) -> str {

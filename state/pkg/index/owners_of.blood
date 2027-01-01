@@ -1,0 +1,178 @@
+// Who owns the token accounts of one mint shard.
+//
+// The file that lists the holders of a coin by their wallets needs the owner of every token account, and only the account itself names it. On mainnet a
+// shard has twelve million of them: asked one by one, that takes half an hour, and the disk is so busy with it that blocks come late. The index of the
+// wallets' token accounts knows the same the other way round. So its files are read once, from one end to the other and in the order in which they lie
+// on the disk, and what they say about our accounts is taken down. What they cannot say for sure is asked from the accounts, as before.
+namespace index
+
+/// Nobody has named an owner.
+priv const OWNER_NOBODY: u32 = 0u32
+/// Two have named it, or it has changed since the files were written. Then only the account itself counts.
+priv const OWNER_UNSURE: u32 = 0xffff_ffffu32
+priv const OWNERS_MARK_BITS: u64 = 27u64
+priv const OWNERS_START_BITS: u64 = 20u64
+/// How much of a file is read at once.
+priv const OWNERS_READ_BYTES: u64 = 4_194_304u64
+/// One account of so many is asked all the same. If it ever says something else, none of it is used.
+priv const OWNERS_PROBE_EVERY: u64 = 4_096u64
+
+/// The owners of some token accounts, each of them known by the first eight bytes of its address.
+pub struct OwnersOf {
+    priv accounts: Vec<u64>
+    /// Where in `accounts` those with the same first 20 bits begin. Addresses are spread evenly, so such a stretch is short.
+    priv starts: Vec<u32>
+    /// One bit for all addresses with the same first 27 bits, set if one of them is ours. Nine of ten questions end here.
+    priv marks: Vec<u64>
+    priv who: Vec<u32>
+    priv owners: Vec<codec.Key>
+}
+
+pub fn OwnersOf.new(move accounts: Vec<u64>) -> OwnersOf {
+    let list = move accounts
+    sort_and_dedup_u64_in_place(mut list)
+    let marks: Vec<u64> = Vec.filled((1u64 << OWNERS_MARK_BITS) / 64u64, 0u64)
+    let starts: Vec<u32> = Vec.filled((1u64 << OWNERS_START_BITS) + 1u64, 0u32)
+    for a in list {
+        let m = a >> (64u64 - OWNERS_MARK_BITS)
+        marks[m / 64u64] = marks[m / 64u64] | (1u64 << (m % 64u64))
+        starts[(a >> (64u64 - OWNERS_START_BITS)) + 1u64] += 1u32
+    }
+    for i in 1u64..starts.len() { starts[i] += starts[i - 1u64] }
+    let who: Vec<u32> = Vec.filled(list.len(), OWNER_NOBODY)
+    OwnersOf { accounts: move list, starts: move starts, marks: move marks, who: move who, owners: [] }
+}
+
+priv fn OwnersOf.place_of(o: OwnersOf, account: u64) -> Option<u64> {
+    let m = account >> (64u64 - OWNERS_MARK_BITS)
+    if (o.marks[m / 64u64] >> (m % 64u64)) & 1u64 == 0u64 { return .None }
+    let b = account >> (64u64 - OWNERS_START_BITS)
+    let lo = o.starts[b].to_u64()
+    let end = o.starts[b + 1u64].to_u64()
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if o.accounts[mid] < account { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < end && o.accounts[lo] == account { .Some(lo) } else { .None }
+}
+
+/// The owner, if it is known for sure.
+pub fn OwnersOf.owner_of(o: OwnersOf, account: u64) -> Option<codec.Key> {
+    let .Some(i) = o.place_of(account) else { return .None }
+    let w = o.who[i]
+    if w == OWNER_NOBODY || w == OWNER_UNSURE { return .None }
+    .Some(o.owners[w.to_u64() - 1u64])
+}
+
+/// Only the account itself may say it.
+pub fn OwnersOf.leave_open(mut o: OwnersOf, account: u64) {
+    if o.place_of(account) is .Some(i) { o.who[i] = OWNER_UNSURE }
+}
+
+/// How many accounts there are, and of how many the owner is not known for sure.
+pub fn OwnersOf.counts(o: OwnersOf) -> (u64, u64) {
+    let open: u64 = 0u64
+    for w in o.who { if w == OWNER_NOBODY || w == OWNER_UNSURE { open += 1u64 } }
+    (o.accounts.len(), open)
+}
+
+/// Takes down what one page of the index of the wallets' token accounts says about ours.
+pub fn OwnersOf.take_page(mut o: OwnersOf, row_count: u32, raw: [u8]) fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    while pos < total {
+        if total - pos < 36u64 { fail IndexError.Io { msg: "truncated bsix v2 prefix run header" } }
+        let owner_at: u64 = pos
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / 12u64 { fail IndexError.Io { msg: "corrupt bsix v2 prefix run_len" } }
+        let named: u32 = 0u32
+        for _ in 0u64..rlen {
+            if o.place_of(std.bytes.load_u64_le(raw, pos)) is .Some(i) {
+                if named == 0u32 {
+                    o.owners.push(read_key32_at(raw, owner_at))
+                    named = o.owners.len().to_u32()
+                }
+                let is_one = std.bytes.load_u32_le(raw, pos + 8u64) == 1u32
+                o.who[i] = if is_one && o.who[i] == OWNER_NOBODY { named } else { OWNER_UNSURE }
+            }
+            pos += 12u64
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() { fail IndexError.Io { msg: "bsix v2 prefix page row_count mismatch" } }
+}
+
+/// The pages from `first` on that lie next to each other, in one read: the bytes, and the page behind the last one.
+priv fn read_pages(fd: std.os.Fd, meta: IndexShardMeta, first: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { IndexError } {
+    let from: u64 = meta.pages[first].offset
+    let len: u64 = 0u64
+    let end: u64 = first
+    while end < meta.pages.len() && len < OWNERS_READ_BYTES && meta.pages[end].offset == from + len {
+        len += meta.pages[end].stored_len.to_u64()
+        end += 1u64
+    }
+    let raw: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, from, len)? } catch { e => fail io_to_index_err("owners: read pages", e) }
+    (move raw, end)
+}
+
+priv fn open_shard(dir: str, meta: IndexShardMeta) -> std.os.Fd needs { std.sys.Fs } fails { IndexError } {
+    try { std.sys.Fs.open(std.path.join(dir, meta.file_name), std.sys.OpenHow.ReadNonBlockNoFollow)? } catch { e => fail io_to_index_err("owners: open shard", e) }
+}
+
+priv fn stopped() -> IndexError { IndexError.Io { msg: "the program stops: the shard is written another time" } }
+
+/// The accounts of a mint shard, as its file has them.
+pub fn accounts_of_mint_shard(dir: str, meta: IndexShardMeta, mut out: Vec<u64>, go_on: () -> bool) needs { std.sys.Fs } fails { IndexError } {
+    let fd = open_shard(dir, meta)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let entries: Vec<(codec.Key, u64, u64, u32)> = []
+    let i: u64 = 0u64
+    while i < meta.pages.len() {
+        if !go_on() { fail stopped() }
+        let (raw, end) = read_pages(fd, meta, i)?
+        for p in i..end {
+            let at = meta.pages[p].offset - meta.pages[i].offset
+            let (rows, page) = decode_bsix_v2_page_bytes(raw.view_of()[at..(at + meta.pages[p].stored_len.to_u64())])?
+            entries.clear()
+            decode_all_mint_entries_from_page(rows, page.view_of(), mut entries)?
+            for e in entries { out.push(e.2) }
+        }
+        i = end
+    }
+}
+
+/// Reads the index of all wallets' token accounts once and says who owns these. `go_on` is asked between two pieces: a stop does not wait for the end.
+pub fn IndexSnapshotView.owners_of(v: IndexSnapshotView, move accounts: Vec<u64>, go_on: () -> bool) -> OwnersOf needs { std.sys.Fs } fails { IndexError } {
+    let o = OwnersOf.new(move accounts)
+    let of_wallets: u64 = INDEX_FAMILY_OWNER.to_u64()
+    for sh in 0u64..v.shards[of_wallets].len() {
+        if v.shards[of_wallets][sh] is .Some(meta) {
+            let fd = open_shard(v.dir, meta)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let i: u64 = 0u64
+            while i < meta.pages.len() {
+                if !go_on() { fail stopped() }
+                let (raw, end) = read_pages(fd, meta, i)?
+                for p in i..end {
+                    let at = meta.pages[p].offset - meta.pages[i].offset
+                    let (rows, page) = decode_bsix_v2_page_bytes(raw.view_of()[at..(at + meta.pages[p].stored_len.to_u64())])?
+                    o.take_page(rows, page.view_of())?
+                }
+                i = end
+            }
+        }
+    }
+    // What has changed since these files were written, or is changing right now.
+    for wallet in v.delta_owner_tokens.keys_view() {
+        if v.delta_owner_tokens.get_view(wallet) is .Some(list) {
+            list.for_each { account, d => if d != 0i64 { o.leave_open(account) } }
+        }
+    }
+    if v.overlay is .Some(ov) {
+        for k in ov.changed.items_view() { o.leave_open(key_prefix8(k)) }
+    }
+    o
+}

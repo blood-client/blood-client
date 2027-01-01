@@ -2319,9 +2319,19 @@ pub fn compact_mint_owner_shard_stream(
     bsix_meta
 }
 
+/// The owner as the index of the wallets' token accounts has it. An entry that stands for several accounts is always looked up.
+priv fn sure_owner(known: Option<OwnersOf>, account: u64, count: u32) -> Option<codec.Key> {
+    if count != 1u32 { return .None }
+    match known {
+        .Some(o) => o.owner_of(account),
+        .None => .None,
+    }
+}
+
 priv fn flush_backfill_batch(
     mut pending: Vec<(codec.Key, u64, u64, u32)>,
     acct_view: accounts.AccountSnapshotView,
+    known: Option<OwnersOf>,
     mut bsix_writer: BsixV2StreamWriter,
     mut bsio_writer: BsioStreamWriter,
     mut backfill_ok: bool,
@@ -2333,7 +2343,7 @@ priv fn flush_backfill_batch(
     if backfill_ok {
         let p8s: Vec<u64> = Vec.with_capacity(pending.len())
         for row in pending {
-            p8s.push(row.2)
+            if sure_owner(known, row.2, row.3) is .None || row.2 % OWNERS_PROBE_EVERY == 0u64 { p8s.push(row.2) }
         }
         sort_and_dedup_u64_in_place(mut p8s)
         let fetched: Vec<(codec.Key, codec.StoredAccount)> = try {
@@ -2362,6 +2372,11 @@ priv fn flush_backfill_batch(
         let cnt = row.3
         bsix_writer.push_mint_entry(m, amt, p8, cnt)?
         if backfill_ok {
+            let from_index: Option<codec.Key> = sure_owner(known, p8, cnt)
+            if from_index is .Some(owner) && p8 % OWNERS_PROBE_EVERY != 0u64 {
+                bsio_writer.push_entry(m, amt, p8, owner, 1u32)?
+                continue
+            }
             let owners: Vec<(codec.Key, u32)> = []
             let matched_sum: u64 = 0u64
             if by_p8.get_view(p8) is .Some(metas) {
@@ -2386,7 +2401,11 @@ priv fn flush_backfill_batch(
                     }
                 }
             }
-            if matched_sum == cnt.to_u64() {
+            let is_as_told = match from_index {
+                .Some(owner) => owners.len() == 1u64 && owners[0u64].0 == owner,
+                .None => true,
+            }
+            if matched_sum == cnt.to_u64() && is_as_told {
                 if owners.len() > 1u64 {
                     owners.sort_by { a, b => compare_keys(a.0, b.0) }
                 }
@@ -2416,6 +2435,7 @@ pub fn compact_mint_shard_backfill_stream(
     delta_rows: [(codec.Key, u64, u64, i64)],
     acct_view: accounts.AccountSnapshotView,
     has_bsix_deltas: bool,
+    known: Option<OwnersOf>,
 ) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
     if acct_view.slot != slot {
         if !has_bsix_deltas {
@@ -2480,7 +2500,7 @@ pub fn compact_mint_shard_backfill_stream(
                                 if dval > 0i64 {
                                     pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
                                     if pending.len() >= BACKFILL_BATCH_SIZE {
-                                        flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                                        flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
                                     }
                                 }
                                 di += 1u64
@@ -2497,7 +2517,7 @@ pub fn compact_mint_shard_backfill_stream(
                         if net > 0i64 {
                             pending.push((om, oamt, op8, clamp_i64_to_u32(net)))
                             if pending.len() >= BACKFILL_BATCH_SIZE {
-                                flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                                flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
                             }
                         }
                         ei += 1u64
@@ -2515,13 +2535,13 @@ pub fn compact_mint_shard_backfill_stream(
             if dval > 0i64 {
                 pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
                 if pending.len() >= BACKFILL_BATCH_SIZE {
-                    flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                    flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
                 }
             }
             di += 1u64
         }
         if !pending.is_empty() {
-            flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+            flush_backfill_batch(mut pending, acct_view, known, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
         }
         .None
     } catch {

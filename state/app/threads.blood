@@ -6713,9 +6713,21 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                 let PendingIndexFold { fold, pinned_views } = move p
                 let write_res: Result<Option<index.IndexShardMeta>, index.IndexError> = match move pinned_views {
                     .Some(sv_ref) => {
-                        let r = sv_ref.with { sv => try fold.write_with_accounts(sv.acct_view) }
+                        let since = std.sys.Clock.now()
+                        let r = sv_ref.with { sv => try fold.write_with_owners(sv.acct_view, sv.idx_view, { => !stop_flag.is_stopped() }) }
                         std.sync.Shared.release(move sv_ref)
-                        move r
+                        match move r {
+                            .Ok(w) => {
+                                let (made, of_shard, asked) = move w
+                                std.sys.Stdio.eprintln("the owners of a mint shard are read: shard=${fold.shard()} accounts=$of_shard asked_themselves=$asked took_ms=${millis_since(since)}")
+                                .Ok(move made)
+                            },
+                            .Err(e) => {
+                                let why = match e { .Io { msg } => msg.clone(), _ => "it is refused" }
+                                std.sys.Stdio.eprintln("the owners of mint shard ${fold.shard()} are not read: $why")
+                                .Err(move e)
+                            },
+                        }
                     },
                     .None => try fold.write(),
                 }
