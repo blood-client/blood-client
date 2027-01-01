@@ -13,7 +13,7 @@ It answers our RPC, https://node.bloodclient.app/state/rpc, and the site, the sc
 
 An account that is not known for sure is refused with the error `-32016`. It is never told as a guess, and never as `null`: that would say that it does not exist.
 
-Validators sometimes change the full snapshot that their updates build on, and then an account can have changed in between without standing in any file. The database notices it, refuses these accounts, and gets them from the engine or from a second server beside it. It takes them only if the sum over all accounts is the chain's again.
+Validators sometimes change the full snapshot that their updates build on, and then an account can have changed in between without standing in any file. The database notices it, refuses these accounts, and asks the full replay first (requiring a verified bank hash and falling through on truncated large accounts), then the engine or a second server beside it. When none of them can settle the doubts, it streams the validator's full snapshot directly in memory—never writing the archive to disk, paced at most 64 MB/s, resuming broken connections with HTTP `Range` into the same live zstd/tar decoder state—while normal updates keep running concurrently, picking only the accounts still in doubt. It takes them only if the sum over all accounts is the chain's again.
 
 ## Numbers
 
@@ -23,7 +23,7 @@ Measured on 31 December 2026 and 1 January 2027, on one server with 16 cores and
 | --- | --- |
 | Accounts | 1,251,527,520 in 168 GB, and the lists made from them (by owner, program, coin) in 41 GB |
 | Loading a full snapshot of 137 GB | 28 minutes |
-| From its start to the first answer | about half a minute |
+| From its start to the first answer | under 10 seconds with restart checkpoints (down from ~32 seconds; buffered engine results and previous-layer proof state survive stops without loss) |
 | A usual update, from the first byte to the moment when it is shown | 6 to 10 seconds |
 | From a block to how its transactions ended, by the engine's word | 0.14 seconds in the middle |
 | History | about 280 GB a day, the newest days stay |
@@ -68,9 +68,10 @@ Three tests ask the system how much an ordinary user may still write, and fail w
 | `STATE_HOST`, `STATE_PORT`, `STATE_UNIX_SOCKET` | Where RPC and WebSocket answer. `127.0.0.1:8090` unless set |
 | `STATE_GRPC_ADDR`, `STATE_GRPC_UNIX_SOCKET`, `SHREDSTREAM_BIND` | The same for gRPC and ShredStream |
 | `NODE_URL`, `BTAP_SHM_PATH` | The node, and the memory that it shares its blocks through |
-| `REPLAY_URL` | The door of the full replay beside it (`svm full-replay-live`), if one runs. Accounts that the last blocks have written come from there, proven by the bank hash of the block, and the results of transactions while the engine is away |
+| `REPLAY_URL` | The door of the full replay beside it (`svm full-replay-live`), if one runs. Accounts that the last blocks have written come from there, proven by the bank hash of the block, the results of transactions while the engine is away, and epoch rewards for `getInflationReward` (`POST /replay/rewards/<epoch>`) |
 | `SNAPSHOT_AUTO`, `SNAPSHOT_PEERS`, `SNAPSHOT_LAYER_DIR` | Whether it fetches updates by itself, from which validators, and into which folder |
-| `HISTORY_FREE_GB` | So much of the disk stays free. When there is less, the oldest volume goes. 200 unless set |
+| `HISTORY_FREE_GB` | So much of the disk stays free. When there is less, the oldest full volume goes. 200 unless set |
+| `SUMMARY_MOST_GB` | Cap on compact transaction summary rows kept after full volumes drop. Oldest summary volumes drop when exceeded. 600 unless set |
 | `HISTORY_OLDER_URL` | Who is asked for blocks from before this one began: `blood-old serve`, or a second server of this kind |
 | `BLOOD_RPC_RATE_LIMIT_RPS` | Questions a second for one address. 500 unless set |
 | `BLOOD_PROOF_SIGNER_KEY_FILE` | The key that signs receipts for accounts |
@@ -79,8 +80,8 @@ Three tests ask the system how much an ordinary user may still write, and fail w
 
 ## What it does not do
 
-- `getInflationReward`, `getLargestAccounts` and `requestAirdrop` are not answered.
-- It does not load a full snapshot by itself while it runs. If it has been away for so long that no update fits any more, it has to be loaded anew.
+- `getLargestAccounts` and `requestAirdrop` are not answered (`getInflationReward` is answered through `REPLAY_URL` and fails closed with `-32004` when replay or the requested epoch is unavailable).
+- It does not bootstrap an empty store from scratch while serving (`blood-state fastload` builds the initial 1,024-shard base). Once running, it *does* read a validator's full snapshot itself as a flat-memory stream to settle accounts left in doubt across an unbridged base change.
 - It keeps days, not years. Blocks from before it began are not here. Our RPC still answers those from before 31 December 2026, 18:01 UTC, from its predecessor.
 
 That predecessor was a program in Rust on top of RocksDB, and stood in this folder. Where a comment names a file like `state/src/tap.rs`, a rule or a format comes from there. This repository's history has it.

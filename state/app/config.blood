@@ -9,6 +9,8 @@ pub const DEFAULT_STATE_HOST: str = "127.0.0.1"
 pub const DEFAULT_STATE_PORT: u16 = 8090
 pub const DEFAULT_NODE_URL: str = "http://127.0.0.1:8080"
 pub const DEFAULT_HISTORY_FREE_GB: u64 = 200
+pub const DEFAULT_SUMMARY_MOST_GB: u64 = 600
+pub const MAX_SUMMARY_MOST_GB: u64 = 1_000_000u64
 pub const DEFAULT_SNAPSHOT_LAYER_PAUSE_SECS: f64 = 40.0
 pub const DEFAULT_SNAPSHOT_MIN_SPEED_MBPS: f64 = 15.0
 pub const DEFAULT_SPEC_RING_PATH: str = "/dev/shm/bloodclient/spec-v1.ring"
@@ -54,6 +56,7 @@ pub struct ServerConfig {
     pub replay_url: str = ""
     pub history_older_url: str
     pub history_free_gb: u64
+    pub summary_most_gb: u64
     pub worker_threads: u64
     pub long_query_workers: u64
     pub short_history_workers: u64
@@ -343,6 +346,7 @@ pub fn ServerConfig.default_with_dir(state_dir: str) -> ServerConfig {
         replay_url: "",
         history_older_url: "",
         history_free_gb: DEFAULT_HISTORY_FREE_GB,
+        summary_most_gb: DEFAULT_SUMMARY_MOST_GB,
         worker_threads: 0u64,
         long_query_workers: DEFAULT_LONG_QUERY_WORKERS,
         short_history_workers: DEFAULT_SHORT_HISTORY_WORKERS,
@@ -413,6 +417,7 @@ pub fn ServerConfig.duplicate(c: ServerConfig) -> ServerConfig {
         replay_url: c.replay_url.clone(),
         history_older_url: c.history_older_url.clone(),
         history_free_gb: c.history_free_gb,
+        summary_most_gb: c.summary_most_gb,
         worker_threads: c.worker_threads,
         long_query_workers: c.long_query_workers,
         short_history_workers: c.short_history_workers,
@@ -520,6 +525,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         .None => "",
     }
     let history_free_gb = env_u64_or("HISTORY_FREE_GB", DEFAULT_HISTORY_FREE_GB)
+    let summary_most_gb = env_u64_or("SUMMARY_MOST_GB", DEFAULT_SUMMARY_MOST_GB)
     let worker_threads = env_u64_or("TOKIO_WORKER_THREADS", 0u64)
     let long_query_workers = env_u64_range_or("STATE_LONG_WORKERS", 1u64, 32u64, DEFAULT_LONG_QUERY_WORKERS)
     let short_history_workers = env_u64_range_or("STATE_SHORT_WORKERS", 1u64, 16u64, DEFAULT_SHORT_HISTORY_WORKERS)
@@ -628,6 +634,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         replay_url: move replay_url,
         history_older_url: move history_older_url,
         history_free_gb,
+        summary_most_gb,
         worker_threads,
         long_query_workers,
         short_history_workers,
@@ -718,32 +725,29 @@ pub fn ServerConfig.to_jito_config(c: ServerConfig) -> send.JitoConfig {
     }
 }
 
-/// Initializes the Tier-2 Ed25519 `proof.ProofSigner` following `state/src/proof.rs` precedence:
+/// Initializes the Tier-2 Ed25519 `proof.ProofSigner` when an explicit key is configured:
 /// 1. `BLOOD_PROOF_SIGNING_SEED` (64-char hex or Base58 32-byte seed)
 /// 2. `BLOOD_PROOF_SIGNER_KEY_FILE` (32 raw bytes or 64 hex / Base58 text)
-/// 3. Persisted `<state_dir>/proof_signer.key` or deterministic SHA-256 fallback seed.
-pub fn ServerConfig.build_proof_signer(c: ServerConfig) -> proof.ProofSigner needs { std.sys.Fs } {
+/// 3. Persisted `<state_dir>/proof_signer.key`
+/// Returns `.None` when no key is configured — NEVER derives a key from `state_dir`.
+pub fn ServerConfig.build_proof_signer(c: ServerConfig) -> Option<proof.ProofSigner> needs { std.sys.Fs } {
     if !c.proof_signing_seed.trim().is_empty() {
         if proof.ProofSigner.from_seed_str(c.proof_signing_seed) is .Some(signer) {
-            return signer
+            return .Some(signer)
         }
     }
     if !c.proof_signer_key_file.trim().is_empty() {
         if load_signer_from_key_file(c.proof_signer_key_file) is .Some(signer) {
-            return signer
+            return .Some(signer)
         }
     }
     if !c.state_dir.is_empty() {
         let local_key_path = std.path.join(c.state_dir, "proof_signer.key")
         if load_signer_from_key_file(local_key_path) is .Some(signer) {
-            return signer
+            return .Some(signer)
         }
     }
-    let buf = std.bytes.Bytes.with_capacity(64 + c.state_dir.len())
-    buf.push_str("BLOOD_STATE_PROOF_SIGNER_V1:")
-    buf.push_str(c.state_dir)
-    let seed = hash.sha256(buf.view_of())
-    proof.ProofSigner.from_seed(seed)
+    .None
 }
 
 priv fn load_signer_from_key_file(path: str) -> Option<proof.ProofSigner> needs { std.sys.Fs } {

@@ -1029,6 +1029,31 @@ pub fn UnpackedBlockCache.peek_sig(c: UnpackedBlockCache, slot: u64, generation:
     .None
 }
 
+/// Returns the signature of the lowest-rank stored transaction in `(slot, generation)` directly
+/// from RAM when cached (zero disk I/O, zero `misses` bump, zero block clone).
+pub fn UnpackedBlockCache.peek_lowest_rank_sig(c: UnpackedBlockCache, slot: u64, generation: u32) -> Option<codec.Signature> {
+    if c.slot_index.get_cloned(slot) is .Some(i) {
+        if i < c.entries.len() && c.entries[i].slot == slot && c.entries[i].generation == generation {
+            let txs = c.entries[i].block.txs
+            if txs.is_empty() {
+                return .None
+            }
+            let min_idx: u64 = 0u64
+            let min_rank: u32 = txs[0].rank
+            let ti: u64 = 1u64
+            while ti < txs.len() {
+                if txs[ti].rank < min_rank {
+                    min_rank = txs[ti].rank
+                    min_idx = ti
+                }
+                ti = ti + 1u64
+            }
+            return .Some(txs[min_idx].signature)
+        }
+    }
+    .None
+}
+
 pub fn UnpackedBlockCache.peek_tx_by_rank(
     c: UnpackedBlockCache,
     slot: u64,
@@ -1184,4 +1209,93 @@ pub fn UnpackedBlockCache.invalidate_before(mut c: UnpackedBlockCache, first_slo
 
 pub fn UnpackedBlockCache.len(c: UnpackedBlockCache) -> u64 {
     c.entries.len()
+}
+
+/// Unpacks a block's transaction messages directly from `bodies.bin` WITHOUT reading `names.bin`
+/// (re-inserting zeroed 64-byte dummy signatures so `codec.parse_transaction` can extract writable
+/// accounts, ALT lookups, ALT extends, and compute-budget fees on fast cold boot recovery).
+pub fn unpack_block_tx_messages_no_names(
+    head: HeadRecord,
+    body_compressed: [u8],
+) -> Vec<Vec<u8>> fails { HistoryError } {
+    if body_compressed.len() != head.body_len.to_u64() {
+        fail HistoryError.Corrupt { msg: "body slice length mismatch" }
+    }
+    if hash.crc32c(body_compressed) != head.body_crc32c {
+        fail HistoryError.Corrupt { msg: "body crc32c mismatch" }
+    }
+    let uncompressed: Vec<u8> = try {
+        pack.zstd_decompress(body_compressed, MAX_UNPACKED_BLOCK_BODY_BYTES)?
+    } catch {
+        e => fail HistoryError.Corrupt { msg: "zstd_decompress failed: ${e}" },
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(uncompressed.view_of())
+    if r.remaining() < 8u64 {
+        fail HistoryError.Corrupt { msg: "unpacked body too short" }
+    }
+    let .Some(magic) = r.take(4u64) else { fail HistoryError.Corrupt { msg: "unpacked body magic" } }
+    if magic[0] != BODY_MAGIC[0]
+        || magic[1] != BODY_MAGIC[1]
+        || magic[2] != BODY_MAGIC[2]
+        || magic[3] != BODY_MAGIC[3]
+    {
+        fail HistoryError.Corrupt { msg: "unpacked body bad magic" }
+    }
+    let .Some(stored_count_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "unpacked body count" } }
+    let m: u64 = stored_count_u32.to_u64()
+    if m != head.ranks.len() {
+        fail HistoryError.Corrupt { msg: "unpacked body count != head ranks count" }
+    }
+
+    let zero_sig: [u8; 64] = [0u8; 64]
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(m)
+    let idx: u64 = 0u64
+    while idx < m {
+        let .Some(mode) = r.u8() else { fail HistoryError.Corrupt { msg: "tx strip mode" } }
+        let .Some(sig_count) = r.u8() else { fail HistoryError.Corrupt { msg: "tx sig_count" } }
+        let .Some(prefix_len) = r.u8() else { fail HistoryError.Corrupt { msg: "tx prefix_len" } }
+        let .Some(blen_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "tx body len" } }
+        let blen: u64 = blen_u32.to_u64()
+        if blen > r.remaining() {
+            fail HistoryError.Corrupt { msg: "tx body truncated" }
+        }
+        let .Some(body_slice) = r.take(blen) else { fail HistoryError.Corrupt { msg: "tx body bytes" } }
+
+        let raw_tx: Vec<u8> = if mode == STRIP_MODE_PREFIX {
+            let plen: u64 = prefix_len.to_u64()
+            let scount: u64 = sig_count.to_u64()
+            if scount == 0u64 || plen > blen {
+                fail HistoryError.Corrupt { msg: "invalid prefix strip metadata" }
+            }
+            let assembled: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + scount * 64u64)
+            assembled.push_bytes(body_slice[0u64..plen])
+            let si: u64 = 0u64
+            while si < scount {
+                assembled.push_bytes(zero_sig[0..64])
+                si = si + 1u64
+            }
+            if plen < blen {
+                assembled.push_bytes(body_slice[plen..blen])
+            }
+            std.bytes.Bytes.into_vec(move assembled)
+        } else if mode == STRIP_MODE_SUFFIX_V1 {
+            let scount: u64 = sig_count.to_u64()
+            if scount == 0u64 {
+                fail HistoryError.Corrupt { msg: "invalid v1 strip metadata" }
+            }
+            let assembled: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + scount * 64u64)
+            assembled.push_bytes(body_slice[0u64..blen])
+            let si: u64 = 0u64
+            while si < scount {
+                assembled.push_bytes(zero_sig[0..64])
+                si = si + 1u64
+            }
+            std.bytes.Bytes.into_vec(move assembled)
+        } else {
+            std.slice.to_vec(body_slice)
+        }
+        out.push(move raw_tx)
+        idx = idx + 1u64
+    }
+    out
 }

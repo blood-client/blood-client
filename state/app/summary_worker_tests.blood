@@ -1,0 +1,347 @@
+/// End-to-end tests for the dedicated background `summary-worker` OS thread,
+/// live V0 ALT resolution from `stores_cell`, `require_summary_before_drop` unblocking,
+/// `SUMMARY_MOST_GB` retention enforcement, and both sync (`routes.blood`) and multithreaded
+/// off-lock (`site_doors.blood` / `older_wire.blood` / `threads.blood`) HTTP & RPC doors.
+namespace state_app
+
+priv fn sw_make_key(tag: u8, salt: u64) -> codec.Key {
+    let bs: [u8; 32] = [tag; 32]
+    bs[0] = (salt & 0xffu64).to_u8()
+    bs[1] = ((salt >> 8u64) & 0xffu64).to_u8()
+    codec.Key { bytes: bs }
+}
+
+priv fn sw_make_sig(slot: u64, rank: u32, salt: u8) -> codec.Signature {
+    let bs: [u8; 64] = [salt; 64]
+    let v = std.hash.mix64(slot.wrapping_mul(1_000_003u64).wrapping_add(rank.to_u64()).wrapping_add(13u64))
+    for i in 0u64..8u64 {
+        bs[i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    bs[60] = (rank & 0xffu32).to_u8()
+    bs[63] = (slot & 0xffu64).to_u8()
+    codec.Signature { bytes: bs }
+}
+
+priv fn sw_build_v0_transfer_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    alt_key: codec.Key,
+    blockhash: codec.Key,
+    lamports: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    // V0 prefix byte 0x80
+    out.push_byte(0x80u8)
+    // Message header: 1 req sig, 0 ro signed, 1 ro unsigned (System program)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // Static account keys: [0: payer, 1: System Program]
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes[0..32])
+    // Recent blockhash
+    out.push_bytes(blockhash.bytes[0..32])
+    // 1 instruction: System transfer from static[0] (payer) -> loaded_writable[0] (idx 2 from ALT)
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(1u8) // program idx = 1 (System)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    let data = std.bytes.Bytes.with_capacity(12u64)
+    data.push_u32_le(2u32)
+    data.push_u64_le(lamports)
+    codec.write_short_vec_len(mut out, 12u64)
+    out.push_bytes(data.view_of())
+    // 1 ALT lookup: alt_key with writable_indexes = [0], readonly_indexes = []
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(alt_key.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(0u8)
+    codec.write_short_vec_len(mut out, 0u64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sw_make_alt_acct(keys: [codec.Key]) -> codec.StoredAccount {
+    let data = std.bytes.Bytes.with_capacity(56u64 + keys.len() * 32u64)
+    for _ in 0u64..56u64 { data.push_byte(0u8) }
+    for i in 0u64..keys.len() {
+        data.push_bytes(keys[i].bytes[0..32])
+    }
+    codec.StoredAccount {
+        lamports: 1_000_000u64,
+        owner: codec.ALT_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: std.bytes.Bytes.into_vec(move data),
+    }
+}
+
+priv fn sw_confirm(mut h: history.HistoryStore, slot: u64, bh: codec.Key, sig: codec.Signature, err_json: Option<str>) {
+    let pfx: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pfx[i] = sig.bytes[i] }
+    let e2: Option<str> = match err_json { .Some(s) => .Some(s.clone()), .None => .None }
+    h.record_peer_result("v1", slot, bh, pfx, err_json)
+    h.record_peer_result("v2", slot, bh, pfx, e2)
+}
+
+priv fn sw_field(v: codec.JsonValue, k: str) -> codec.JsonValue {
+    rpc_chain.json_get_cloned(v, k) ?? .Null
+}
+
+priv fn sw_arr_len(v: codec.JsonValue) -> Option<u64> {
+    match v {
+        .Array(xs) => .Some(xs.len()),
+        _ => .None,
+    }
+}
+
+priv fn sw_http_get(path: str, query: str) -> http.HttpRequest {
+    http.HttpRequest {
+        method: "GET",
+        path: path.clone(),
+        query: query.clone(),
+        headers: [],
+        body: [],
+        keep_alive: false,
+        peer_ip: "127.0.0.1",
+    }
+}
+
+test "summary-worker: background OS thread builds summaries with live V0 ALTs, unblocks drop, and serves MT + sync HTTP doors" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+    let tmp = std.r#test.TempDir.with_prefix("app-sum-worker-")?
+    defer tmp.close_quiet()
+
+    let state_dir = tmp.path()
+    let accts_dir = std.path.join(state_dir, "accounts")
+    let idx_dir = std.path.join(state_dir, "indexes")
+    let hist_dir = std.path.join(state_dir, "history")
+
+    let store = accounts.AccountStore.open(accts_dir)?
+    let idx = index.IndexStore.open(idx_dir)?
+    let hist = history.HistoryStore.open_with_volume_slots(hist_dir, 0u64, 10u64)?
+    hist.set_require_summary_before_drop(true)
+
+    let payer = sw_make_key(0x11, 1u64)
+    let alt_dest = sw_make_key(0x22, 2u64)
+    let alt_key = sw_make_key(0x33, 3u64)
+
+    // Store live ALT account in AccountStore so summary-worker resolves V0 `other = alt_dest`!
+    store.apply_layer(accounts.LayerBatch {
+        base_slot: 0u64,
+        slot: 9u64,
+        changes: [accounts.AccountChange { key: alt_key, account: .Some(sw_make_alt_acct([alt_dest])) }],
+        expected_lthash: .None,
+    })?
+
+    // Populate 2 full volumes (vol_10, vol_20) + 1 active volume (vol_30) BEFORE starting worker
+    // (proves pre-existing full volumes on disk at startup are picked up automatically!).
+    let bh10 = sw_make_key(0x90, 10u64)
+    let sig10 = sw_make_sig(10u64, 0u32, 0x01u8)
+    let raw10 = sw_build_v0_transfer_tx(sig10, payer, alt_key, sw_make_key(0x90, 9u64), 888_000u64)
+    hist.put_block(history.StoredBlockRecord {
+        slot: 10u64,
+        parent_slot: 9u64,
+        blockhash: bh10,
+        parent_blockhash: sw_make_key(0x90, 9u64),
+        block_time: .Some(1_798_700_010i64),
+        block_height: 10u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [history.StoredTxRecord { rank: 0u32, signature: sig10, raw_tx: raw10, has_memo: false }],
+    }, [(payer, [0u32]), (alt_dest, [0u32])])?
+    sw_confirm(mut hist, 10u64, bh10, sig10, .None)
+    hist.put_effects(10u64, 0u32, history.TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [5_000_000u64, 1u64, 100_000u64],
+        post_balances: [4_107_000u64, 1u64, 988_000u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    })?
+
+    let bh20 = sw_make_key(0x90, 20u64)
+    let sig20 = sw_make_sig(20u64, 0u32, 0x02u8)
+    let raw20 = sw_build_v0_transfer_tx(sig20, payer, alt_key, bh10, 123_000u64)
+    hist.put_block(history.StoredBlockRecord {
+        slot: 20u64,
+        parent_slot: 10u64,
+        blockhash: bh20,
+        parent_blockhash: bh10,
+        block_time: .Some(1_798_700_020i64),
+        block_height: 20u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [history.StoredTxRecord { rank: 0u32, signature: sig20, raw_tx: raw20, has_memo: false }],
+    }, [(payer, [0u32]), (alt_dest, [0u32])])?
+    sw_confirm(mut hist, 20u64, bh20, sig20, .Some("{\"InstructionError\":[0,{\"Custom\":7}]}"))
+
+    let bh30 = sw_make_key(0x90, 30u64)
+    let sig30 = sw_make_sig(30u64, 0u32, 0x03u8)
+    let raw30 = sw_build_v0_transfer_tx(sig30, payer, alt_key, bh20, 50_000u64)
+    hist.put_block(history.StoredBlockRecord {
+        slot: 30u64,
+        parent_slot: 20u64,
+        blockhash: bh30,
+        parent_blockhash: bh20,
+        block_time: .Some(1_798_700_030i64),
+        block_height: 30u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [history.StoredTxRecord { rank: 0u32, signature: sig30, raw_tx: raw30, has_memo: false }],
+    }, [(payer, [0u32]), (alt_dest, [0u32])])?
+    sw_confirm(mut hist, 30u64, bh30, sig30, .None)
+    hist.refresh_settled()
+
+    // Drop MUST be refused before background summary-worker finishes!
+    assert hist.drop_oldest_volume()? == .None
+
+    let (av, guard) = store.pin_view()
+    let iv = idx.snapshot_view()
+    let stores_cell = evloop.PublishedCell.new(StoreViews { acct_view: move av, idx_view: move iv, lthash_hex: "" })
+    let hist_lock = std.sync.Shared.new_mutex(move hist)
+    let stop_flag = evloop.StopFlag.new()
+
+    // Spawn the real dedicated background `summary-worker` OS thread!
+    let thr_opt = start_summary_worker(stop_flag, hist_lock, stores_cell)
+    assert thr_opt is .Some(_)
+
+    // Wait up to 5 seconds for background worker to summarize both full volumes (vol_10 and vol_20)!
+    let ready = false
+    for _ in 0u64..100u64 {
+        let cnt = hist_lock.with_mutex { h => h.summary_volume_count() }
+        if cnt >= 2u64 {
+            ready = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    let _ = stop_flag.trigger_once()
+    if move thr_opt is .Some(thr) {
+        let _ = thr.join()
+    }
+    assert ready
+
+    // Now drop BOTH vol_10 and vol_20 full volumes -> succeeds because summaries are safely fsynced!
+    let drop1 = hist_lock.with_mutex { mut h => try h.drop_oldest_volume() }
+    let drop2 = hist_lock.with_mutex { mut h => try h.drop_oldest_volume() }
+    assert drop1 == .Ok(.Some(20u64))
+    assert drop2 == .Ok(.Some(30u64))
+
+    // Verify multithreaded off-lock `tx_told` resolves V0 live-ALT `other == alt_dest` and `lamports == 888_000`!
+    let mt_tx10 = tx_told(hist_lock, sig10, [])
+    assert mt_tx10 is .Some(_)
+    if mt_tx10 is .Some(resp) {
+        assert resp.status == 200u16
+        match try codec.json_parse(resp.body.view_of()) {
+            .Ok(parsed) => {
+                let sum = sw_field(parsed, "summary")
+                assert sw_field(sum, "slot") == .Uint(10u64)
+                assert sw_field(sum, "payer") == .Str(codec.key_to_base58(payer))
+                assert sw_field(sum, "other") == .Str(codec.key_to_base58(alt_dest))
+                assert sw_field(sum, "lamports") == .Uint(888_000u64)
+                assert sw_field(sum, "kind") == .Str("sol_transfer")
+                assert sw_field(sum, "fee") == .Uint(5_000u64)
+                assert sw_field(sum, "err") == .Null
+            },
+            .Err(_) => assert false,
+        }
+    }
+
+    // Verify multithreaded off-lock `mt_signatures_with_older` stitches full vol_30 + summary vol_20 + summary vol_10!
+    let dummy_meta = LiveMetaView {
+        exact: tap.ExactState.new(9u64, 9u64),
+        bank_state: bank.BankManifest.empty(),
+        head_slot: 30u64,
+        exact_slot: 9u64,
+        base_slot: 9u64,
+        tip_slot: 30u64,
+        first_slot: 30u64,
+        settled_slot: 30u64,
+        deadline_slot: 30u64,
+        block_height: 30u64,
+        tx_count_total: 3u64,
+        latest_blockhash: .Some(bh30),
+        recent_blocks: [],
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        blocks_ingested: 3u64,
+        txs_ingested: 3u64,
+        identity_b58: "",
+        lost_count: 0u64,
+        exact_covers_all: true,
+        exact_lists_exact: true,
+        exact_missing_block: .None,
+        exact_step_count: 0u64,
+        exact_contiguous_slot: 30u64,
+        exact_full_slot: 30u64,
+        heal_counters: tap.ExactState.new(9u64, 9u64).heal_counters(),
+        absent_corrected: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+        heard_slot: 30u64,
+    }
+    let meta_cell = evloop.PublishedCell.new(move dummy_meta)
+    let mt_sigs = mt_signatures_with_older(
+        codec.key_to_base58(payer),
+        "limit=10",
+        stores_cell,
+        meta_cell,
+        hist_lock,
+        rpc_chain.HistoryOlderClient.disabled(),
+    )
+    match move mt_sigs {
+        .Ok((st, body)) => {
+            assert st == 200u16
+            assert sw_field(body, "complete") == .Bool(false)
+            let arr = sw_field(body, "signatures")
+            assert sw_arr_len(arr) == .Some(3u64)
+            let item0 = rpc_chain.json_at_cloned(arr, 0u64) ?? .Null
+            let item1 = rpc_chain.json_at_cloned(arr, 1u64) ?? .Null
+            let item2 = rpc_chain.json_at_cloned(arr, 2u64) ?? .Null
+            assert sw_field(item0, "signature") == .Str(codec.sig_to_base58(sig30))
+            assert rpc_chain.json_get_cloned(item0, "older") is .None
+            assert sw_field(item1, "signature") == .Str(codec.sig_to_base58(sig20))
+            assert sw_field(item1, "older") == .Bool(true)
+            assert sw_field(item2, "signature") == .Str(codec.sig_to_base58(sig10))
+            assert sw_field(item2, "older") == .Bool(true)
+        },
+        .Err(_) => assert false,
+    }
+
+    // Release shared handles before reopening as sync `StateServer` to verify sync HTTP routes too!
+    meta_cell.release()
+    stores_cell.release()
+    store.unpin_view(mut guard)
+    stop_flag.release()
+    match std.sync.Shared.try_unwrap_mutex(move hist_lock) {
+        .Ok(h) => { let _ = move h },
+        .Err(s) => std.sync.Shared.release_mutex(move s),
+    }
+
+    // Reopen full `StateServer` and verify sync HTTP routes `GET /state/tx/<sig>` & `GET /state/signatures/<payer>`!
+    let cfg = ServerConfig.default_with_dir(state_dir)
+    let srv = StateServer.open(cfg)?
+    let bucket: [u8; 8] = [0u8; 8]
+
+    let r_tx = dispatch_http_route(mut srv, sw_http_get("/state/tx/${codec.sig_to_base58(sig10)}", ""), true, bucket, 1u64, 1u64)
+    assert r_tx.status == 200u16
+    let r_tx_j = codec.json_parse(r_tx.body.view_of())?
+    assert sw_field(sw_field(r_tx_j, "summary"), "lamports") == .Uint(888_000u64)
+
+    let r_sigs = dispatch_http_route(mut srv, sw_http_get("/state/signatures/${codec.key_to_base58(payer)}", "limit=10"), true, bucket, 1u64, 1u64)
+    assert r_sigs.status == 200u16
+    let r_sigs_j = codec.json_parse(r_sigs.body.view_of())?
+    assert sw_field(r_sigs_j, "complete") == .Bool(false)
+    assert sw_arr_len(sw_field(r_sigs_j, "signatures")) == .Some(3u64)
+    }
+}

@@ -251,6 +251,11 @@ pub struct VolumeNumbers {
     priv effects_crc: u32
     priv alts_len: u64
     priv alts_crc: u32
+    priv sync_heads: bool = false
+    priv sync_names: bool = false
+    priv sync_bodies: bool = false
+    priv sync_sigs: bool = false
+    priv sync_lists: bool = false
     priv runs: Vec<safe.FileChecksumEntry>
 }
 
@@ -284,12 +289,91 @@ pub fn HistoryStore.volume_numbers(h: HistoryStore, vol_from: u64) -> Option<Vol
         effects_crc: v.effects_crc,
         alts_len: v.alts_len,
         alts_crc: v.alts_crc,
+        sync_heads: v.heads_len > v.synced_heads_len,
+        sync_names: v.names_len > v.synced_names_len,
+        sync_bodies: v.bodies_len > v.synced_bodies_len,
+        sync_sigs: v.sigs_len > v.synced_sigs_len,
+        sync_lists: v.lists_len > v.synced_lists_len,
         runs: collect_volume_run_checksum_entries(v),
+    })
+}
+
+/// Builds `VolumeNumbers` for `vol_from` with effects marked dropped (without mutating RAM yet).
+priv fn volume_numbers_with_dropped_effects(h: HistoryStore, vol_from: u64) -> Option<VolumeNumbers> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    let v = h.volumes[vidx]
+    if v.damaged {
+        return .None
+    }
+    let all_runs = collect_volume_run_checksum_entries(v)
+    let kept_runs: Vec<safe.FileChecksumEntry> = Vec.with_capacity<safe.FileChecksumEntry>(all_runs.len())
+    for i in 0u64..all_runs.len() {
+        if !all_runs[i].name.ends_with(".bsei") {
+            kept_runs.push(safe.FileChecksumEntry {
+                name: all_runs[i].name.clone(),
+                len: all_runs[i].len,
+                crc32c: all_runs[i].crc32c,
+                blake3: all_runs[i].blake3,
+            })
+        }
+    }
+    .Some(VolumeNumbers {
+        root: h.dir.clone(),
+        vol_from,
+        sealed: v.sealed,
+        block_count: v.block_count,
+        tx_count: v.tx_count,
+        next_run_id: v.next_run_id,
+        effects_flushed_len: 0u64,
+        heads_len: v.heads_len,
+        heads_crc: v.heads_crc,
+        names_len: v.names_len,
+        names_crc: v.names_crc,
+        bodies_len: v.bodies_len,
+        bodies_crc: v.bodies_crc,
+        sigs_len: v.sigs_len,
+        sigs_crc: v.sigs_crc,
+        lists_len: v.lists_len,
+        lists_crc: v.lists_crc,
+        effects_dropped: true,
+        effects_len: 0u64,
+        effects_crc: 0u32,
+        alts_len: v.alts_len,
+        alts_crc: v.alts_crc,
+        sync_heads: v.heads_len > v.synced_heads_len,
+        sync_names: v.names_len > v.synced_names_len,
+        sync_bodies: v.bodies_len > v.synced_bodies_len,
+        sync_sigs: v.sigs_len > v.synced_sigs_len,
+        sync_lists: v.lists_len > v.synced_lists_len,
+        runs: move kept_runs,
     })
 }
 
 pub fn VolumeNumbers.log_lengths(n: VolumeNumbers) -> (u64, u64) {
     (n.sigs_len, n.lists_len)
+}
+
+priv fn sync_unsynced_volume_files_before_desc(
+    n: VolumeNumbers,
+    include_sigs: bool,
+    include_lists: bool,
+) needs { std.sys.Fs } fails { HistoryError } {
+    let vdir = volume_dir_path(n.root, n.vol_from)
+    if n.sync_names {
+        try { safe.sync_path(std.path.join(vdir, "names.bin"))? } catch { e => fail safe_err_to_history("sync names before vol.desc", e) }
+    }
+    if n.sync_bodies {
+        try { safe.sync_path(std.path.join(vdir, "bodies.bin"))? } catch { e => fail safe_err_to_history("sync bodies before vol.desc", e) }
+    }
+    if n.sync_heads {
+        try { safe.sync_path(std.path.join(vdir, "heads.bin"))? } catch { e => fail safe_err_to_history("sync heads before vol.desc", e) }
+    }
+    if include_sigs && n.sync_sigs {
+        try { safe.sync_path(std.path.join(vdir, "sigs.idx"))? } catch { e => fail safe_err_to_history("sync sigs before vol.desc", e) }
+    }
+    if include_lists && n.sync_lists {
+        try { safe.sync_path(std.path.join(vdir, "lists.idx"))? } catch { e => fail safe_err_to_history("sync lists before vol.desc", e) }
+    }
 }
 
 /// Writes the descriptor with these numbers, but with the logs, the runs and the seal as given.
@@ -301,6 +385,7 @@ priv fn save_numbers(
     effects_flushed_len: u64,
     runs: [safe.FileChecksumEntry],
 ) needs { std.sys.Fs } fails { HistoryError } {
+    sync_unsynced_volume_files_before_desc(n, sigs.0 == n.sigs_len && n.sigs_len > 0u64, lists.0 == n.lists_len && n.lists_len > 0u64)?
     save_vol_desc_from_parts(
         n.root,
         n.vol_from,
@@ -395,6 +480,12 @@ pub fn HistoryStore.take_index_run(mut h: HistoryStore, move f: IndexRunFiles) -
     h.volumes[vidx].sigs_crc = sigs.crc
     h.volumes[vidx].lists_len = lists.len
     h.volumes[vidx].lists_crc = lists.crc
+    h.volumes[vidx].synced_heads_len = h.volumes[vidx].heads_len
+    h.volumes[vidx].synced_names_len = h.volumes[vidx].names_len
+    h.volumes[vidx].synced_bodies_len = h.volumes[vidx].bodies_len
+    h.volumes[vidx].synced_sigs_len = sigs.len
+    h.volumes[vidx].synced_lists_len = lists.len
+    h.volumes[vidx].vol_desc_dirty = false
     h.volumes[vidx].run_under_way = false
     DroppedActiveMaps {
         sig_index: std.mem.replace(mut h.volumes[vidx].sig_index, move sig_index),
@@ -426,4 +517,336 @@ priv fn finish_log_change(vdir: str, files: [safe.FileChecksumEntry]) needs { st
         }
     }
     let _ = try { safe.sync_dir(vdir)? } catch { _ => {} }
+}
+
+// ============================================================================
+// Off-Lock Full-Volume Merge & Sealing (ZERO `hist_lock` Hold During Merge!)
+// ============================================================================
+
+/// Immutable snapshot of a finished older volume's flushed runs + effects ready to be k-way
+/// merged into one sealed `sigs.bsgi`, `lists.bsli`, and optional `effects.bsei` 100% off-lock.
+pub struct VolumeSealJob {
+    priv root: str
+    priv vol_from: u64
+    priv block_count: u64
+    priv sig_runs: Vec<PagedSigIndexMeta>
+    priv list_runs: Vec<PagedListIndexMeta>
+    priv effect_runs: Vec<PagedEffectIndexMeta>
+    priv effects_dropped: bool
+    priv effects_len: u64
+    priv effects_index: std.Map<u64, EffectLoc>
+}
+
+pub fn VolumeSealJob.vol_from(j: VolumeSealJob) -> u64 {
+    j.vol_from
+}
+
+pub fn VolumeSealJob.root(j: VolumeSealJob) -> str {
+    j.root.clone()
+}
+
+/// Sealed files freshly built on disk off-lock, ready for a brief atomic `vol.desc` commit and
+/// sub-millisecond RAM swap under `hist_lock`.
+pub struct SealedVolumeFiles {
+    priv root: str
+    priv vol_from: u64
+    priv sealed_sig_meta: PagedSigIndexMeta
+    priv sealed_list_meta: PagedListIndexMeta
+    priv sealed_eff_meta: Option<PagedEffectIndexMeta>
+    priv has_any_effects: bool
+    priv old_files: Vec<str>
+}
+
+pub fn HistoryStore.has_unpersisted_slot_gens(h: HistoryStore) -> bool {
+    h.has_unpersisted_slot_gens
+}
+
+pub fn HistoryStore.has_unsealed_full_volume(h: HistoryStore) -> bool {
+    if h.volumes.len() < 2u64 {
+        return false
+    }
+    for vi in 0u64..(h.volumes.len() - 1u64) {
+        let v = h.volumes[vi]
+        if !v.sealed && !v.damaged && !v.run_under_way && !v.seal_under_way {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects the oldest full (non-newest), unsealed, undamaged volume whose delta logs have already
+/// been drained into runs and marks it `seal_under_way = true` under brief `hist_lock`.
+pub fn HistoryStore.next_volume_to_seal(mut h: HistoryStore) -> Option<VolumeSealJob> {
+    if h.volumes.len() < 2u64 || h.has_unpersisted_slot_gens {
+        return .None
+    }
+    for vi in 0u64..(h.volumes.len() - 1u64) {
+        let v = h.volumes[vi]
+        if v.sealed || v.damaged || v.run_under_way || v.seal_under_way {
+            continue
+        }
+        if v.sigs_len > 0u64 || v.lists_len > 0u64 || !v.sig_index.is_empty() || !v.addr_index.is_empty() {
+            continue
+        }
+        let sig_runs: Vec<PagedSigIndexMeta> = Vec.with_capacity<PagedSigIndexMeta>(v.sig_runs.len())
+        for si in 0u64..v.sig_runs.len() {
+            sig_runs.push(clone_paged_sig_meta(v.sig_runs[si]))
+        }
+        let list_runs: Vec<PagedListIndexMeta> = Vec.with_capacity<PagedListIndexMeta>(v.list_runs.len())
+        for li in 0u64..v.list_runs.len() {
+            list_runs.push(clone_paged_list_meta(v.list_runs[li]))
+        }
+        let effect_runs: Vec<PagedEffectIndexMeta> = Vec.with_capacity<PagedEffectIndexMeta>(v.effect_runs.len())
+        for ei in 0u64..v.effect_runs.len() {
+            effect_runs.push(clone_paged_effect_meta(v.effect_runs[ei]))
+        }
+        let eff_copy = std.Map.with_capacity<u64, EffectLoc>(v.effects_index.len())
+        if !v.effects_dropped && !v.effects_index.is_empty() {
+            v.effects_index.for_each { k, loc =>
+                eff_copy.insert(k, loc)
+            }
+        }
+        let job = VolumeSealJob {
+            root: h.dir.clone(),
+            vol_from: v.from,
+            block_count: v.block_count,
+            sig_runs: move sig_runs,
+            list_runs: move list_runs,
+            effect_runs: move effect_runs,
+            effects_dropped: v.effects_dropped,
+            effects_len: v.effects_len,
+            effects_index: move eff_copy,
+        }
+        h.volumes[vi].seal_under_way = true
+        return .Some(move job)
+    }
+    .None
+}
+
+/// K-way merges all signature, address-list, and effect runs of a full volume into sealed
+/// `sigs.bsgi`, `lists.bsli`, and optional `effects.bsei` **100% OFF ALL LOCKS**.
+pub fn build_sealed_volume_offlock(job: VolumeSealJob) -> SealedVolumeFiles needs { std.sys.Fs } fails { HistoryError } {
+    let vdir: str = volume_dir_path(job.root, job.vol_from)
+    let old_files: Vec<str> = []
+
+    let sig_paths: Vec<str> = Vec.with_capacity<str>(job.sig_runs.len())
+    let sig_metas: Vec<PagedSigIndexMeta> = Vec.with_capacity<PagedSigIndexMeta>(job.sig_runs.len())
+    for si in 0u64..job.sig_runs.len() {
+        let fname = job.sig_runs[si].file_name
+        sig_paths.push(std.path.join(vdir, fname))
+        if fname != "sigs.bsgi" {
+            old_files.push(fname.clone())
+        }
+        sig_metas.push(clone_paged_sig_meta(job.sig_runs[si]))
+    }
+
+    let list_paths: Vec<str> = Vec.with_capacity<str>(job.list_runs.len())
+    let list_metas: Vec<PagedListIndexMeta> = Vec.with_capacity<PagedListIndexMeta>(job.list_runs.len())
+    for li in 0u64..job.list_runs.len() {
+        let fname = job.list_runs[li].file_name
+        list_paths.push(std.path.join(vdir, fname))
+        if fname != "lists.bsli" {
+            old_files.push(fname.clone())
+        }
+        list_metas.push(clone_paged_list_meta(job.list_runs[li]))
+    }
+
+    let eff_paths: Vec<str> = Vec.with_capacity<str>(job.effect_runs.len())
+    let eff_metas: Vec<PagedEffectIndexMeta> = Vec.with_capacity<PagedEffectIndexMeta>(job.effect_runs.len())
+    for ei in 0u64..job.effect_runs.len() {
+        let fname = job.effect_runs[ei].file_name
+        eff_paths.push(std.path.join(vdir, fname))
+        if fname != "effects.bsei" {
+            old_files.push(fname.clone())
+        }
+        eff_metas.push(clone_paged_effect_meta(job.effect_runs[ei]))
+    }
+
+    let sigs_out: str = std.path.join(vdir, "sigs.bsgi")
+    let lists_out: str = std.path.join(vdir, "lists.bsli")
+    let effs_out: str = std.path.join(vdir, "effects.bsei")
+
+    let empty_sigs: std.Map<u64, Vec<SigIndexEntry>> = std.Map.new<u64, Vec<SigIndexEntry>>()
+    let empty_addrs: std.Map<codec.Key, Vec<AddrPosting>> = std.Map.new<codec.Key, Vec<AddrPosting>>()
+
+    let sealed_sig_meta: PagedSigIndexMeta = write_merged_bsgi(
+        sigs_out,
+        "sigs.bsgi",
+        sig_paths,
+        sig_metas,
+        empty_sigs,
+    )?
+    let sealed_list_meta: PagedListIndexMeta = try {
+        write_merged_bsli(lists_out, "lists.bsli", list_paths, list_metas, empty_addrs)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(sigs_out)? } catch { _ => {} }
+            fail e
+        },
+    }
+    let has_any_effects: bool = !job.effects_dropped && (!job.effect_runs.is_empty() || !job.effects_index.is_empty())
+    let sealed_eff_meta: Option<PagedEffectIndexMeta> = if has_any_effects {
+        try {
+            .Some(write_merged_bsei(effs_out, "effects.bsei", eff_paths, eff_metas, job.effects_index)?)
+        } catch {
+            e => {
+                let _ = try { std.sys.Fs.remove(sigs_out)? } catch { _ => {} }
+                let _ = try { std.sys.Fs.remove(lists_out)? } catch { _ => {} }
+                fail e
+            },
+        }
+    } else {
+        .None
+    }
+
+    SealedVolumeFiles {
+        root: job.root.clone(),
+        vol_from: job.vol_from,
+        sealed_sig_meta: move sealed_sig_meta,
+        sealed_list_meta: move sealed_list_meta,
+        sealed_eff_meta: move sealed_eff_meta,
+        has_any_effects,
+        old_files: move old_files,
+    }
+}
+
+/// Validates under brief `hist_lock` (with writer locks held by caller) that no late block, run,
+/// or effect mutated `job.vol_from` while off-lock merging ran, and returns `VolumeNumbers` to
+/// commit `vol.desc` off `hist_lock`. Returns `.None` if any write invalidated the merge.
+pub fn HistoryStore.prepare_seal_commit(h: HistoryStore, job: VolumeSealJob) -> Option<VolumeNumbers> {
+    if h.has_unpersisted_slot_gens || h.volumes.len() < 2u64 {
+        return .None
+    }
+    let .Some(vidx) = find_volume_index(h, job.vol_from) else { return .None }
+    if vidx + 1u64 >= h.volumes.len() {
+        return .None
+    }
+    let v = h.volumes[vidx]
+    if v.damaged || v.sealed || v.run_under_way || !v.seal_under_way {
+        return .None
+    }
+    if v.sigs_len != 0u64 || v.lists_len != 0u64 || !v.sig_index.is_empty() || !v.addr_index.is_empty() {
+        return .None
+    }
+    if v.block_count != job.block_count
+        || v.sig_runs.len() != job.sig_runs.len()
+        || v.list_runs.len() != job.list_runs.len()
+        || v.effect_runs.len() != job.effect_runs.len()
+        || v.effects_len != job.effects_len
+        || v.effects_dropped != job.effects_dropped
+        || v.effects_index.len() != job.effects_index.len()
+    {
+        return .None
+    }
+    h.volume_numbers(job.vol_from)
+}
+
+/// Atomically writes `vol.desc` with `sealed = true` pointing to `sigs.bsgi`, `lists.bsli`, and
+/// optional `effects.bsei` completely OFF `hist_lock` (syncing any dirty volume data files first).
+pub fn SealedVolumeFiles.commit_desc_offlock(f: SealedVolumeFiles, now: VolumeNumbers) needs { std.sys.Fs } fails { HistoryError } {
+    let runs: Vec<safe.FileChecksumEntry> = Vec.with_capacity<safe.FileChecksumEntry>(3u64)
+    runs.push(run_entry(f.sealed_sig_meta.file_name, f.sealed_sig_meta.file_len, f.sealed_sig_meta.dir_crc32c))
+    runs.push(run_entry(f.sealed_list_meta.file_name, f.sealed_list_meta.file_len, f.sealed_list_meta.dir_crc32c))
+    if f.sealed_eff_meta is .Some(em) {
+        runs.push(run_entry(em.file_name, em.file_len, em.dir_crc32c))
+    }
+    let eff_flushed: u64 = if f.has_any_effects { now.effects_len } else { now.effects_flushed_len }
+    let saved = try save_numbers(now, true, (0u64, 0u32), (0u64, 0u32), eff_flushed, runs.view_of())
+    if saved is .Err(e) {
+        if !volume_descriptor_is_sealed(now.root, now.vol_from) {
+            let vdir = volume_dir_path(now.root, now.vol_from)
+            let _ = try { std.sys.Fs.remove(std.path.join(vdir, "sigs.bsgi"))? } catch { _ => {} }
+            let _ = try { std.sys.Fs.remove(std.path.join(vdir, "lists.bsli"))? } catch { _ => {} }
+            if f.has_any_effects {
+                let _ = try { std.sys.Fs.remove(std.path.join(vdir, "effects.bsei"))? } catch { _ => {} }
+            }
+        }
+        fail e
+    }
+}
+
+/// Swaps the newly sealed runs into RAM under brief `hist_lock` (< 0.1 ms) and returns the old
+/// run filenames + replaced maps so both file deletion and map drops run 100% off-lock.
+pub fn HistoryStore.take_sealed_volume(
+    mut h: HistoryStore,
+    move f: SealedVolumeFiles,
+) -> (Vec<str>, DroppedActiveMaps) {
+    let SealedVolumeFiles {
+        root: _,
+        vol_from,
+        sealed_sig_meta,
+        sealed_list_meta,
+        sealed_eff_meta,
+        has_any_effects,
+        old_files,
+    } = move f
+    let .Some(vidx) = find_volume_index(h, vol_from) else {
+        return (
+            move old_files,
+            DroppedActiveMaps {
+                sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+                addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+                effects_index: std.Map.new<u64, EffectLoc>(),
+            },
+        )
+    }
+    h.volumes[vidx].sig_runs = [move sealed_sig_meta]
+    h.volumes[vidx].list_runs = [move sealed_list_meta]
+    h.volumes[vidx].effect_runs = match move sealed_eff_meta {
+        .Some(em) => [move em],
+        .None => [],
+    }
+    h.volumes[vidx].sigs_len = 0u64
+    h.volumes[vidx].sigs_crc = 0u32
+    h.volumes[vidx].lists_len = 0u64
+    h.volumes[vidx].lists_crc = 0u32
+    if has_any_effects {
+        h.volumes[vidx].effects_flushed_len = h.volumes[vidx].effects_len
+    }
+    h.volumes[vidx].unflushed_blocks = 0u64
+    h.volumes[vidx].unflushed_txs = 0u64
+    h.volumes[vidx].synced_heads_len = h.volumes[vidx].heads_len
+    h.volumes[vidx].synced_names_len = h.volumes[vidx].names_len
+    h.volumes[vidx].synced_bodies_len = h.volumes[vidx].bodies_len
+    h.volumes[vidx].synced_sigs_len = 0u64
+    h.volumes[vidx].synced_lists_len = 0u64
+    h.volumes[vidx].vol_desc_dirty = false
+    h.volumes[vidx].sealed = true
+    h.volumes[vidx].seal_under_way = false
+    h.layout_gen = h.layout_gen.saturating_add(1u64)
+    let dropped = DroppedActiveMaps {
+        sig_index: std.mem.replace(mut h.volumes[vidx].sig_index, std.Map.new<u64, Vec<SigIndexEntry>>()),
+        addr_index: std.mem.replace(mut h.volumes[vidx].addr_index, std.Map.new<codec.Key, Vec<AddrPosting>>()),
+        effects_index: std.mem.replace(mut h.volumes[vidx].effects_index, std.Map.new<u64, EffectLoc>()),
+    }
+    (move old_files, move dropped)
+}
+
+/// Removes superseded per-run files and legacy delta logs **100% OFF ALL LOCKS** after sealing.
+pub fn remove_sealed_old_files_offlock(root: str, vol_from: u64, old_files: [str]) needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(root, vol_from)
+    for i in 0u64..old_files.len() {
+        let _ = try { std.sys.Fs.remove(std.path.join(vdir, old_files[i]))? } catch { _ => {} }
+    }
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "sigs.idx"))? } catch { _ => {} }
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "lists.idx"))? } catch { _ => {} }
+    let _ = try { safe.sync_dir(vdir)? } catch { _ => {} }
+}
+
+/// Removes freshly merged seal files that were aborted before `vol.desc` commit (100% off-lock).
+pub fn remove_uncommitted_seal_files(move f: SealedVolumeFiles) needs { std.sys.Fs } {
+    let vdir: str = volume_dir_path(f.root, f.vol_from)
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "sigs.bsgi"))? } catch { _ => {} }
+    let _ = try { std.sys.Fs.remove(std.path.join(vdir, "lists.bsli"))? } catch { _ => {} }
+    if f.has_any_effects {
+        let _ = try { std.sys.Fs.remove(std.path.join(vdir, "effects.bsei"))? } catch { _ => {} }
+    }
+    let _ = try { safe.sync_dir(vdir)? } catch { _ => {} }
+}
+
+/// Releases `seal_under_way` after an aborted or failed seal attempt so the volume can retry.
+pub fn HistoryStore.give_up_volume_seal(mut h: HistoryStore, vol_from: u64) {
+    if find_volume_index(h, vol_from) is .Some(vidx) {
+        h.volumes[vidx].seal_under_way = false
+    }
 }

@@ -304,6 +304,29 @@ test "exact: settle_doubts, settle_by_link, MAX_STEPS thinning, and TCH1 encode/
     assert e2.settle_doubts(202, [KA], []) == .Some(1)
     assert e2.lists_exact()
 
+    // settle_proven_doubts settles doubts and anchors covers_all() even when !covers_all(),
+    // while refusing misaligned or zero snapshot slots.
+    let e_nc = ExactState.new(100, 0)
+    assert !e_nc.covers_all()
+    e_nc.record_block(150, 100, bh(150), [KA, KB], true)
+    e_nc.record_block(250, 150, bh(250), [KE], true)
+    let _ = e_nc.step_layer_exact(200, 250, [KE], [], [KE], true)
+    assert !e_nc.covers_all() && e_nc.doubt_count() == 2
+    assert !e_nc.can_settle_proven_doubts(0) && !e_nc.can_settle_proven_doubts(199)
+    assert e_nc.settle_proven_doubts(199, [KA], [KB]) is .None
+    assert e_nc.can_settle_proven_doubts(200)
+    assert e_nc.settle_proven_doubts(200, [KA], [KB]) == .Some(2)
+    assert e_nc.doubt_count() == 0 && e_nc.covers_all() && e_nc.lists_exact()
+    assert e_nc.account_read_slot([KA, KB, KE], .None, .None)? == 250
+
+    // Also works when snapshot_slot == exact_slot with base_slot == 0 (adds step for exact_fits).
+    let e_ex = ExactState.new(100, 0)
+    e_ex.set_lost_entry(KA, 100)
+    assert !e_ex.covers_all() && e_ex.can_settle_proven_doubts(100)
+    assert e_ex.settle_proven_doubts(100, [KA], []) == .Some(1)
+    assert e_ex.doubt_count() == 0 && e_ex.covers_all() && e_ex.lists_exact()
+    assert e_ex.account_read_slot([KA], .None, .None)? == 100
+
     // MAX_STEPS thinning keeps <= 4096 steps while retaining first step of each base.
     let e3 = ExactState.new(10, 10)
     for n in 1..=4_200u64 {

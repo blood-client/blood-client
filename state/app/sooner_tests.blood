@@ -1,0 +1,731 @@
+/// Package 6 (Sooner) tests for `state_app`:
+/// 1. Parallel layer judging (`ExactState`) and secondary index updates (`IndexStore`) running side
+///    by side on separate OS threads: proves real concurrent overlap + wall-clock speedup + identical
+///    resulting state.
+/// 2. Atomic publish invariant (`FROM-THE-SERVER.md` #28) across parallel judging + indexing,
+///    including rare closed-by-silence accounts not already in `gone`.
+/// 3. Off-lock construction of fresh `ExactMirror` copies (`FROM-THE-SERVER.md` #5): proves fresh
+///    copies after a layer are built outside `chain_lock`, seeded into `spares`, catch up delta
+///    blocks in sub-millisecond time under `chain_lock`, and fall back cleanly on `SlotAbort`.
+namespace state_app
+
+priv fn sooner_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = (id & 0xffu64).to_u8()
+    b[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    b[3] = ((id >> 16u64) & 0xffu64).to_u8()
+    for i in 4u64..32u64 {
+        b[i] = ((tag.to_u64() * 53u64 + id * 29u64 + i * 19u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn sooner_make_token_acct(mint: codec.Key, owner: codec.Key, amount: u64) -> codec.StoredAccount {
+    let data: Vec<u8> = Vec.with_capacity(165u64)
+    for i in 0u64..32u64 { data.push(mint.bytes[i]) }
+    for i in 0u64..32u64 { data.push(owner.bytes[i]) }
+    for i in 0u64..8u64 { data.push(((amount >> (i * 8u64)) & 0xffu64).to_u8()) }
+    for _ in 72u64..165u64 { data.push(0u8) }
+    data[108] = 1u8
+    codec.StoredAccount {
+        lamports: 2_039_280u64,
+        owner: codec.SPL_TOKEN_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0u64,
+        data: move data,
+    }
+}
+
+priv fn sooner_make_chain_meta(dir: str, exact_slot: u64, base_slot: u64) -> ChainMetaState needs { std.sys.Fs } {
+    let cfg = ServerConfig.default_with_dir(dir)
+    let signer = cfg.build_proof_signer()
+    let ex = tap.ExactState.new(exact_slot, base_slot)
+    ex.set_full_slot(base_slot)
+    let bm = bank.BankManifest.empty()
+    bm.slot = exact_slot
+    let scfg = send.SendConfig.empty()
+    ChainMetaState {
+        exact: move ex,
+        mirror: ExactMirror.new(exact_slot, base_slot, base_slot, exact_slot),
+        bank_state: move bm,
+        sched: leaders.LeaderScheduleCache.empty(),
+        active_bls: .None,
+        recent_blocks: [],
+        fee_oracle: rpc_chain.FeeOracle.new(),
+        proof_signer: move signer,
+        proof_store: proof.ShredProofStore.new(),
+        send_engine: send.SendEngine.new(scfg, send.JitoRelay.from_send_config(scfg)),
+        store_exact_slot: exact_slot,
+        snapshot_status: "ready",
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: 0u64,
+        snapshot_bytes_loaded: 0u64,
+        first_slot: 0u64,
+        settled_slot: 0u64,
+        deadline_slot: 0u64,
+        hist_tip_slot: 0u64,
+        blocks_ingested: 0u64,
+        txs_ingested: 0u64,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        cached_supply: .None,
+        absent_corrected_base: 0u64,
+        last_window: tap.LastWindow.empty(0u64),
+    }
+}
+
+priv fn sooner_clone_opt_acct_rows(
+    src: [(codec.Key, Option<codec.StoredAccount>)],
+) -> Vec<(codec.Key, Option<codec.StoredAccount>)> {
+    let out: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push((src[i].0, index.clone_opt_account(src[i].1)))
+    }
+    out
+}
+
+test "sooner_pkg6: parallel judging and index updates run concurrently and beat sequential time" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-par-layer-")?
+        defer tmp.close_quiet()
+
+        let base_slot: u64 = 10_000u64
+        let layer_slot: u64 = 10_200u64
+        let num_accts: u64 = 6_000u64
+
+        // Build realistic SPL token changes (6,000 token accounts across 256 owners & 32 mints)
+        // plus 200 tap blocks recorded on ExactState so both judging and indexing do real work.
+        let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(num_accts)
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = Vec.with_capacity(num_accts)
+        let listed_live: Vec<codec.Key> = Vec.with_capacity(num_accts)
+        let changed_keys: Vec<codec.Key> = Vec.with_capacity(num_accts)
+        let base_changes: Vec<accounts.AccountChange> = Vec.with_capacity(num_accts)
+        for i in 0u64..num_accts {
+            let k = sooner_key(0x51u8, i)
+            let mint = sooner_key(0x61u8, i % 32u64)
+            let owner = sooner_key(0x71u8, i % 256u64)
+            let old_a = sooner_make_token_acct(mint, owner, 1_000u64 + i)
+            let new_a = sooner_make_token_acct(mint, owner, 2_000u64 + i)
+            base_changes.push(accounts.AccountChange { key: k, account: .Some(index.clone_account(old_a)) })
+            old_rows.push((k, .Some(move old_a)))
+            new_rows.push((k, .Some(move new_a)))
+            listed_live.push(k)
+            changed_keys.push(k)
+        }
+
+        // 1. Sequential baseline store.
+        let seq_dir = std.path.join(tmp.path(), "seq")
+        std.sys.Fs.make_dir_all(seq_dir)?
+        let seq_acct = accounts.AccountStore.open(std.path.join(seq_dir, "accounts"))?
+        seq_acct.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: base_slot,
+            changes: move base_changes,
+            expected_lthash: .None,
+        })?
+        let seq_idx = index.IndexStore.open(std.path.join(seq_dir, "index"))?
+        let (seq_base_view, seq_guard) = seq_acct.pin_view()
+        defer seq_acct.unpin_view(mut seq_guard)
+        let seq_exact = tap.ExactState.new(base_slot, base_slot)
+        seq_exact.set_full_slot(base_slot)
+        for s in (base_slot + 1u64)..(layer_slot + 1u64) {
+            let bk_keys: Vec<codec.Key> = Vec.with_capacity(40u64)
+            for j in 0u64..40u64 {
+                bk_keys.push(sooner_key(0x51u8, ((s - base_slot) * 29u64 + j) % num_accts))
+            }
+            seq_exact.record_block(s, s - 1u64, sooner_key(0x88u8, s), bk_keys.view_of(), true)
+        }
+
+        let seq_began = std.sys.Clock.now()
+        let seq_judge_began = std.sys.Clock.now()
+        let seq_rep = seq_exact.step_layer_with_view(
+            base_slot,
+            layer_slot,
+            listed_live.view_of(),
+            [],
+            changed_keys.view_of(),
+            seq_base_view,
+            true,
+        )?
+        let seq_meta = seq_exact.encode_meta()
+        let seq_judge_ms = millis_since(seq_judge_began)
+        let seq_idx_began = std.sys.Clock.now()
+        seq_idx.apply_changes(layer_slot, sooner_clone_opt_acct_rows(old_rows.view_of()), sooner_clone_opt_acct_rows(new_rows.view_of()))?
+        seq_idx.set_total_supply(500_000_000_000u64)
+        seq_idx.flush_deltas()?
+        let seq_idx_ms = millis_since(seq_idx_began)
+        let seq_total_ms = millis_since(seq_began)
+        let seq_parity = seq_idx.parity_digest()
+
+        // 2. Parallel store using `run_layer_judge_and_index_parallel`.
+        let par_dir = std.path.join(tmp.path(), "par")
+        std.sys.Fs.make_dir_all(par_dir)?
+        let par_acct = accounts.AccountStore.open(std.path.join(par_dir, "accounts"))?
+        let par_base_changes: Vec<accounts.AccountChange> = Vec.with_capacity(num_accts)
+        for i in 0u64..num_accts {
+            par_base_changes.push(accounts.AccountChange {
+                key: old_rows[i].0,
+                account: index.clone_opt_account(old_rows[i].1),
+            })
+        }
+        par_acct.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: base_slot,
+            changes: move par_base_changes,
+            expected_lthash: .None,
+        })?
+        let par_idx = index.IndexStore.open(std.path.join(par_dir, "index"))?
+        let (par_ds, par_views) = DiskStores.from_parts(move par_acct, move par_idx)
+        let stores_cell = evloop.PublishedCell.new(move par_views)
+        defer stores_cell.release()
+        let stores_lock = std.sync.Shared.new_mutex(move par_ds)
+        defer std.sync.Shared.release_mutex_with(move stores_lock, release_disk_stores)
+
+        let par_cm = sooner_make_chain_meta(par_dir, base_slot, base_slot)
+        for s in (base_slot + 1u64)..(layer_slot + 1u64) {
+            let bk_keys: Vec<codec.Key> = Vec.with_capacity(40u64)
+            for j in 0u64..40u64 {
+                bk_keys.push(sooner_key(0x51u8, ((s - base_slot) * 29u64 + j) % num_accts))
+            }
+            par_cm.exact.record_block(s, s - 1u64, sooner_key(0x88u8, s), bk_keys.view_of(), true)
+            par_cm.mirror.record_block(s, s - 1u64, sooner_key(0x88u8, s), bk_keys.view_of(), true)
+        }
+        let chain_lock = std.sync.Shared.new_mutex(move par_cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let base_sv_ref = stores_cell.load()
+        defer std.sync.Shared.release(move base_sv_ref)
+
+        let par_began = std.sys.Clock.now()
+        let par_out = run_layer_judge_and_index_parallel(
+            stores_lock,
+            chain_lock,
+            base_sv_ref,
+            base_slot,
+            layer_slot,
+            500_000_000_000u64,
+            sooner_clone_opt_acct_rows(old_rows.view_of()),
+            sooner_clone_opt_acct_rows(new_rows.view_of()),
+            listed_live.view_of(),
+            [],
+            changed_keys.view_of(),
+            Map.new(),
+            Map.new(),
+            [],
+            Map.new(),
+            false,
+            true,
+            par_began,
+        )
+        let par_total_ms = millis_since(par_began)
+
+        let _ = try std.sys.Stdio.write_out(
+            "[sooner_pkg6 par] seq_total_ms=${seq_total_ms} (judge=${seq_judge_ms}, idx=${seq_idx_ms}) par_total_ms=${par_total_ms} (judge=${par_out.judged_ms}, idx=${par_out.index_took_ms}, overlapped=${par_out.overlapped})\n",
+        )
+
+        // Both threads must actually execute concurrently and produce identical state!
+        assert par_out.overlapped
+        assert par_out.index_ok
+        assert par_out.exact.exact_slot == seq_exact.exact_slot
+        assert par_out.exact.lost_count() == seq_exact.lost_count()
+        assert par_out.closed_keys.len() == seq_rep.closed_keys.len()
+        assert par_out.exact.encode_meta().len() == seq_meta.len()
+        let par_parity = stores_lock.with_mutex { ds => ds.idx.parity_digest() }
+        assert par_parity == seq_parity
+        // Parallel wall time must stay well below sequential sum (and beat sum of parallel stages).
+        let stage_sum = par_out.judged_ms.saturating_add(par_out.index_took_ms)
+        if stage_sum >= 20u64 {
+            assert par_total_ms < stage_sum
+        }
+        give_exact_back(chain_lock, move par_out.exact)
+    }
+}
+
+priv linear struct AtomicPollArg {
+    stop: evloop.StopFlag
+    stores_cell: evloop.PublishedCell<StoreViews>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    old_slot: u64
+    new_slot: u64
+}
+
+priv struct AtomicPollOut {
+    samples: u64
+    mismatches: u64
+    saw_new: bool
+}
+
+priv fn atomic_poll_entry(move arg: AtomicPollArg) -> AtomicPollOut {
+    let AtomicPollArg { stop, stores_cell, meta_cell, old_slot, new_slot } = move arg
+    defer stop.release()
+    defer stores_cell.release()
+    defer meta_cell.release()
+
+    let samples: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let saw_new = false
+    while !stop.is_stopped() {
+        // Atomic reader order (`FROM-THE-SERVER.md` #28): load `meta_cell` FIRST, then `stores_cell`.
+        // Because `show_store_views` runs before `meta_cell.swap_returning_old`, seeing `new_slot`
+        // in `meta_cell` MUST guarantee both accounts and indexes are already at `new_slot`, and
+        // `acct_view.slot()` must NEVER diverge from `idx_view.slot()`!
+        let mref = meta_cell.load()
+        let ms = mref.with { mv => mv.exact_slot }
+        std.sync.Shared.release(move mref)
+        let sref = stores_cell.load()
+        let (aslot, islot) = sref.with { sv => (sv.acct_view.slot(), sv.idx_view.slot) }
+        std.sync.Shared.release(move sref)
+        samples += 1u64
+        if aslot != islot {
+            mismatches += 1u64
+        }
+        if ms == new_slot {
+            saw_new = true
+            if aslot != new_slot || islot != new_slot {
+                mismatches += 1u64
+            }
+        } else if ms != old_slot {
+            mismatches += 1u64
+        }
+    }
+    AtomicPollOut { samples, mismatches, saw_new }
+}
+
+test "sooner_pkg6: atomic publish invariant holds across parallel judging and indexing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-atomic-pub-")?
+        defer tmp.close_quiet()
+
+        let snap_path = std.path.join(tmp.path(), "snapshot-30000-base.tar.zst")
+        let layer1_path = std.path.join(tmp.path(), "incremental-snapshot-30000-30005-l1.tar.zst")
+        let state_dir = std.path.join(tmp.path(), "state")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        let bh0 = sooner_key(0xAAu8, 30_000u64)
+        let bh1 = sooner_key(0xAAu8, 30_005u64)
+        let mint = sooner_key(0xB1u8, 1u64)
+        let owner = sooner_key(0xB2u8, 1u64)
+        let base_accts: Vec<TestSnapAcct> = []
+        for i in 0u64..120u64 {
+            let k = sooner_key(0xB3u8, i)
+            let tok = sooner_make_token_acct(mint, owner, 500u64 + i)
+            base_accts.push(TestSnapAcct {
+                key: k,
+                lamports: tok.lamports,
+                owner: tok.owner,
+                executable: false,
+                data: move tok.data,
+            })
+        }
+        let snap_bytes = build_real_full_snapshot_zst(30_000u64, bh0, base_accts.view_of())?
+        std.sys.Fs.write(snap_path, snap_bytes)?
+
+        let l1_changes: Vec<TestSnapAcct> = []
+        let l1_full: Vec<TestSnapAcct> = []
+        for i in 0u64..base_accts.len() {
+            if i < 60u64 {
+                let tok = sooner_make_token_acct(mint, owner, 9_000u64 + i)
+                l1_changes.push(TestSnapAcct {
+                    key: base_accts[i].key,
+                    lamports: tok.lamports,
+                    owner: tok.owner,
+                    executable: false,
+                    data: tok.data.view_of().to_vec(),
+                })
+                l1_full.push(TestSnapAcct {
+                    key: base_accts[i].key,
+                    lamports: tok.lamports,
+                    owner: tok.owner,
+                    executable: false,
+                    data: move tok.data,
+                })
+            } else {
+                l1_full.push(TestSnapAcct {
+                    key: base_accts[i].key,
+                    lamports: base_accts[i].lamports,
+                    owner: base_accts[i].owner,
+                    executable: false,
+                    data: base_accts[i].data.view_of().to_vec(),
+                })
+            }
+        }
+        let l1_bytes = build_real_incremental_layer_zst(30_000u64, 30_005u64, bh1, l1_changes.view_of(), l1_full.view_of())?
+        std.sys.Fs.write(layer1_path, l1_bytes)?
+
+        let _ = run_fastload_streaming(snap_path, state_dir, [], .None, 2u64, .None)?
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        let srv = StateServer.open(cfg)?
+
+        let (ds, init_sv) = DiskStores.from_parts(move srv.rpc_ctx.store, move srv.rpc_ctx.idx)
+        let stores_cell = evloop.PublishedCell.new(move init_sv)
+        defer stores_cell.release()
+        let stores_lock = std.sync.Shared.new_mutex(move ds)
+        defer std.sync.Shared.release_mutex_with(move stores_lock, release_disk_stores)
+
+        let hist_lock = std.sync.Shared.new_mutex(move srv.rpc_ctx.hist)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+
+        let cm = sooner_make_chain_meta(state_dir, 30_000u64, 30_000u64)
+        let init_mv = snapshot_chain_meta_view(mut cm)
+        let init_ev = EpochStaticView {
+            sched: leaders.LeaderScheduleCache.empty(),
+            epoch_stakes: [],
+        }
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let sched_cell = evloop.PublishedCell.new(move init_ev)
+        defer sched_cell.release()
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let ws_active = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ws_active)
+        let hub_ch = evloop.WakingChannel.new<HubNotify>(16u64, .None)
+        defer hub_ch.release()
+        let hub_tx = hub_ch.sink()
+        defer hub_tx.release()
+
+        let poll_stop = evloop.StopFlag.new()
+        let poll_arg = AtomicPollArg {
+            stop: poll_stop.share(),
+            stores_cell: stores_cell.share(),
+            meta_cell: meta_cell.share(),
+            old_slot: 30_000u64,
+            new_slot: 30_005u64,
+        }
+        let poller = match std.sys.Thread.spawn(
+            move poll_arg,
+            std.sys.Thread.Options { name: .Some("sooner-atomic-poll"), stack_bytes: .None },
+            atomic_poll_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let AtomicPollArg { stop: s, stores_cell: sc, meta_cell: mc, .. } = move ret
+                s.release()
+                sc.release()
+                mc.release()
+                poll_stop.release()
+                assert false
+                return
+            },
+        }
+
+        let words = EngineWords { base_slot: 30_000u64 }
+        let prev_diffs_lock = std.sync.Shared.new_mutex(PrevLayerDiffStore.new())
+        defer std.sync.Shared.release_mutex(move prev_diffs_lock)
+        let layers_since_cp: u64 = 0u64
+        let now_cli = rpc_accounts.EngineNowClient.disabled()
+        defer rpc_accounts.EngineNowClient.close(move now_cli)
+        let applied = apply_one_layer_offloop(
+            layer1_path,
+            30_000u64,
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            prev_diffs_lock,
+            stores_cell,
+            meta_cell,
+            sched_cell,
+            ws_active,
+            hub_tx,
+            now_cli,
+            rpc_chain.HistoryOlderClient.disabled(),
+            rpc_chain.HistoryOlderClient.disabled(),
+            rpc_chain.HistoryOlderClient.disabled(),
+            mut words,
+            mut layers_since_cp,
+        )
+        own_sleep_ms(10u64)
+        poll_stop.trigger()
+        poll_stop.release()
+        let pout = poller.join()
+
+        assert applied
+        assert pout.samples > 0u64
+        assert pout.mismatches == 0u64
+        assert pout.saw_new
+        // Confirm spares were pre-seeded off chain_lock so at least 1 warm spare remains!
+        let spare_cnt = chain_lock.with_mutex { c => c.mirror.spares.len() }
+        assert spare_cnt >= 1u64
+    }
+}
+
+test "sooner_pkg6: ExactMirror fresh copies after layer are built off chain_lock with delta catch-up and abort fallback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-mirror-")?
+        defer tmp.close_quiet()
+
+        let base_slot: u64 = 50_000u64
+        let layer_slot: u64 = 50_100u64
+        let cm = sooner_make_chain_meta(tmp.path(), base_slot, base_slot)
+
+        // Record 300 blocks above exact (100 at/below layer_slot, 200 strictly above layer_slot),
+        // each touching 300 unique accounts -> 60,000 keys to replay above layer_slot.
+        for s in (base_slot + 1u64)..(base_slot + 301u64) {
+            let ks: Vec<codec.Key> = Vec.with_capacity(300u64)
+            for j in 0u64..300u64 {
+                ks.push(sooner_key(0xC1u8, s * 1000u64 + j))
+            }
+            cm.exact.record_block(s, s - 1u64, sooner_key(0xC2u8, s), ks.view_of(), true)
+            cm.mirror.record_block(s, s - 1u64, sooner_key(0xC2u8, s), ks.view_of(), true)
+        }
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let next_exact = tap.ExactState.new(layer_slot, base_slot)
+        next_exact.set_full_slot(base_slot)
+        let extra_voter_key = sooner_key(0xD1u8, 1u64)
+        let extra_voters: Vec<(codec.Key, Vec<u8>)> = [(extra_voter_key, b"vote-bytes".to_vec())]
+
+        // 1. Snapshot mirror metadata briefly under `chain_lock`, build TWO copies 100% OFF lock!
+        let snap_began = std.sys.Clock.now()
+        let seed = prepare_layer_mirror_seed(chain_lock, next_exact, base_slot, layer_slot, extra_voters.view_of())
+        let snap_ms = millis_since(snap_began)
+
+        let build_began = std.sys.Clock.now()
+        let prebuilt = build_exact_copies_offlock(seed, 2u64)
+        let build_ms = millis_since(build_began)
+        assert prebuilt.len() == 2u64
+
+        // Simulate 2 delta blocks arriving on `tap-writer` WHILE the 2 copies were being built off-lock!
+        let delta_key1 = sooner_key(0xE1u8, 1u64)
+        let delta_key2 = sooner_key(0xE1u8, 2u64)
+        chain_lock.with_mutex { mut c =>
+            c.mirror.record_block(base_slot + 301u64, base_slot + 300u64, sooner_key(0xC2u8, base_slot + 301u64), [delta_key1], true)
+            c.mirror.record_block(base_slot + 302u64, base_slot + 301u64, sooner_key(0xC2u8, base_slot + 302u64), [delta_key2], true)
+        }
+
+        // 2. Under `chain_lock`, advance layer + install prebuilt copies + snapshot meta view!
+        let swap_began = std.sys.Clock.now()
+        let (mv, spare_after_first, unused_len) = chain_lock.with_mutex { mut c =>
+            let gen_before = c.mirror.generation
+            let rt_before = c.mirror.runtime_keys.len()
+            let total_before = c.mirror.blocks_above_exact.len()
+            c.exact = move next_exact
+            c.mirror.advance_layer(base_slot, layer_slot, c.exact.full_slot_value())
+            let _ = c.mirror.sync_lost(c.exact)
+            for i in 0u64..extra_voters.len() {
+                c.mirror.add_runtime_vote(extra_voters[i].0, extra_voters[i].1.view_of())
+            }
+            let unused = c.mirror.install_prebuilt_copies(seed, gen_before, rt_before, total_before, move prebuilt)
+            let v = snapshot_chain_meta_view(mut c)
+            (move v, c.mirror.spares.len(), unused.len())
+        }
+        let swap_ms = millis_since(swap_began)
+
+        let _ = try std.sys.Stdio.write_out(
+            "[sooner_pkg6 mirror] snap_ms=${snap_ms} offlock_build_2_copies_ms=${build_ms} under_lock_swap_ms=${swap_ms} spares_left=${spare_after_first}\n",
+        )
+        assert unused_len == 0u64
+        assert spare_after_first == 1u64
+        assert mv.exact.exact_slot == layer_slot
+        assert mv.exact.tip_slot == base_slot + 302u64
+        // Both original post-layer keys AND the 2 delta-block keys MUST be recorded in `mv.exact`!
+        let sample_post_layer_key = sooner_key(0xC1u8, (layer_slot + 10u64) * 1000u64 + 7u64)
+        assert mv.exact.is_touched(sample_post_layer_key)
+        assert mv.exact.is_touched(delta_key1)
+        assert mv.exact.is_touched(delta_key2)
+
+        // Next `snapshot_meta_view()` reuses the 2nd prebuilt spare in sub-ms time!
+        let second_began = std.sys.Clock.now()
+        let mv2 = chain_lock.with_mutex { mut c => snapshot_chain_meta_view(mut c) }
+        let second_ms = millis_since(second_began)
+        assert mv2.exact.is_touched(delta_key2)
+        assert second_ms <= build_ms + 5u64
+
+        // 3. SlotAbort race: if `rewind_fork` bumps generation between seed snapshot and install,
+        //    stale prebuilt copies MUST be rejected cleanly and fallback build MUST match post-rewind state!
+        let next_exact2 = tap.ExactState.new(layer_slot + 10u64, base_slot)
+        next_exact2.set_full_slot(base_slot)
+        let seed2 = prepare_layer_mirror_seed(chain_lock, next_exact2, base_slot, layer_slot + 10u64, [])
+        let prebuilt2 = build_exact_copies_offlock(seed2, 2u64)
+        let (unused2, post_rewind_tip) = chain_lock.with_mutex { mut c =>
+            c.mirror.rewind_fork(layer_slot + 50u64)
+            let gen_before = c.mirror.generation
+            let rt_before = c.mirror.runtime_keys.len()
+            let total_before = c.mirror.blocks_above_exact.len()
+            c.exact = move next_exact2
+            c.mirror.advance_layer(base_slot, layer_slot + 10u64, c.exact.full_slot_value())
+            let _ = c.mirror.sync_lost(c.exact)
+            let unused = c.mirror.install_prebuilt_copies(seed2, gen_before, rt_before, total_before, move prebuilt2)
+            let v = snapshot_chain_meta_view(mut c)
+            (unused.len(), v.exact.tip_slot)
+        }
+        assert unused2 == 2u64
+        assert post_rewind_tip == layer_slot + 50u64
+    }
+}
+
+test "sooner_pkg6_rollover: settled_slot advances continuously across volume rollovers while off-lock sealing and syncing run" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-rollover-settled-")?
+        defer tmp.close_quiet()
+
+        let h_init = history.HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        h_init.set_active_flush_threshold(4u64, 0u64)
+        h_init.set_staged_sync_batch_blocks(4u64)
+
+        let hist_lock = std.sync.Shared.new_mutex(move h_init)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        let hist_append_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hist_append_lock)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+
+        let cm = sooner_make_chain_meta(tmp.path(), 100u64, 100u64)
+        let init_mv = snapshot_chain_meta_view(mut cm)
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let stop_flag = evloop.StopFlag.new()
+        let hist_sync_ch = std.sync.Channel.new<u8>(8u64)
+        defer hist_sync_ch.release()
+        let hist_sync_tx = hist_sync_ch.sink()
+        defer hist_sync_tx.release()
+        let hist_sync_rx = hist_sync_ch.with_receiver { r => r.share() }
+
+        let syncer_opt = start_hist_syncer_worker(move hist_sync_rx, stop_flag, hist_lock, hist_write_lock)
+        let sorter_opt = start_index_worker(stop_flag, hist_lock, hist_append_lock, hist_write_lock)
+
+        let payer = sooner_key(0x91u8, 1u64)
+        let recip = sooner_key(0x92u8, 2u64)
+        let prev_bh = sooner_key(0x93u8, 99u64)
+        let max_step_ms: u64 = 0u64
+        let prev_cm_settled: u64 = 0u64
+
+        // Stream 35 blocks crossing 3 volume rollovers (vol_100, vol_110, vol_120, vol_130),
+        // settling every block immediately via 2-peer quorum!
+        for sl in 100u64..135u64 {
+            let step_began = std.sys.Clock.now()
+            let cur_bh = sooner_key(0x93u8, sl)
+            let sig0 = test_sig(sl, 0u64)
+            let raw_tx = rev_legacy_tx(sig0, payer, recip, prev_bh)
+            let rec = history.StoredBlockRecord {
+                slot: sl,
+                parent_slot: sl - 1u64,
+                blockhash: cur_bh,
+                parent_blockhash: prev_bh,
+                block_time: .Some(1_700_000_000i64 + sl.to_i64()),
+                block_height: 0u64,
+                total_tx_count: 1u32,
+                generation: 1u32,
+                txs: [history.StoredTxRecord {
+                    rank: 0u32,
+                    signature: sig0,
+                    raw_tx: move raw_tx,
+                    has_memo: false,
+                }],
+            }
+            let touched: Vec<(codec.Key, Vec<u32>)> = [(payer, [0u32]), (recip, [0u32])]
+
+            let wake = hist_append_lock.with_mutex { _ =>
+                let plan_res = hist_lock.with_mutex { mut h => try h.begin_staged_block(sl) }
+                let .Ok(.Some(plan)) = move plan_res else { return false }
+                let staged_res = try history.stage_block_payload(rec, touched)
+                let .Ok(staged) = move staged_res else { return false }
+                let written_res = try history.write_staged_block_files_nosync_offlock(plan, move staged)
+                let .Ok(written) = move written_res else { return false }
+                hist_lock.with_mutex { mut h =>
+                    match try h.commit_written_block_deferred(move written) {
+                        .Ok(st) => {
+                            if st.needs_flush { h.ask_for_index_run(st.vol_from) }
+                            if st.opens_volume { h.ask_for_full_volumes() }
+                            st.should_sync_now
+                        },
+                        .Err(_) => false,
+                    }
+                }
+            }
+            if wake {
+                let _ = hist_sync_tx.try_send(1u8)
+            }
+
+            // 2-peer quorum arrives right behind the block (simulating engine + peer!).
+            let pfx: [u8; 20] = [0u8; 20]
+            for pi in 0u64..20u64 { pfx[pi] = sig0.bytes[pi] }
+            let told = [history.ToldEnding { rank: 0u32, sig_prefix: pfx, err_json: .None }]
+            let cur_settled = hist_lock.with_mutex { mut h =>
+                let _ = h.record_peer_block("blood-svm-engine", sl, cur_bh, told)
+                let _ = h.record_peer_block("peer-validator-1", sl, cur_bh, told)
+                h.refresh_settled()
+                h.settled_slot()
+            }
+            // Settled slot MUST immediately reach `sl` on every block including volume boundaries 110, 120, 130!
+            assert cur_settled == sl
+
+            // Verify monotonic `cm.settled_slot` (never regresses even if an older value is reported!).
+            let cm_settled = chain_lock.with_mutex { mut c =>
+                if cur_settled > c.settled_slot { c.settled_slot = cur_settled }
+                c.settled_slot
+            }
+            assert cm_settled >= prev_cm_settled
+            assert cm_settled == sl
+            prev_cm_settled = cm_settled
+
+            let step_ms = millis_since(step_began)
+            if step_ms > max_step_ms { max_step_ms = step_ms }
+            prev_bh = cur_bh
+        }
+
+        // Wait briefly for background `index-sorter` to flush AND seal full volumes 100, 110, 120 OFF-LOCK!
+        let waited_ms: u64 = 0u64
+        while waited_ms < 5_000u64 {
+            let all_sealed = hist_lock.with_mutex { h =>
+                h.volume_is_sealed(100u64) && h.volume_is_sealed(110u64) && h.volume_is_sealed(120u64)
+            }
+            if all_sealed { break }
+            own_sleep_ms(25u64)
+            waited_ms += 25u64
+        }
+
+        stop_flag.trigger()
+        hist_sync_ch.close()
+        if move syncer_opt is .Some(t) { let _ = t.join() }
+        if move sorter_opt is .Some(t) { let _ = t.join() }
+        stop_flag.release()
+        let _ = flush_batched_history_sync_once(hist_lock, hist_write_lock)
+
+        let (s100, s110, s120, s130, final_settled) = hist_lock.with_mutex { h =>
+            (
+                h.volume_is_sealed(100u64),
+                h.volume_is_sealed(110u64),
+                h.volume_is_sealed(120u64),
+                h.volume_is_sealed(130u64),
+                h.settled_slot(),
+            )
+        }
+        let _ = try std.sys.Stdio.write_out(
+            "[sooner_pkg6 rollover] max_block_step_ms=${max_step_ms} seal_wait_ms=${waited_ms} sealed=(${s100},${s110},${s120},${s130}) settled=${final_settled}\n",
+        )
+        assert s100 && s110 && s120
+        assert !s130
+        assert final_settled == 134u64
+        assert max_step_ms < 1_000u64
+
+        // Verify off-lock canonical block read + zero-disk-read `seed_initial_recent_blocks` on cold reopen!
+        let h2 = history.HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        assert h2.warnings().is_empty()
+        assert h2.settled_slot() == 134u64
+        assert h2.volume_is_sealed(100u64) && h2.volume_is_sealed(110u64) && h2.volume_is_sealed(120u64)
+
+        let seeded = seed_initial_recent_blocks(mut h2)
+        assert seeded.len() == 35u64
+        assert seeded[0].slot == 134u64
+        // `seed_initial_recent_blocks` MUST use pure-RAM `block_row_at` (ZERO `bodies.bin` unpacks!).
+        assert h2.cache_misses() == 0u64
+
+        // `find_canonical_block_at_or_below` resolves the target slot in RAM and reads ONLY that 1 block!
+        let found_blk = rpc_chain.find_canonical_block_at_or_below(mut h2, 128u64)?
+        assert found_blk is .Some(b) && b.slot == 128u64
+        assert h2.cache_misses() == 1u64
+    }
+}

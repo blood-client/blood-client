@@ -5,12 +5,107 @@
 namespace state_app
 
 priv const SUPPLY_THREADS: u64 = 12
-priv const SUPPLY_BATCH: u64 = 1_024
+priv const SUPPLY_BATCH: u64 = 4_096
 /// About every four minutes. An answer may be 1,500 slots old.
 priv const SUPPLY_AGAIN_SLOTS: u64 = 1_000
 priv const SUPPLY_LOOK_EVERY_NS: u64 = 2_000_000_000
 
+priv const SUPPLY_CACHE_FILE: str = "supply_cache.bin"
+priv const SUPPLY_CACHE_MAGIC: [u8; 5] = b"BSUP1"
+priv const SUPPLY_CACHE_VERSION: u8 = 1u8
+priv const SUPPLY_CACHE_HEADER_LEN: u64 = 36u64 // 5 magic + 1 ver + 2 res + 8 slot + 8 total + 8 non_circ + 4 count
+priv const SUPPLY_CACHE_MAX_ACCOUNTS: u64 = 1_000_000u64
+
+/// Encodes `CachedSupply` into a compact CRC32C-verified binary frame (`BSUP1`).
+priv fn encode_supply_cache(cs: CachedSupply) -> Vec<u8> {
+    let valid_keys: Vec<codec.Key> = Vec.with_capacity(cs.non_circulating_accounts.len())
+    for i in 0u64..cs.non_circulating_accounts.len() {
+        if (try codec.key_from_base58(cs.non_circulating_accounts[i])) is .Ok(k) {
+            valid_keys.push(k)
+        }
+    }
+    let body_cap = SUPPLY_CACHE_HEADER_LEN + valid_keys.len() * 32u64 + 4u64
+    let buf = std.bytes.Bytes.with_capacity(body_cap)
+    buf.push_bytes(SUPPLY_CACHE_MAGIC[0..5])
+    buf.push_byte(SUPPLY_CACHE_VERSION)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_u64_le(cs.slot)
+    buf.push_u64_le(cs.total)
+    buf.push_u64_le(cs.non_circulating)
+    buf.push_u32_le(valid_keys.len().to_u32())
+    for i in 0u64..valid_keys.len() {
+        buf.push_bytes(valid_keys[i].bytes[0..32])
+    }
+    let crc = hash.crc32c(buf.view_of())
+    buf.push_u32_le(crc)
+    buf.into_vec()
+}
+
+/// Decodes and CRC32C-verifies a `BSUP1` `supply_cache.bin` buffer.
+priv fn decode_supply_cache(raw: [u8]) -> Option<CachedSupply> {
+    if raw.len() < SUPPLY_CACHE_HEADER_LEN + 4u64 {
+        return .None
+    }
+    let payload_len = raw.len() - 4u64
+    let expected_crc = std.bytes.load_u32_le(raw, payload_len)
+    if hash.crc32c(raw[0u64..payload_len]) != expected_crc {
+        return .None
+    }
+    if !std.bytes.eq(raw[0u64..5u64], SUPPLY_CACHE_MAGIC[0..5]) || raw[5] != SUPPLY_CACHE_VERSION {
+        return .None
+    }
+    let slot = std.bytes.load_u64_le(raw, 8u64)
+    let total = std.bytes.load_u64_le(raw, 16u64)
+    let non_circulating = std.bytes.load_u64_le(raw, 24u64)
+    let count = std.bytes.load_u32_le(raw, 32u64).to_u64()
+    if slot == 0u64 || total == 0u64 || non_circulating > total || count > SUPPLY_CACHE_MAX_ACCOUNTS {
+        return .None
+    }
+    if payload_len != SUPPLY_CACHE_HEADER_LEN + count * 32u64 {
+        return .None
+    }
+    let names: Vec<str> = Vec.with_capacity(count)
+    let pos = SUPPLY_CACHE_HEADER_LEN
+    for _ in 0u64..count {
+        let .Ok(k) = try codec.Key.from_slice(raw, pos) else { return .None }
+        names.push(codec.key_to_base58(k))
+        pos += 32u64
+    }
+    .Some(CachedSupply {
+        slot,
+        total,
+        non_circulating,
+        non_circulating_accounts: move names,
+    })
+}
+
+/// Persists `CachedSupply` atomically into optional `<state_dir>/supply_cache.bin` (Rule 1 safe:
+/// older binaries ignore it, and corrupt/missing files fall back cleanly to recounting).
+priv fn save_supply_cache(state_dir: str, cs: CachedSupply) needs { std.sys.Fs } {
+    if state_dir.is_empty() || cs.slot == 0u64 || cs.total == 0u64 || cs.non_circulating > cs.total {
+        return
+    }
+    let path = std.path.join(state_dir, SUPPLY_CACHE_FILE)
+    let bytes = encode_supply_cache(cs)
+    let _ = try safe.write_atomic_durable(path, bytes.view_of())
+}
+
+/// Loads optional `<state_dir>/supply_cache.bin`, returning `.None` if absent or corrupt.
+priv fn load_supply_cache(state_dir: str) -> Option<CachedSupply> needs { std.sys.Fs } {
+    if state_dir.is_empty() {
+        return .None
+    }
+    let path = std.path.join(state_dir, SUPPLY_CACHE_FILE)
+    let max_bytes = SUPPLY_CACHE_HEADER_LEN + SUPPLY_CACHE_MAX_ACCOUNTS * 32u64 + 4u64
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded(path, max_bytes) else {
+        return .None
+    }
+    decode_supply_cache(raw.view_of())
+}
+
 priv linear struct SupplyArg {
+    state_dir: str
     stores_cell: evloop.PublishedCell<StoreViews>
     meta_cell: evloop.PublishedCell<LiveMetaView>
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
@@ -31,7 +126,7 @@ priv struct SupplyPartOut {
 }
 
 priv fn release_supply_arg(move arg: SupplyArg) {
-    let SupplyArg { stores_cell, meta_cell, chain_lock, stop_flag } = move arg
+    let SupplyArg { state_dir: _, stores_cell, meta_cell, chain_lock, stop_flag } = move arg
     stores_cell.release()
     meta_cell.release()
     std.sync.Shared.release_mutex(move chain_lock)
@@ -39,12 +134,14 @@ priv fn release_supply_arg(move arg: SupplyArg) {
 }
 
 priv fn start_supply_counter(
+    state_dir: str,
     stores_cell: evloop.PublishedCell<StoreViews>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
     stop_flag: evloop.StopFlag,
 ) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let arg = SupplyArg {
+        state_dir: state_dir.clone(),
         stores_cell: stores_cell.share(),
         meta_cell: meta_cell.share(),
         chain_lock: chain_lock.share(),
@@ -64,52 +161,51 @@ priv fn start_supply_counter(
 }
 
 priv fn supply_entry(move arg: SupplyArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
-    let SupplyArg { stores_cell, meta_cell, chain_lock, stop_flag } = move arg
+    let SupplyArg { state_dir, stores_cell, meta_cell, chain_lock, stop_flag } = move arg
     defer stores_cell.release()
     defer meta_cell.release()
     defer std.sync.Shared.release_mutex(move chain_lock)
     defer stop_flag.release()
 
     let counts: u64 = 0u64
-    let last_slot: u64 = 0u64
-    while !stop_flag.is_stopped() {
-        if !lr_sleep_interruptible(SUPPLY_LOOK_EVERY_NS, stop_flag) {
-            break
+    let last_slot: u64 = chain_lock.with_mutex { cm =>
+        match cm.cached_supply {
+            .Some(cs) => cs.slot,
+            .None => 0u64,
         }
+    }
+    while !stop_flag.is_stopped() {
         let mv_ref = meta_cell.load()
         let (slot, tip, is_exact) = mv_ref.with { mv => (mv.exact.exact_slot, mv.exact.tip_slot, mv.exact.lists_exact()) }
         std.sync.Shared.release(move mv_ref)
         let is_recent = slot > 0u64 && tip <= slot.saturating_add(tap.MAX_EXACT_LAG_SLOTS)
-        if !is_recent || !is_exact || (last_slot > 0u64 && slot < last_slot + SUPPLY_AGAIN_SLOTS) {
-            continue
+        if is_recent && is_exact && (last_slot == 0u64 || slot < last_slot || slot >= last_slot + SUPPLY_AGAIN_SLOTS) {
+            let began = std.sys.Clock.now()
+            let stores = stores_cell.load()
+            let count_opt = count_supply(stores, stores_cell, stop_flag)
+            std.sync.Shared.release(move stores)
+            if move count_opt is .Some(count) {
+                let (at, away) = (count.slot, count.non_circulating)
+                save_supply_cache(state_dir, count)
+                chain_lock.with_mutex { mut cm => cm.cached_supply = .Some(move count) }
+                last_slot = at
+                counts += 1u64
+                std.sys.Stdio.eprintln("the supply is counted: slot=${at} not_in_circulation=${away} took_ms=${millis_since(began)}")
+            }
         }
-        let began = std.sys.Clock.now()
-        let stores = stores_cell.load()
-        let count_opt = count_supply(stores, stores_cell, stop_flag)
-        std.sync.Shared.release(move stores)
-        if move count_opt is .Some(count) {
-            let (at, away) = (count.slot, count.non_circulating)
-            chain_lock.with_mutex { mut cm => cm.cached_supply = .Some(move count) }
-            last_slot = at
-            counts += 1u64
-            std.sys.Stdio.eprintln("the supply is counted: slot=${at} not_in_circulation=${away} took_ms=${millis_since(began)}")
-        } else {
-            // The bank of this slot is not known yet, or an account could not be read: the next layer brings both.
-            let _ = lr_sleep_interruptible(SUPPLY_LOOK_EVERY_NS, stop_flag)
+        if !lr_sleep_interruptible(SUPPLY_LOOK_EVERY_NS, stop_flag) {
+            break
         }
     }
     counts
 }
 
-priv fn count_supply(
+/// Counts non-circulating stake accounts across `SUPPLY_THREADS` parallel workers against an
+/// immutable `StoreViews` snapshot for `(slot, total)`.
+priv fn count_supply_parallel_locked(
     stores: std.sync.Shared<StoreViews>,
-    stores_cell: evloop.PublishedCell<StoreViews>,
     stop_flag: evloop.StopFlag,
-) -> Option<CachedSupply> needs { std.sys.Fs, std.sys.Threads } {
-    let slot = stores.with { sv => sv.idx_view.slot }
-    if slot == 0u64 {
-        return .None
-    }
+) -> Option<Vec<(codec.Key, u64)>> needs { std.sys.Fs, std.sys.Threads } {
     let begun = stores.with { sv => try sv.idx_view.supply_begin(sv.acct_view) }
     let .Ok((epoch, now, items)) = move begun else { return .None }
 
@@ -147,14 +243,19 @@ priv fn count_supply(
             locked.push(outs[i].locked[j])
         }
     }
-    // The total comes from the layer's own bank, a moment after the layer's accounts: it is read at the end.
-    let last = stores_cell.load()
-    let (last_slot, total) = last.with { sv => (sv.idx_view.slot, sv.idx_view.total_supply) }
-    std.sync.Shared.release(move last)
-    if last_slot != slot || total == 0u64 {
+    .Some(move locked)
+}
+
+priv fn finalize_cached_supply_from_locked(
+    stores: std.sync.Shared<StoreViews>,
+    slot: u64,
+    total: u64,
+    locked: [(codec.Key, u64)],
+) -> Option<CachedSupply> needs { std.sys.Fs } {
+    if slot == 0u64 || total == 0u64 {
         return .None
     }
-    let done = stores.with { sv => try sv.idx_view.supply_end(sv.acct_view, slot, total, locked.view_of()) }
+    let done = stores.with { sv => try sv.idx_view.supply_end(sv.acct_view, slot, total, locked) }
     let .Ok(sum) = move done else { return .None }
     let names: Vec<str> = Vec.with_capacity(sum.non_circulating_accounts.len())
     for i in 0u64..sum.non_circulating_accounts.len() {
@@ -166,6 +267,41 @@ priv fn count_supply(
         non_circulating: sum.non_circulating,
         non_circulating_accounts: move names,
     })
+}
+
+/// Parallel on-demand supply computation for a cache-miss `getSupply` worker call.
+priv fn count_supply_for_slot_parallel(
+    stores: std.sync.Shared<StoreViews>,
+    slot: u64,
+    total: u64,
+) -> Option<CachedSupply> needs { std.sys.Fs, std.sys.Threads } {
+    if slot == 0u64 || total == 0u64 {
+        return .None
+    }
+    let never_stop = evloop.StopFlag.new()
+    defer never_stop.release()
+    let .Some(locked) = count_supply_parallel_locked(stores, never_stop) else { return .None }
+    finalize_cached_supply_from_locked(stores, slot, total, locked.view_of())
+}
+
+priv fn count_supply(
+    stores: std.sync.Shared<StoreViews>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    stop_flag: evloop.StopFlag,
+) -> Option<CachedSupply> needs { std.sys.Fs, std.sys.Threads } {
+    let slot = stores.with { sv => sv.idx_view.slot }
+    if slot == 0u64 {
+        return .None
+    }
+    let .Some(locked) = count_supply_parallel_locked(stores, stop_flag) else { return .None }
+    // The total comes from the layer's own bank, a moment after the layer's accounts: it is read at the end.
+    let last = stores_cell.load()
+    let (last_slot, total) = last.with { sv => (sv.idx_view.slot, sv.idx_view.total_supply) }
+    std.sync.Shared.release(move last)
+    if last_slot != slot || total == 0u64 {
+        return .None
+    }
+    finalize_cached_supply_from_locked(stores, slot, total, locked.view_of())
 }
 
 priv fn supply_part_entry(move arg: SupplyPartArg) -> SupplyPartOut needs { std.sys.Fs } {

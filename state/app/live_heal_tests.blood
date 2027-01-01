@@ -1478,3 +1478,95 @@ test "live_heal: already-applied link kept on disk is never re-triggered onto la
         assert after_applied is .Err(.Timeout)
     }
 }
+
+test "pkg7_6b: stale and aborted .part files in layers/ are cleaned up on failure, switch, prune, and startup" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        // 1. `prune_obsolete_layers_preserving_links` removes obsolete `.part` files (`slot <= cur_exact`)
+        //    and `.part` files whose complete archive already exists!
+        let tmp_p = std.r#test.TempDir.with_prefix("pkg7-6b-prune-")?
+        defer tmp_p.close_quiet()
+        let dir_p = tmp_p.path()
+        let old_name = lh_inc_name(100u64, 150u64, ".tar.zst")
+        let done_name = lh_inc_name(100u64, 250u64, ".tar.zst")
+        let old_part = std.path.join(dir_p, "$old_name.part")
+        let done_file = std.path.join(dir_p, done_name)
+        let done_part = std.path.join(dir_p, "$done_name.part")
+        std.sys.Fs.write(old_part, [1u8, 2u8, 3u8])?
+        std.sys.Fs.write(done_file, [4u8, 5u8, 6u8])?
+        std.sys.Fs.write(done_part, [4u8, 5u8])?
+        let removed = prune_obsolete_layers_preserving_links(dir_p, 100u64, 200u64, Map.new(), 8u64)
+        assert removed >= 2u64
+        assert !(std.sys.Fs.exists(old_part)?)
+        assert !(std.sys.Fs.exists(done_part)?)
+        assert std.sys.Fs.exists(done_file)?
+
+        // 2. Failed download in `download_layer_with_resume` (writes partial bytes then fails) MUST delete its `.part` file!
+        let tmp_f = std.r#test.TempDir.with_prefix("pkg7-6b-fail-")?
+        defer tmp_f.close_quiet()
+        let dir_f = tmp_f.path()
+        let fname_fail = lh_inc_name(100u64, 350u64, ".tar.zst")
+        let payload_fail = lh_make_payload(350u64, 65_536u64)
+        let ps_fail = StandinPeerState.empty()
+        ps_fail.inc_redirect = "/$fname_fail"
+        ps_fail.put_file(fname_fail, payload_fail.view_of().to_vec(), "\"etag-fail\"")
+        ps_fail.break_every_get_after = 4_096u64
+        let peer_fail = StandinPeer.start(move ps_fail)?
+        defer peer_fail.stop_and_close()
+
+        let .Some(ep_fail) = normalize_peer_endpoint("http://127.0.0.1:${peer_fail.port}", false) else { assert false; return }
+        let opts_f = lh_fast_opts()
+        opts_f.max_resume_attempts = 1u32
+        opts_f.progress_reset_bytes = 1_000_000u64
+        let offers_fail = probe_one_peer(ep_fail, 100u64, 100u64, [100u64], opts_f, stop_flag)
+        assert offers_fail.len() == 1u64
+        let dl_fail = download_layer_with_resume(dir_f, offers_fail[0], [], true, opts_f, stop_flag)
+        assert dl_fail is .None
+        assert !(std.sys.Fs.exists(std.path.join(dir_f, "$fname_fail.part"))?)
+
+        // 3. Switching to a new download target cleans up abandoned `.part` files from earlier targets,
+        //    and reusing a complete archive removes its stale `.part` file!
+        let tmp_s = std.r#test.TempDir.with_prefix("pkg7-6b-switch-")?
+        defer tmp_s.close_quiet()
+        let dir_s = tmp_s.path()
+        let abandoned_part = std.path.join(dir_s, "${lh_inc_name(100u64, 340u64, ".tar.zst")}.part")
+        std.sys.Fs.write(abandoned_part, [7u8, 8u8, 9u8])?
+
+        let fname_ok = lh_inc_name(100u64, 360u64, ".tar.zst")
+        let payload_ok = lh_make_payload(360u64, 32_768u64)
+        let ps_ok = StandinPeerState.empty()
+        ps_ok.inc_redirect = "/$fname_ok"
+        ps_ok.put_file(fname_ok, payload_ok.view_of().to_vec(), "\"etag-ok\"")
+        let peer_ok = StandinPeer.start(move ps_ok)?
+        defer peer_ok.stop_and_close()
+
+        let .Some(ep_ok) = normalize_peer_endpoint("http://127.0.0.1:${peer_ok.port}", false) else { assert false; return }
+        let offers_ok = probe_one_peer(ep_ok, 100u64, 100u64, [100u64], opts_f, stop_flag)
+        assert offers_ok.len() == 1u64
+        let dl_ok = download_layer_with_resume(dir_s, offers_ok[0], [], true, opts_f, stop_flag)
+        assert dl_ok is .Some(_)
+        assert !(std.sys.Fs.exists(abandoned_part)?)
+        assert !(std.sys.Fs.exists(std.path.join(dir_s, "$fname_ok.part"))?)
+
+        // Stray `.part` beside already-complete file is also removed on disk reuse!
+        std.sys.Fs.write(std.path.join(dir_s, "$fname_ok.part"), [1u8, 2u8])?
+        let dl_reuse = download_layer_with_resume(dir_s, offers_ok[0], [], true, opts_f, stop_flag)
+        assert dl_reuse is .Some(_)
+        assert !(std.sys.Fs.exists(std.path.join(dir_s, "$fname_ok.part"))?)
+
+        // 4. `cleanup_stale_part_files` full startup sweep removes abandoned `.part` files!
+        let tmp_u = std.r#test.TempDir.with_prefix("pkg7-6b-startup-")?
+        defer tmp_u.close_quiet()
+        let dir_u = tmp_u.path()
+        let stray_part = std.path.join(dir_u, "${lh_inc_name(100u64, 999u64, ".tar.zst")}.part")
+        let keep_layer = std.path.join(dir_u, lh_inc_name(100u64, 999u64, ".tar.zst"))
+        std.sys.Fs.write(stray_part, [0xdeu8, 0xadu8])?
+        std.sys.Fs.write(keep_layer, [0xbeu8, 0xefu8])?
+        let swept = cleanup_stale_part_files(dir_u, std.u64.MAX, .None)
+        assert swept == 1u64
+        assert !(std.sys.Fs.exists(stray_part)?)
+        assert std.sys.Fs.exists(keep_layer)?
+    }
+}

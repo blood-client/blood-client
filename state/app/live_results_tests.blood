@@ -230,7 +230,7 @@ priv fn lr_test_make_chain_meta(state_dir: str, hist: history.HistoryStore) -> C
         active_bls: .None,
         recent_blocks: [],
         fee_oracle: rpc_chain.FeeOracle.new(),
-        proof_signer: proof.ProofSigner.from_seed(seed),
+        proof_signer: .Some(proof.ProofSigner.from_seed(seed)),
         proof_store: proof.ShredProofStore.new(),
         send_engine: move send_eng,
         store_exact_slot: 0u64,

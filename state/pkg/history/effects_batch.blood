@@ -96,6 +96,11 @@ pub struct PendingEffectsRunFlush {
     priv effects_crc: u32
     priv alts_len: u64
     priv alts_crc: u32
+    priv sync_heads: bool = false
+    priv sync_names: bool = false
+    priv sync_bodies: bool = false
+    priv sync_sigs: bool = false
+    priv sync_lists: bool = false
     priv existing_run_files: Vec<safe.FileChecksumEntry>
     priv effects_index: std.Map<u64, EffectLoc>
 }
@@ -105,6 +110,11 @@ pub struct BuiltEffectsRunFlush {
     priv vol_from: u64
     priv run_id: u64
     priv effects_len: u64
+    priv heads_len: u64
+    priv names_len: u64
+    priv bodies_len: u64
+    priv sigs_len: u64
+    priv lists_len: u64
     priv eff_meta: PagedEffectIndexMeta
 }
 
@@ -757,7 +767,7 @@ pub fn HistoryStore.commit_appended_effects(
         h.volumes[vidx].effects_dropped = false
         if was_dropped {
             needs_meta_sync = true
-            h.pending_effects_meta_sync = true
+            mark_effects_meta_dirty(mut h)
         }
 
         for ei in 0u64..entries.len() {
@@ -831,6 +841,11 @@ pub fn HistoryStore.prepare_effects_run_flush(
         effects_crc: v.effects_crc,
         alts_len: v.alts_len,
         alts_crc: v.alts_crc,
+        sync_heads: v.heads_len > v.synced_heads_len,
+        sync_names: v.names_len > v.synced_names_len,
+        sync_bodies: v.bodies_len > v.synced_bodies_len,
+        sync_sigs: v.sigs_len > v.synced_sigs_len,
+        sync_lists: v.lists_len > v.synced_lists_len,
         existing_run_files: collect_volume_run_checksum_entries(v),
         effects_index: move eff_copy,
     })
@@ -863,6 +878,11 @@ pub fn write_effects_run_offlock(
         effects_crc,
         alts_len,
         alts_crc,
+        sync_heads,
+        sync_names,
+        sync_bodies,
+        sync_sigs,
+        sync_lists,
         existing_run_files,
         effects_index,
     } = move pf
@@ -871,6 +891,23 @@ pub fn write_effects_run_offlock(
     let ename: str = "effects_r${run_id}.bsei"
     let epath: str = std.path.join(vdir, ename)
     let eff_meta: PagedEffectIndexMeta = write_merged_bsei(epath, ename, [], [], effects_index)?
+
+    // Sync any deferred volume appends BEFORE `vol.desc` publishes their lengths.
+    if sync_names {
+        try { safe.sync_path(std.path.join(vdir, "names.bin"))? } catch { e => fail safe_err_to_history("effects_run sync names", e) }
+    }
+    if sync_bodies {
+        try { safe.sync_path(std.path.join(vdir, "bodies.bin"))? } catch { e => fail safe_err_to_history("effects_run sync bodies", e) }
+    }
+    if sync_heads {
+        try { safe.sync_path(std.path.join(vdir, "heads.bin"))? } catch { e => fail safe_err_to_history("effects_run sync heads", e) }
+    }
+    if sync_sigs {
+        try { safe.sync_path(std.path.join(vdir, "sigs.idx"))? } catch { e => fail safe_err_to_history("effects_run sync sigs", e) }
+    }
+    if sync_lists {
+        try { safe.sync_path(std.path.join(vdir, "lists.idx"))? } catch { e => fail safe_err_to_history("effects_run sync lists", e) }
+    }
 
     let zero_b3: [u8; 32] = [0u8; 32]
     let all_runs: Vec<safe.FileChecksumEntry> = move existing_run_files
@@ -925,6 +962,11 @@ pub fn write_effects_run_offlock(
         vol_from,
         run_id,
         effects_len,
+        heads_len,
+        names_len,
+        bodies_len,
+        sigs_len,
+        lists_len,
         eff_meta: move eff_meta,
     }
 }
@@ -935,12 +977,22 @@ pub fn HistoryStore.install_effects_run(
     mut h: HistoryStore,
     move built: BuiltEffectsRunFlush,
 ) -> DroppedEffectsIndex {
-    let BuiltEffectsRunFlush { vol_from, run_id, effects_len, eff_meta } = move built
+    let BuiltEffectsRunFlush { vol_from, run_id, effects_len, heads_len, names_len, bodies_len, sigs_len, lists_len, eff_meta } = move built
     let old_effs: std.Map<u64, EffectLoc> = std.Map.new<u64, EffectLoc>()
     if find_volume_index(h, vol_from) is .Some(vidx) {
         h.volumes[vidx].effect_runs.push(move eff_meta)
         h.volumes[vidx].next_run_id = run_id + 1u64
         h.volumes[vidx].effects_flushed_len = effects_len
+        if heads_len > h.volumes[vidx].synced_heads_len { h.volumes[vidx].synced_heads_len = heads_len }
+        if names_len > h.volumes[vidx].synced_names_len { h.volumes[vidx].synced_names_len = names_len }
+        if bodies_len > h.volumes[vidx].synced_bodies_len { h.volumes[vidx].synced_bodies_len = bodies_len }
+        if sigs_len > h.volumes[vidx].synced_sigs_len { h.volumes[vidx].synced_sigs_len = sigs_len }
+        if lists_len > h.volumes[vidx].synced_lists_len { h.volumes[vidx].synced_lists_len = lists_len }
+        h.volumes[vidx].vol_desc_dirty = h.volumes[vidx].heads_len > h.volumes[vidx].synced_heads_len
+            || h.volumes[vidx].names_len > h.volumes[vidx].synced_names_len
+            || h.volumes[vidx].bodies_len > h.volumes[vidx].synced_bodies_len
+            || h.volumes[vidx].sigs_len > h.volumes[vidx].synced_sigs_len
+            || h.volumes[vidx].lists_len > h.volumes[vidx].synced_lists_len
         old_effs = std.mem.replace(mut h.volumes[vidx].effects_index, std.Map.new<u64, EffectLoc>())
     }
     DroppedEffectsIndex { effects_index: move old_effs }

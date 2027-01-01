@@ -1,0 +1,3221 @@
+/// Owner-enriched mint-holder companion index (`idx_f3o_s<shard:02>_g<gen:06>.bsio`, `BSO1` v1)
+/// and companion mint-owner delta log (`idx_olog_<seg:08>.bin`, `BSOL` v1).
+///
+/// Rollback & Backward Compatibility Invariants:
+/// - `index.desc`, `idx_f<0..4>_s<shard:02>_g<gen:06>.bsix` (`BSI2` v2), and
+///   `idx_log_<seg:08>.bin` (`BSIL` v1) remain 100% unchanged and readable by older binaries.
+/// - Every `.bsio` file is an OPTIONAL companion paired to its exact `.bsix` shard by
+///   `(shard, generation, compacted_seq, bsix_file_len, bsix_crc32c)` inside its CRC32C-protected
+///   64-byte header. If absent, mismatched, or written over by an older binary, readers fall back
+///   cleanly to `.bsix` (`owner = .None`) until the shard is next folded with accounts.
+/// - Every `.bsio` file on disk is 100% owner-complete: every entry carries a verified 32-byte
+///   token account owner (never a guess), and for every `(mint, amount, prefix8)` the sum of counts
+///   across owners in `.bsio` equals the exact count in the paired `.bsix` shard.
+namespace index
+
+pub const BSIO_MAGIC: [u8; 4] = [66u8, 83u8, 79u8, 49u8] // "BSO1"
+pub const BSIO_VERSION: u32 = 1u32
+pub const BSIO_HEADER_LEN: u64 = 64u64
+pub const BSIO_ENTRY_BYTES: u64 = 52u64 // amount(8) + prefix8(8) + owner(32) + count(4)
+
+pub const BSOL_MAGIC: [u8; 4] = [66u8, 83u8, 79u8, 76u8] // "BSOL"
+pub const BSOL_VERSION: u32 = 1u32
+pub const BSOL_HEADER_LEN: u64 = 40u64
+pub const BSOL_TRAILER_LEN: u64 = 4u64
+pub const BSOL_MIN_FRAME_LEN: u64 = 44u64
+pub const BSOL_OP_BYTES: u64 = 88u64 // mint(32) + amount(8) + prefix8(8) + owner(32) + delta(8)
+
+/// Optional sidecar binding `index.desc` identity to the persisted 64-bit `mint_owner_incomplete`
+/// bitmask (NOT listed in `index.desc` so older binaries ignore it cleanly).
+pub const MINT_OWNER_STATE_FILE: str = "idx_mown.state"
+pub const BSOS_MAGIC: [u8; 4] = [66u8, 83u8, 79u8, 83u8] // "BSOS"
+pub const BSOS_VERSION: u32 = 1u32
+pub const BSOS_LEN: u64 = 48u64
+
+/// Fixed spill record size for owner-enriched mint spills:
+/// `mint[32] || amount_u64_le[8] || prefix8_u64_le[8] || owner[32]` = 80 bytes.
+pub const SPILL_MINT_OWNER_RECORD_BYTES: u64 = 80u64
+priv const RUN_MINT_OWNER_RECORD_BYTES: u64 = 84u64 // mint[32] || amount[8] || prefix8[8] || owner[32] || count[4]
+priv const BACKFILL_BATCH_SIZE: u64 = 2_048u64
+
+/// Owner-enriched mint-holder index entry ordered by `(amount DESC, prefix8 ASC, owner ASC)`.
+@derive(Copy, Eq)
+pub struct MintOwnerEntry {
+    pub amount: u64
+    pub prefix8: u64
+    pub owner: codec.Key
+    pub count: u32
+}
+
+/// Map key for in-memory owner-enriched mint-holder deltas.
+@derive(Copy, Eq, Hash)
+pub struct MintOwnerKey {
+    pub amount: u64
+    pub prefix8: u64
+    pub owner: codec.Key
+}
+
+/// Sorted base bucket mapping a token `mint` to its sorted list of `MintOwnerEntry`
+/// (used ONLY for pure in-memory stores where `dir.is_empty()`).
+pub struct MintOwnerBucket {
+    pub mint: codec.Key
+    pub entries: Vec<MintOwnerEntry>
+}
+
+/// One incremental owner-enriched mint delta operation persisted in `idx_olog_<seg:08>.bin`.
+@derive(Copy, Eq)
+pub struct MintOwnerDeltaOp {
+    pub mint: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+    pub owner: codec.Key
+    pub delta: i64
+}
+
+// ============================================================================
+// Filenames & Table Helpers
+// ============================================================================
+
+/// Companion mint-owner shard filename: `idx_f3o_s<shard:02>_g<gen:06>.bsio`.
+pub fn mint_owner_shard_filename(shard: u64, generation: u64) -> str {
+    let s_str: str = format_u64_padded(shard, 2u64)
+    let g_str: str = format_u64_padded(generation, 6u64)
+    "idx_f3o_s${s_str}_g${g_str}.bsio"
+}
+
+/// Parses `(shard_id, generation)` from `idx_f3o_s<shard>_g<gen>.bsio`.
+pub fn parse_mint_owner_shard_filename(name: str) -> Option<(u64, u64)> {
+    if !name.starts_with("idx_f3o_s") || !name.ends_with(".bsio") {
+        return .None
+    }
+    let body: str = name[9u64..(name.len() - 5u64)].clone()
+    let g_pos: u64 = try {
+        body.find("_g")?
+    } catch {
+        std.NotFound => return .None,
+    }
+    if g_pos == 0u64 || g_pos + 2u64 >= body.len() {
+        return .None
+    }
+    let shard_str: str = body[0u64..g_pos].clone()
+    let gen_str: str = body[(g_pos + 2u64)..body.len()].clone()
+    let shard: u64 = try {
+        std.num.parse_u64(shard_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if shard >= INDEX_SHARDS {
+        return .None
+    }
+    let generation: u64 = try {
+        std.num.parse_u64(gen_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some((shard, generation))
+}
+
+/// Companion mint-owner delta log filename: `idx_olog_<seg:08>.bin`.
+pub fn idx_olog_filename(segment: u64) -> str {
+    "idx_olog_${format_u64_padded(segment, 8u64)}.bin"
+}
+
+/// Parses segment ID from `idx_olog_<seg>.bin`.
+pub fn parse_idx_olog_filename(name: str) -> Option<u64> {
+    if !name.starts_with("idx_olog_") || !name.ends_with(".bin") {
+        return .None
+    }
+    let body: str = name[9u64..(name.len() - 4u64)].clone()
+    if body.len() == 0u64 {
+        return .None
+    }
+    let seg: u64 = try {
+        std.num.parse_u64(body)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    .Some(seg)
+}
+
+/// Removes orphan `idx_olog_<seg>.bin` files with `seg >= min_orphan_seg`.
+pub fn cleanup_orphan_idx_ologs(dir: str, min_orphan_seg: u64) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return,
+    }
+    let removed: bool = false
+    for ent in entries {
+        if parse_idx_olog_filename(ent.name) is .Some(seg) {
+            if seg >= min_orphan_seg {
+                let p: str = std.path.join(dir, ent.name)
+                let ok: bool = try {
+                    std.sys.Fs.remove(p)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok {
+                    removed = true
+                }
+            }
+        }
+    }
+    if removed {
+        let _ = try { safe.sync_dir(dir)? } catch { _ => {} }
+    }
+}
+
+pub fn make_empty_mint_owner_shards() -> Vec<Option<IndexShardMeta>> {
+    let out: Vec<Option<IndexShardMeta>> = Vec.with_capacity(INDEX_SHARDS)
+    for _ in 0u64..INDEX_SHARDS {
+        out.push(.None)
+    }
+    out
+}
+
+pub fn make_false_mint_owner_flags() -> Vec<bool> {
+    Vec.filled<bool>(INDEX_SHARDS, false)
+}
+
+pub fn clone_mint_owner_shards(src: [Option<IndexShardMeta>]) -> Vec<Option<IndexShardMeta>> {
+    let out: Vec<Option<IndexShardMeta>> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        match src[i] {
+            .Some(m) => out.push(.Some(clone_index_shard_meta(m))),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+pub fn clone_mint_owner_flags(src: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+// ============================================================================
+// Ordering, Cloning, and Delta Mutation Helpers
+// ============================================================================
+
+/// Orders `MintOwnerKey` by `(amount DESC, prefix8 ASC, owner ASC)`.
+pub fn compare_mint_owner_key(a: MintOwnerKey, b: MintOwnerKey) -> std.Ordering {
+    if a.amount > b.amount {
+        std.Ordering.Less
+    } else if a.amount < b.amount {
+        std.Ordering.Greater
+    } else if a.prefix8 < b.prefix8 {
+        std.Ordering.Less
+    } else if a.prefix8 > b.prefix8 {
+        std.Ordering.Greater
+    } else {
+        compare_keys(a.owner, b.owner)
+    }
+}
+
+/// Orders `MintOwnerEntry` by `(amount DESC, prefix8 ASC, owner ASC)`.
+pub fn compare_mint_owner_entry(a: MintOwnerEntry, b: MintOwnerEntry) -> std.Ordering {
+    if a.amount > b.amount {
+        std.Ordering.Less
+    } else if a.amount < b.amount {
+        std.Ordering.Greater
+    } else if a.prefix8 < b.prefix8 {
+        std.Ordering.Less
+    } else if a.prefix8 > b.prefix8 {
+        std.Ordering.Greater
+    } else {
+        compare_keys(a.owner, b.owner)
+    }
+}
+
+pub fn compare_mint_owner_delta_row(
+    a: (codec.Key, u64, u64, codec.Key, i64),
+    b: (codec.Key, u64, u64, codec.Key, i64),
+) -> std.Ordering {
+    match compare_keys(a.0, b.0) {
+        std.Ordering.Equal => {
+            if a.1 > b.1 { std.Ordering.Less }
+            else if a.1 < b.1 { std.Ordering.Greater }
+            else if a.2 < b.2 { std.Ordering.Less }
+            else if a.2 > b.2 { std.Ordering.Greater }
+            else { compare_keys(a.3, b.3) }
+        },
+        other => other,
+    }
+}
+
+pub fn clone_delta_mint_owner_map(
+    src: Map<codec.Key, Map<MintOwnerKey, i64>>,
+) -> Map<codec.Key, Map<MintOwnerKey, i64>> {
+    let out: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.with_capacity(src.len())
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(inner) {
+            let inner_copy: Map<MintOwnerKey, i64> = Map.with_capacity(inner.len())
+            inner.for_each { mk, d =>
+                inner_copy.insert(mk, d)
+            }
+            out.insert(k, move inner_copy)
+        }
+    }
+    out
+}
+
+pub fn clone_mint_owner_buckets(src: [MintOwnerBucket]) -> Vec<MintOwnerBucket> {
+    let out: Vec<MintOwnerBucket> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(MintOwnerBucket {
+            mint: b.mint,
+            entries: b.entries.view_of().to_vec(),
+        })
+    }
+    out
+}
+
+pub fn find_mint_owner_bucket(buckets: [MintOwnerBucket], mint: codec.Key) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = buckets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match compare_keys(buckets[mid].mint, mint) {
+            std.Ordering.Less => { lo = mid + 1u64 },
+            std.Ordering.Greater => { hi = mid },
+            std.Ordering.Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+pub fn add_mint_owner_delta(
+    mut table: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    owner: codec.Key,
+    delta: i64,
+) {
+    if delta == 0i64 {
+        return
+    }
+    let slot_idx = table.ensure(mint, Map.new())
+    let mk = MintOwnerKey { amount, prefix8, owner }
+    let empty_after: bool = false
+    table.with_value_mut(slot_idx, { mut inner =>
+        let prev = inner.lookup(mk) ?? 0i64
+        let next = sat_add_i64(prev, delta)
+        if next == 0i64 {
+            let _ = inner.remove(mk)
+        } else {
+            inner.insert(mk, next)
+        }
+        empty_after = inner.is_empty()
+    })
+    if empty_after {
+        let _ = table.remove(mint)
+    }
+}
+
+pub fn merge_mint_owner_entries(
+    base: [MintOwnerBucket],
+    delta: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    mint: codec.Key,
+) -> Vec<MintOwnerEntry> {
+    let base_idx = find_mint_owner_bucket(base, mint)
+    let delta_view = delta.get_view(mint)
+    if base_idx.is_none() && delta_view.is_none() {
+        return []
+    }
+    if delta_view.is_none() {
+        if base_idx is .Some(bi) {
+            return base[bi].entries.view_of().to_vec()
+        }
+        return []
+    }
+    let counts: Map<MintOwnerKey, i64> = Map.new()
+    if base_idx is .Some(bi) {
+        for e in base[bi].entries {
+            counts.insert(MintOwnerKey { amount: e.amount, prefix8: e.prefix8, owner: e.owner }, e.count.to_i64())
+        }
+    }
+    if delta_view is .Some(dv) {
+        dv.for_each { mk, d =>
+            let prev = counts.lookup(mk) ?? 0i64
+            let next = sat_add_i64(prev, d)
+            if next <= 0i64 {
+                let _ = counts.remove(mk)
+            } else {
+                counts.insert(mk, next)
+            }
+        }
+    }
+    let out: Vec<MintOwnerEntry> = Vec.with_capacity(counts.len())
+    counts.for_each { mk, cnt =>
+        if cnt > 0i64 {
+            let clamped = if cnt > 0xffff_ffffi64 { 0xffff_ffffu32 } else { cnt.to_u32() }
+            out.push(MintOwnerEntry { amount: mk.amount, prefix8: mk.prefix8, owner: mk.owner, count: clamped })
+        }
+    }
+    out.sort_by { a, b => compare_mint_owner_entry(a, b) }
+    out
+}
+
+pub fn compact_mint_owner_table_view(
+    base: [MintOwnerBucket],
+    delta: Map<codec.Key, Map<MintOwnerKey, i64>>,
+) -> Vec<MintOwnerBucket> {
+    let all_keys: Set<codec.Key> = Set.new()
+    for b in base {
+        let _ = all_keys.insert(b.mint)
+    }
+    for k in delta.keys_view() {
+        let _ = all_keys.insert(k)
+    }
+    let sorted_keys: Vec<codec.Key> = Vec.with_capacity(all_keys.len())
+    for k in all_keys.items_view() {
+        sorted_keys.push(k)
+    }
+    sort_and_dedup_keys_in_place(mut sorted_keys)
+
+    let out: Vec<MintOwnerBucket> = Vec.with_capacity(sorted_keys.len())
+    for m in sorted_keys {
+        let merged = merge_mint_owner_entries(base, delta, m)
+        if !merged.is_empty() {
+            out.push(MintOwnerBucket { mint: m, entries: move merged })
+        }
+    }
+    out
+}
+
+pub fn absorb_call_mint_owner_deltas(
+    mut target: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    call_map: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    record_ops: bool,
+    mut unflushed: Vec<MintOwnerDeltaOp>,
+) {
+    for m in call_map.keys_view() {
+        if call_map.get_view(m) is .Some(inner) {
+            inner.for_each { mk, d =>
+                if d != 0i64 {
+                    add_mint_owner_delta(mut target, m, mk.amount, mk.prefix8, mk.owner, d)
+                    if record_ops {
+                        unflushed.push(MintOwnerDeltaOp {
+                            mint: m,
+                            amount: mk.amount,
+                            prefix8: mk.prefix8,
+                            owner: mk.owner,
+                            delta: d,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns true if shard `sh` has 100% owner-complete mint index coverage.
+pub fn shard_mint_owners_complete(
+    dir: str,
+    is_legacy_v1: bool,
+    mint_shards: [Option<IndexShardMeta>],
+    mint_owner_shards: [Option<IndexShardMeta>],
+    mint_owner_incomplete: [bool],
+    shard: u64,
+) -> bool {
+    if shard >= INDEX_SHARDS {
+        return false
+    }
+    if is_legacy_v1 {
+        return false
+    }
+    if dir.is_empty() {
+        return true
+    }
+    if shard < mint_owner_incomplete.len() && mint_owner_incomplete[shard] {
+        return false
+    }
+    if shard < mint_shards.len() && mint_shards[shard].is_some() {
+        return shard < mint_owner_shards.len() && mint_owner_shards[shard].is_some()
+    }
+    true
+}
+
+// ============================================================================
+// Streaming `BSO1` Companion Mint-Owner Shard Writer
+// ============================================================================
+
+/// Crash-safe streaming writer for one `BSO1` v1 companion mint-owner shard file
+/// (`idx_f3o_s<shard:02>_g<gen:06>.bsio`), paired to its `.bsix` shard's `(len, crc32c)`.
+pub linear struct BsioStreamWriter {
+    priv dir: str
+    priv file_name: str
+    priv target_path: str
+    priv temp_path: std.path.OsPath
+    priv fd: std.os.Fd
+    priv shard: u64
+    priv generation: u64
+    priv slot: u64
+    priv compacted_seq: u32
+    priv file_offset: u64
+    priv total_entries: u64
+    priv pages: Vec<IndexPageEntry>
+    priv page_buf: std.bytes.Bytes
+    priv lz4_scratch: Vec<u8>
+    priv stage_buf: std.bytes.Bytes
+    priv stage_file_offset: u64
+    priv page_rows: u32
+    priv page_first_key_prefix: u64
+    priv page_first_entry_sort: u64
+    priv has_open_run: bool
+    priv run_key: codec.Key
+    priv run_len: u32
+    priv run_len_pos: u64
+}
+
+pub fn BsioStreamWriter.create(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    slot: u64,
+    compacted_seq: u32,
+) -> BsioStreamWriter needs { std.sys.Fs } fails { IndexError } {
+    if shard >= INDEX_SHARDS {
+        fail IndexError.Io { msg: "BsioStreamWriter.create: invalid shard ${shard}" }
+    }
+    ensure_dir_exists(dir, "BsioStreamWriter.create")?
+
+    let file_name: str = mint_owner_shard_filename(shard, generation)
+    let target_path: str = std.path.join(dir, file_name)
+    let atomic: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(target_path, 420u32)?
+    } catch {
+        e => fail io_to_index_err("BsioStreamWriter atomic create", e),
+    }
+    let (temp_path, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move atomic)
+
+    let zero_hdr: [u8; 64] = [0u8; 64]
+    let hdr_err: Option<IndexError> = try {
+        write_all_at(fd, 0u64, zero_hdr, "BsioStreamWriter write placeholder header")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if hdr_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+        fail err
+    }
+
+    BsioStreamWriter {
+        dir: dir.clone(),
+        file_name,
+        target_path,
+        temp_path,
+        fd: move fd,
+        shard,
+        generation,
+        slot,
+        compacted_seq,
+        file_offset: BSIO_HEADER_LEN,
+        total_entries: 0u64,
+        pages: Vec.new<IndexPageEntry>(),
+        page_buf: std.bytes.Bytes.with_capacity(BSIX_V2_PAGE_TARGET_BYTES + 256u64),
+        lz4_scratch: Vec.with_capacity_u8(BSIX_V2_PAGE_TARGET_BYTES + 1024u64),
+        stage_buf: std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 32_768u64),
+        stage_file_offset: BSIO_HEADER_LEN,
+        page_rows: 0u32,
+        page_first_key_prefix: 0u64,
+        page_first_entry_sort: 0u64,
+        has_open_run: false,
+        run_key: codec.Key.zero(),
+        run_len: 0u32,
+        run_len_pos: 0u64,
+    }
+}
+
+pub fn BsioStreamWriter.abort(move w: BsioStreamWriter) needs { std.sys.Fs } {
+    let BsioStreamWriter { temp_path, fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+}
+
+priv fn bsio_writer_close_open_run(mut w: BsioStreamWriter) {
+    if w.has_open_run {
+        w.page_buf.put_u32_le(w.run_len_pos, w.run_len)
+        w.has_open_run = false
+        w.run_len = 0u32
+    }
+}
+
+priv fn bsio_writer_flush_stage(mut w: BsioStreamWriter) needs { std.sys.Fs } fails { IndexError } {
+    if !w.stage_buf.is_empty() {
+        write_all_at(w.fd, w.stage_file_offset, w.stage_buf.view_of(), "BsioStreamWriter write stage")?
+        w.stage_file_offset += w.stage_buf.len()
+        w.stage_buf.clear()
+    }
+}
+
+priv fn bsio_writer_flush_page(mut w: BsioStreamWriter) needs { std.sys.Fs } fails { IndexError } {
+    if w.page_rows == 0u32 {
+        return
+    }
+    bsio_writer_close_open_run(mut w)
+
+    let raw_page: [u8] = w.page_buf.view_of()
+    w.lz4_scratch.clear()
+    pack.lz4_compress_prepended_into(raw_page, mut w.lz4_scratch)
+    let use_lz4: bool = w.lz4_scratch.len() < raw_page.len()
+    let payload: [u8] = if use_lz4 { w.lz4_scratch.view_of() } else { raw_page }
+    let comp_flag: u8 = if use_lz4 { BSIX_V2_COMP_LZ4 } else { BSIX_V2_COMP_RAW }
+
+    let hdr_prefix: [u8; 8] = [comp_flag, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    std.bytes.store_u32_le_slice(mut hdr_prefix, 4u64, w.page_rows)
+    let page_crc: u32 = hash.crc32c_update(0u32, hdr_prefix)
+    page_crc = hash.crc32c_update(page_crc, payload)
+
+    let stored_len: u64 = BSIX_V2_PAGE_HEADER_LEN + payload.len()
+    let page_offset: u64 = w.file_offset
+    w.stage_buf.push_bytes(hdr_prefix)
+    w.stage_buf.push_u32_le(page_crc)
+    w.stage_buf.push_bytes(payload)
+    w.file_offset += stored_len
+
+    if w.stage_buf.len() >= SPILL_IO_CHUNK_BYTES {
+        bsio_writer_flush_stage(mut w)?
+    }
+
+    w.pages.push(IndexPageEntry {
+        first_key_prefix: w.page_first_key_prefix,
+        first_entry_sort: w.page_first_entry_sort,
+        offset: page_offset,
+        stored_len: stored_len.to_u32(),
+    })
+    w.page_buf.clear()
+    w.page_rows = 0u32
+    w.page_first_key_prefix = 0u64
+    w.page_first_entry_sort = 0u64
+}
+
+/// Appends one sorted mint-owner entry `(mint, amount, prefix8, owner, count)` to a `BSO1` shard.
+pub fn BsioStreamWriter.push_entry(
+    mut w: BsioStreamWriter,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    owner: codec.Key,
+    count: u32,
+) needs { std.sys.Fs } fails { IndexError } {
+    if count == 0u32 {
+        return
+    }
+    let need_new_run: bool = !w.has_open_run || mint != w.run_key
+    let add_bytes: u64 = if need_new_run { 36u64 + BSIO_ENTRY_BYTES } else { BSIO_ENTRY_BYTES }
+    if w.page_rows > 0u32 && w.page_buf.len() + add_bytes > BSIX_V2_PAGE_TARGET_BYTES {
+        bsio_writer_flush_page(mut w)?
+        need_new_run = true
+    }
+    if w.page_rows == 0u32 {
+        w.page_first_key_prefix = key_prefix8(mint)
+        w.page_first_entry_sort = std.u64.MAX - amount
+    }
+    if need_new_run {
+        bsio_writer_close_open_run(mut w)
+        w.page_buf.push_bytes(mint.bytes)
+        w.run_len_pos = w.page_buf.len()
+        w.page_buf.push_u32_le(0u32)
+        w.run_key = mint
+        w.run_len = 0u32
+        w.has_open_run = true
+    }
+    w.page_buf.push_u64_le(amount)
+    w.page_buf.push_u64_le(prefix8)
+    w.page_buf.push_bytes(owner.bytes)
+    w.page_buf.push_u32_le(count)
+    w.run_len += 1u32
+    w.page_rows += 1u32
+    w.total_entries += 1u64
+}
+
+/// Finalizes, pairs with `(bsix_file_len, bsix_crc32c)`, fsyncs, and atomically renames the `.bsio` shard.
+pub fn BsioStreamWriter.finish_paired(
+    move w: BsioStreamWriter,
+    write_empty_marker: bool,
+    bsix_file_len: u64,
+    bsix_crc32c: u32,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let flush_err: Option<IndexError> = try {
+        bsio_writer_flush_page(mut w)?
+        bsio_writer_flush_stage(mut w)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if flush_err is .Some(err) {
+        w.abort()
+        fail err
+    }
+
+    if w.total_entries == 0u64 && !write_empty_marker {
+        w.abort()
+        return .None
+    }
+
+    let index_offset: u64 = w.file_offset
+    let page_count: u64 = w.pages.len()
+
+    let hdr = std.bytes.Bytes.with_capacity(BSIO_HEADER_LEN)
+    hdr.push_byte(BSIO_MAGIC[0])
+    hdr.push_byte(BSIO_MAGIC[1])
+    hdr.push_byte(BSIO_MAGIC[2])
+    hdr.push_byte(BSIO_MAGIC[3])
+    hdr.push_u32_le(BSIO_VERSION)
+    hdr.push_byte(INDEX_FAMILY_MINT)
+    hdr.push_u16_le(w.shard.to_u16())
+    hdr.push_byte(0u8)
+    hdr.push_u64_le(page_count)
+    hdr.push_u64_le(index_offset)
+    hdr.push_u64_le(w.slot)
+    hdr.push_u64_le(w.total_entries)
+    hdr.push_u32_le(w.compacted_seq)
+    hdr.push_u64_le(bsix_file_len)
+    hdr.push_u32_le(bsix_crc32c)
+    hdr.push_u32_le(0u32)
+
+    let dir_buf = std.bytes.Bytes.with_capacity(page_count * BSIX_V2_DIR_ENTRY_LEN + BSIX_V2_FOOTER_LEN)
+    let p: u64 = 0u64
+    while p < page_count {
+        let pe: IndexPageEntry = w.pages[p]
+        dir_buf.push_u64_le(pe.first_key_prefix)
+        dir_buf.push_u64_le(pe.first_entry_sort)
+        dir_buf.push_u64_le(pe.offset)
+        dir_buf.push_u32_le(pe.stored_len)
+        p += 1u64
+    }
+    let dir_crc: u32 = hash.crc32c_update(0u32, hdr.view_of())
+    dir_crc = hash.crc32c_update(dir_crc, dir_buf.view_of())
+    dir_buf.push_u32_le(dir_crc)
+
+    let total_file_len: u64 = index_offset + dir_buf.len()
+    let BsioStreamWriter {
+        dir,
+        file_name,
+        target_path,
+        temp_path,
+        fd,
+        shard,
+        generation,
+        total_entries,
+        pages,
+        ..
+    } = move w
+
+    let io_err: Option<IndexError> = try {
+        write_all_at(fd, index_offset, dir_buf.view_of(), "BsioStreamWriter write directory")?
+        write_all_at(fd, 0u64, hdr.view_of(), "BsioStreamWriter patch header")?
+        if sync_each_file {
+            try {
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            } catch {
+                e => fail io_to_index_err("BsioStreamWriter sync", e),
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+        fail err
+    }
+
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail io_to_index_err("BsioStreamWriter close", e)
+        },
+    }
+
+    try {
+        std.sys.Fs.rename_os(temp_path, std.path.OsPath.from_str(target_path))?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(temp_path)? } catch { _ => {} }
+            fail io_to_index_err("BsioStreamWriter rename", e)
+        },
+    }
+    if sync_each_file {
+        try {
+            safe.sync_dir(dir)?
+        } catch {
+            e => fail safe_err_to_index_err("BsioStreamWriter sync_dir", e),
+        }
+    }
+
+    let ck = safe.FileChecksumEntry {
+        name: file_name.clone(),
+        len: total_file_len,
+        crc32c: dir_crc,
+        blake3: [0u8; 32],
+    }
+    .Some(IndexShardMeta {
+        family: INDEX_FAMILY_MINT,
+        shard,
+        generation,
+        file_name,
+        file_len: total_file_len,
+        entry_count: total_entries,
+        checksum: move ck,
+        pages: move pages,
+    })
+}
+
+// ============================================================================
+// `BSO1` Companion Shard Loader & Page Decoders
+// ============================================================================
+
+/// Loads and verifies an optional companion `.bsio` shard paired to `bsix_entry`.
+/// Returns `.None` cleanly whenever the companion is absent, stale, mismatched, or damaged
+/// so `IndexStore.open` NEVER fails due to an optional companion file!
+pub fn try_load_mint_owner_shard_meta(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    expected_cseq: u32,
+    bsix_entry: safe.FileChecksumEntry,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } {
+    if dir.is_empty() || shard >= INDEX_SHARDS {
+        return .None
+    }
+    let file_name = mint_owner_shard_filename(shard, generation)
+    let path = std.path.join(dir, file_name)
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        _ => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        _ => return .None,
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len < BSIO_HEADER_LEN + BSIX_V2_FOOTER_LEN {
+        return .None
+    }
+
+    let hdr: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, BSIO_HEADER_LEN)?
+    } catch {
+        _ => return .None,
+    }
+    let hb: [u8] = hdr.view_of()
+    if hb[0] != BSIO_MAGIC[0] || hb[1] != BSIO_MAGIC[1] || hb[2] != BSIO_MAGIC[2] || hb[3] != BSIO_MAGIC[3] {
+        return .None
+    }
+    if std.bytes.load_u32_le(hb, 4u64) != BSIO_VERSION {
+        return .None
+    }
+    if hb[8] != INDEX_FAMILY_MINT || std.bytes.load_u16_le(hb, 9u64).to_u64() != shard || hb[11] != 0u8 {
+        return .None
+    }
+    let page_count: u64 = std.bytes.load_u64_le(hb, 12u64)
+    let index_offset: u64 = std.bytes.load_u64_le(hb, 20u64)
+    let _slot: u64 = std.bytes.load_u64_le(hb, 28u64)
+    let entry_count: u64 = std.bytes.load_u64_le(hb, 36u64)
+    let compacted_seq: u32 = std.bytes.load_u32_le(hb, 44u64)
+    let bsix_len: u64 = std.bytes.load_u64_le(hb, 48u64)
+    let bsix_crc: u32 = std.bytes.load_u32_le(hb, 56u64)
+    let reserved: u32 = std.bytes.load_u32_le(hb, 60u64)
+
+    if compacted_seq != expected_cseq || bsix_len != bsix_entry.len || bsix_crc != bsix_entry.crc32c || reserved != 0u32 {
+        return .None
+    }
+    if page_count > BSIX_V2_MAX_PAGES {
+        return .None
+    }
+    if (page_count == 0u64 && (entry_count > 0u64 || index_offset != BSIO_HEADER_LEN))
+        || (page_count > 0u64 && entry_count == 0u64)
+    {
+        return .None
+    }
+    let dir_bytes_len: u64 = page_count * BSIX_V2_DIR_ENTRY_LEN
+    if index_offset < BSIO_HEADER_LEN || index_offset > st.len || st.len - index_offset != dir_bytes_len + BSIX_V2_FOOTER_LEN {
+        return .None
+    }
+
+    let tail: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, index_offset, dir_bytes_len + BSIX_V2_FOOTER_LEN)?
+    } catch {
+        _ => return .None,
+    }
+    let tb: [u8] = tail.view_of()
+    let expected_crc: u32 = std.bytes.load_u32_le(tb, dir_bytes_len)
+    let computed_crc: u32 = hash.crc32c_update(0u32, hb)
+    computed_crc = hash.crc32c_update(computed_crc, tb[0u64..dir_bytes_len])
+    if computed_crc != expected_crc {
+        return .None
+    }
+
+    let pages: Vec<IndexPageEntry> = Vec.with_capacity<IndexPageEntry>(page_count)
+    let prev_kp: u64 = 0u64
+    let prev_page_end: u64 = BSIO_HEADER_LEN
+    let i: u64 = 0u64
+    while i < page_count {
+        let off: u64 = i * BSIX_V2_DIR_ENTRY_LEN
+        let first_key_prefix: u64 = std.bytes.load_u64_le(tb, off)
+        let first_entry_sort: u64 = std.bytes.load_u64_le(tb, off + 8u64)
+        let page_off: u64 = std.bytes.load_u64_le(tb, off + 16u64)
+        let stored_len: u32 = std.bytes.load_u32_le(tb, off + 24u64)
+        let slen64: u64 = stored_len.to_u64()
+        if (first_key_prefix >> 58u64) != shard {
+            return .None
+        }
+        if i > 0u64 && first_key_prefix < prev_kp {
+            return .None
+        }
+        if slen64 < BSIX_V2_PAGE_HEADER_LEN || slen64 > BSIX_V2_MAX_PAGE_STORED_LEN {
+            return .None
+        }
+        if page_off < prev_page_end || page_off > index_offset || slen64 > index_offset - page_off {
+            return .None
+        }
+        pages.push(IndexPageEntry {
+            first_key_prefix,
+            first_entry_sort,
+            offset: page_off,
+            stored_len,
+        })
+        prev_kp = first_key_prefix
+        prev_page_end = page_off + slen64
+        i += 1u64
+    }
+
+    .Some(IndexShardMeta {
+        family: INDEX_FAMILY_MINT,
+        shard,
+        generation,
+        file_name: file_name.clone(),
+        file_len: st.len,
+        entry_count,
+        checksum: safe.FileChecksumEntry {
+            name: file_name,
+            len: st.len,
+            crc32c: expected_crc,
+            blake3: [0u8; 32],
+        },
+        pages: move pages,
+    })
+}
+
+/// Extracts all mint-owner entries for `target_mint` from one decoded `BSO1` page.
+/// Returns `true` if a `run_mint > target_mint` was seen.
+pub fn extract_mint_owner_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    target_mint: codec.Key,
+    mut out: Vec<MintOwnerEntry>,
+) -> bool fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    let passed_target: bool = false
+
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsio mint run header" }
+        }
+        let rmint: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / BSIO_ENTRY_BYTES {
+            fail IndexError.Io { msg: "corrupt bsio mint run_len" }
+        }
+        match compare_keys(rmint, target_mint) {
+            std.Ordering.Equal => {
+                let i: u64 = 0u64
+                while i < rlen {
+                    let amount: u64 = std.bytes.load_u64_le(raw, pos)
+                    let p8: u64 = std.bytes.load_u64_le(raw, pos + 8u64)
+                    let owner: codec.Key = read_key32_at(raw, pos + 16u64)
+                    let cnt: u32 = std.bytes.load_u32_le(raw, pos + 48u64)
+                    if cnt == 0u32 {
+                        fail IndexError.Io { msg: "corrupt bsio zero count mint owner entry" }
+                    }
+                    out.push(MintOwnerEntry { amount, prefix8: p8, owner, count: cnt })
+                    pos += BSIO_ENTRY_BYTES
+                    i += 1u64
+                }
+            },
+            std.Ordering.Greater => {
+                passed_target = true
+                return true
+            },
+            std.Ordering.Less => {
+                pos += rlen * BSIO_ENTRY_BYTES
+            },
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsio mint page row_count mismatch" }
+    }
+    passed_target
+}
+
+/// Decodes ALL mint-owner runs of a `BSO1` page into `out` (`(mint, amount, prefix8, owner, count)`).
+pub fn decode_all_mint_owner_entries_from_page(
+    row_count: u32,
+    raw: [u8],
+    mut out: Vec<(codec.Key, u64, u64, codec.Key, u32)>,
+) fails { IndexError } {
+    let total: u64 = raw.len()
+    let pos: u64 = 0u64
+    let seen_rows: u64 = 0u64
+    while pos < total {
+        if total - pos < 36u64 {
+            fail IndexError.Io { msg: "truncated bsio mint run header" }
+        }
+        let rmint: codec.Key = read_key32_at(raw, pos)
+        let rlen: u64 = std.bytes.load_u32_le(raw, pos + 32u64).to_u64()
+        pos += 36u64
+        if rlen == 0u64 || rlen > (total - pos) / BSIO_ENTRY_BYTES {
+            fail IndexError.Io { msg: "corrupt bsio mint run_len" }
+        }
+        let i: u64 = 0u64
+        while i < rlen {
+            let amount: u64 = std.bytes.load_u64_le(raw, pos)
+            let p8: u64 = std.bytes.load_u64_le(raw, pos + 8u64)
+            let owner: codec.Key = read_key32_at(raw, pos + 16u64)
+            let cnt: u32 = std.bytes.load_u32_le(raw, pos + 48u64)
+            if cnt == 0u32 {
+                fail IndexError.Io { msg: "corrupt bsio zero count mint owner entry" }
+            }
+            out.push((rmint, amount, p8, owner, cnt))
+            pos += BSIO_ENTRY_BYTES
+            i += 1u64
+        }
+        seen_rows += rlen
+    }
+    if seen_rows != row_count.to_u64() {
+        fail IndexError.Io { msg: "bsio mint page row_count mismatch" }
+    }
+}
+
+// ============================================================================
+// Companion Mint-Owner State Sidecar (`idx_mown.state`, `BSOS` v1)
+// ============================================================================
+
+pub fn descriptor_crc32c(desc: safe.StoreDescriptor) -> u32 {
+    let raw = safe.encode_descriptor(desc)
+    hash.crc32c(raw.view_of())
+}
+
+pub fn encode_mint_owner_incomplete_mask(incomplete: [bool]) -> u64 {
+    let mask: u64 = 0u64
+    let n: u64 = if incomplete.len() < INDEX_SHARDS { incomplete.len() } else { INDEX_SHARDS }
+    for si in 0u64..n {
+        if incomplete[si] {
+            mask = mask | (1u64 << si)
+        }
+    }
+    mask
+}
+
+/// Atomically persists `idx_mown.state` binding `(exact_slot, log_segment, log_end_offset, desc_crc32c)`
+/// to the 64-bit `mint_owner_incomplete` bitmask. If writing fails, removes any stale `idx_mown.state`
+/// so the next open safely detects the mismatch and marks shards incomplete.
+pub fn save_mint_owner_state(
+    dir: str,
+    desc: safe.StoreDescriptor,
+    incomplete: [bool],
+) needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return
+    }
+    let path: str = std.path.join(dir, MINT_OWNER_STATE_FILE)
+    let desc_crc: u32 = descriptor_crc32c(desc)
+    let mask: u64 = encode_mint_owner_incomplete_mask(incomplete)
+    let out = std.bytes.Bytes.with_capacity(BSOS_LEN)
+    out.push_byte(BSOS_MAGIC[0])
+    out.push_byte(BSOS_MAGIC[1])
+    out.push_byte(BSOS_MAGIC[2])
+    out.push_byte(BSOS_MAGIC[3])
+    out.push_u32_le(BSOS_VERSION)
+    out.push_u64_le(desc.exact_slot)
+    out.push_u64_le(desc.log_segment)
+    out.push_u64_le(desc.log_end_offset)
+    out.push_u32_le(desc_crc)
+    out.push_u64_le(mask)
+    let state_crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(state_crc)
+    let ok: bool = try {
+        safe.write_atomic_durable(path, out.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+    }
+}
+
+/// Loads and verifies `idx_mown.state` against the exact current `index.desc`.
+/// Returns `.Some(incomplete_mask)` iff `idx_mown.state` exists, passes CRC32C, and matches
+/// `desc`'s exact `(exact_slot, log_segment, log_end_offset, desc_crc32c)`.
+/// Returns `.None` whenever an older binary modified `index.desc` or a crash occurred mid-commit.
+pub fn try_load_mint_owner_state(
+    dir: str,
+    desc: safe.StoreDescriptor,
+) -> Option<u64> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .None
+    }
+    let path: str = std.path.join(dir, MINT_OWNER_STATE_FILE)
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => return .None,
+    }
+    if raw.len() != BSOS_LEN {
+        return .None
+    }
+    let rv: [u8] = raw.view_of()
+    if rv[0] != BSOS_MAGIC[0] || rv[1] != BSOS_MAGIC[1] || rv[2] != BSOS_MAGIC[2] || rv[3] != BSOS_MAGIC[3] {
+        return .None
+    }
+    if std.bytes.load_u32_le(rv, 4u64) != BSOS_VERSION {
+        return .None
+    }
+    let stored_crc: u32 = std.bytes.load_u32_le(rv, 44u64)
+    if hash.crc32c(rv[0u64..44u64]) != stored_crc {
+        return .None
+    }
+    let exact_slot: u64 = std.bytes.load_u64_le(rv, 8u64)
+    let log_seg: u64 = std.bytes.load_u64_le(rv, 16u64)
+    let log_off: u64 = std.bytes.load_u64_le(rv, 24u64)
+    let desc_crc: u32 = std.bytes.load_u32_le(rv, 32u64)
+    let mask: u64 = std.bytes.load_u64_le(rv, 36u64)
+    if exact_slot != desc.exact_slot
+        || log_seg != desc.log_segment
+        || log_off != desc.log_end_offset
+        || desc_crc != descriptor_crc32c(desc)
+    {
+        return .None
+    }
+    .Some(mask)
+}
+
+// ============================================================================
+// Companion Mint-Owner Delta Log (`idx_olog_<seg:08>.bin`, `BSOL` v1)
+// ============================================================================
+
+/// Encodes one `BSOL` v1 mint-owner delta frame strictly bound to its paired `BSIL` frame's
+/// `(frame_seq, slot, bsil_crc32c)`.
+pub fn encode_mint_owner_delta_frame(
+    frame_seq: u32,
+    slot: u64,
+    bsil_crc32c: u32,
+    ops: [MintOwnerDeltaOp],
+) -> Vec<u8> {
+    let raw_payload = std.bytes.Bytes.with_capacity(4u64 + ops.len() * BSOL_OP_BYTES)
+    raw_payload.push_u32_le(ops.len().to_u32())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op: MintOwnerDeltaOp = ops[i]
+        raw_payload.push_bytes(op.mint.bytes)
+        raw_payload.push_u64_le(op.amount)
+        raw_payload.push_u64_le(op.prefix8)
+        raw_payload.push_bytes(op.owner.bytes)
+        raw_payload.push_u64_le(op.delta.cast_unsigned())
+        i += 1u64
+    }
+
+    let raw_slice: [u8] = raw_payload.view_of()
+    let use_lz4: bool = false
+    let compressed: Vec<u8> = Vec.new<u8>()
+    if raw_slice.len() >= 128u64 {
+        compressed = pack.lz4_compress_prepended(raw_slice)
+        if compressed.len() < raw_slice.len() {
+            use_lz4 = true
+        }
+    }
+    let payload: [u8] = if use_lz4 { compressed.view_of() } else { raw_slice }
+    let comp_flag: u8 = if use_lz4 { IDX_LOG_COMP_LZ4 } else { IDX_LOG_COMP_RAW }
+
+    let out = std.bytes.Bytes.with_capacity(BSOL_HEADER_LEN + payload.len() + BSOL_TRAILER_LEN)
+    out.push_byte(BSOL_MAGIC[0])
+    out.push_byte(BSOL_MAGIC[1])
+    out.push_byte(BSOL_MAGIC[2])
+    out.push_byte(BSOL_MAGIC[3])
+    out.push_u32_le(BSOL_VERSION)
+    out.push_u32_le(frame_seq)
+    out.push_byte(comp_flag)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u64_le(slot)
+    out.push_u32_le(bsil_crc32c)
+    out.push_u64_le(ops.len())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+
+    let crc: u32 = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and CRC32C-verifies one `BSOL` v1 frame, returning `(frame_seq, slot, bsil_crc32c, ops)`.
+pub fn decode_mint_owner_delta_frame(raw: [u8]) -> (u32, u64, u32, Vec<MintOwnerDeltaOp>) fails { IndexError } {
+    if raw.len() < BSOL_MIN_FRAME_LEN {
+        fail IndexError.Io { msg: "truncated idx_olog frame" }
+    }
+    if raw[0] != BSOL_MAGIC[0] || raw[1] != BSOL_MAGIC[1] || raw[2] != BSOL_MAGIC[2] || raw[3] != BSOL_MAGIC[3] {
+        fail IndexError.Io { msg: "idx_olog bad magic" }
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != BSOL_VERSION {
+        fail IndexError.Io { msg: "idx_olog unsupported version" }
+    }
+    let frame_seq: u32 = std.bytes.load_u32_le(raw, 8u64)
+    if frame_seq == 0u32 || frame_seq == 0xffff_ffffu32 {
+        fail IndexError.Io { msg: "idx_olog invalid frame_seq" }
+    }
+    let comp_flag: u8 = raw[12]
+    if raw[13] != 0u8 || raw[14] != 0u8 || raw[15] != 0u8 {
+        fail IndexError.Io { msg: "idx_olog non-zero reserved bytes" }
+    }
+    let slot: u64 = std.bytes.load_u64_le(raw, 16u64)
+    let bsil_crc32c: u32 = std.bytes.load_u32_le(raw, 24u64)
+    let hdr_op_count: u64 = std.bytes.load_u64_le(raw, 28u64)
+    let payload_len: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+    if payload_len > IDX_LOG_MAX_FRAME_PAYLOAD {
+        fail IndexError.Io { msg: "idx_olog payload exceeds bound" }
+    }
+    let expected_total: u64 = BSOL_HEADER_LEN + payload_len + BSOL_TRAILER_LEN
+    if raw.len() != expected_total {
+        fail IndexError.Io { msg: "idx_olog frame length mismatch" }
+    }
+    let payload_end: u64 = BSOL_HEADER_LEN + payload_len
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, payload_end)
+    let actual_crc: u32 = hash.crc32c(raw[0u64..payload_end])
+    if actual_crc != stored_crc {
+        fail IndexError.Io { msg: "idx_olog frame CRC32C mismatch" }
+    }
+
+    let payload_raw: [u8] = raw[BSOL_HEADER_LEN..payload_end]
+    let unpacked: Vec<u8> = if comp_flag == IDX_LOG_COMP_RAW {
+        std.slice.to_vec(payload_raw)
+    } else if comp_flag == IDX_LOG_COMP_LZ4 {
+        try {
+            pack.lz4_decompress_prepended(payload_raw, IDX_LOG_MAX_DECOMPRESSED_PAYLOAD)?
+        } catch {
+            _ => fail IndexError.Io { msg: "idx_olog LZ4 decompression failed" },
+        }
+    } else {
+        fail IndexError.Io { msg: "idx_olog unknown compression flag" }
+    }
+
+    let pv: [u8] = unpacked.view_of()
+    let plen: u64 = pv.len()
+    if plen < 4u64 {
+        fail IndexError.Io { msg: "truncated idx_olog op_count" }
+    }
+    let op_count: u64 = std.bytes.load_u32_le(pv, 0u64).to_u64()
+    if op_count != hdr_op_count {
+        fail IndexError.Io { msg: "idx_olog header op_count mismatch" }
+    }
+    if op_count > (plen - 4u64) / BSOL_OP_BYTES {
+        fail IndexError.Io { msg: "corrupt idx_olog op_count exceeds payload" }
+    }
+    let ops: Vec<MintOwnerDeltaOp> = Vec.with_capacity(op_count)
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < op_count {
+        let mint: codec.Key = read_key32_at(pv, pos)
+        let amount: u64 = std.bytes.load_u64_le(pv, pos + 32u64)
+        let p8: u64 = std.bytes.load_u64_le(pv, pos + 40u64)
+        let owner: codec.Key = read_key32_at(pv, pos + 48u64)
+        let delta: i64 = std.bytes.load_i64_le(pv, pos + 80u64)
+        ops.push(MintOwnerDeltaOp { mint, amount, prefix8: p8, owner, delta })
+        pos += BSOL_OP_BYTES
+        i += 1u64
+    }
+    if pos != plen {
+        fail IndexError.Io { msg: "trailing garbage bytes in idx_olog payload" }
+    }
+    (frame_seq, slot, bsil_crc32c, move ops)
+}
+
+/// Strictly replays optional `idx_olog_<segment:08>.bin` up to `max_committed_seq`,
+/// enforcing strict `fseq > prev_fseq` monotonicity AND exact `(fseq, slot, bsil_crc32c)` pairing
+/// against `expected_frames` replayed from `idx_log`. Stops cleanly at EOF, at any frame whose
+/// `(fseq, slot, bsil_crc32c)` does not match a committed `BSIL` frame, or at a corrupt tail.
+pub fn replay_idx_olog_segment(
+    dir: str,
+    segment: u64,
+    max_committed_seq: u32,
+    mint_compacted_seq: [u32],
+    expected_frames: Map<u32, (u64, u32)>,
+    mut prev_fseq: u32,
+    mut matched_seqs: Set<u32>,
+    mut delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
+) -> u64 needs { std.sys.Fs } {
+    let dummy_meta = IdxLogSegmentMeta.empty(segment)
+    replay_idx_olog_segment_with_meta(
+        dir,
+        segment,
+        max_committed_seq,
+        mint_compacted_seq,
+        expected_frames,
+        mut prev_fseq,
+        mut matched_seqs,
+        mut delta_mint_owners,
+        mut dummy_meta,
+    )
+}
+
+/// Same as `replay_idx_olog_segment`, additionally recording replayed mint-owner ops into
+/// `seg_meta` so pure-`SetAuthority` ops pin their sealed segment until their mint shard folds.
+pub fn replay_idx_olog_segment_with_meta(
+    dir: str,
+    segment: u64,
+    max_committed_seq: u32,
+    mint_compacted_seq: [u32],
+    expected_frames: Map<u32, (u64, u32)>,
+    mut prev_fseq: u32,
+    mut matched_seqs: Set<u32>,
+    mut delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    mut seg_meta: IdxLogSegmentMeta,
+) -> u64 needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, idx_olog_filename(segment))
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => return 0u64,
+    }
+    if !exists {
+        return 0u64
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        _ => return 0u64,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        _ => return 0u64,
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return 0u64
+    }
+    let file_len: u64 = st.len
+    let pos: u64 = 0u64
+
+    while pos < file_len {
+        if file_len - pos < BSOL_MIN_FRAME_LEN {
+            break
+        }
+        let hdr: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, BSOL_HEADER_LEN)?
+        } catch {
+            _ => break,
+        }
+        let hb: [u8] = hdr.view_of()
+        if hb[0] != BSOL_MAGIC[0] || hb[1] != BSOL_MAGIC[1] || hb[2] != BSOL_MAGIC[2] || hb[3] != BSOL_MAGIC[3] {
+            break
+        }
+        let payload_len: u64 = std.bytes.load_u32_le(hb, 36u64).to_u64()
+        if payload_len > IDX_LOG_MAX_FRAME_PAYLOAD {
+            break
+        }
+        let frame_len: u64 = BSOL_HEADER_LEN + payload_len + BSOL_TRAILER_LEN
+        if frame_len > file_len - pos {
+            break
+        }
+        let raw_frame: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, pos, frame_len)?
+        } catch {
+            _ => break,
+        }
+        let decoded = try {
+            decode_mint_owner_delta_frame(raw_frame.view_of())?
+        } catch {
+            _ => break,
+        }
+        let (fseq, fslot, fbsil_crc, ops) = move decoded
+        if fseq <= prev_fseq || fseq > max_committed_seq {
+            break
+        }
+        let .Some((exp_slot, exp_crc)) = expected_frames.lookup(fseq) else {
+            break
+        }
+        if fslot != exp_slot || fbsil_crc != exp_crc {
+            break
+        }
+        prev_fseq = fseq
+        let _ = matched_seqs.insert(fseq)
+        seg_meta.record_mint_owner_frame(fseq, ops.view_of())
+        for op in ops {
+            let sh: u64 = index_shard_of_key(op.mint)
+            if fseq > mint_compacted_seq[sh] {
+                add_mint_owner_delta(mut delta_mint_owners, op.mint, op.amount, op.prefix8, op.owner, op.delta)
+            }
+        }
+        pos += frame_len
+    }
+
+    pos
+}
+
+/// Truncates any uncommitted tail past `expected_len` on an active `idx_olog` before appending.
+pub fn truncate_stale_idx_olog_tail_if_needed(
+    olog_path: str,
+    expected_len: u64,
+) needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(olog_path)?
+    } catch {
+        _ => return,
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(olog_path)?
+    } catch {
+        _ => return,
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return
+    }
+    if st.len > expected_len {
+        let _ = try { safe.truncate_log_tail(olog_path, expected_len)? } catch { _ => {} }
+    }
+}
+
+// ============================================================================
+// Single-Pass Paired Spill Builder (80-Byte Spill -> `.bsix` + `.bsio`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct MintOwnerSpillRec {
+    pub mint: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+    pub owner: codec.Key
+}
+
+@derive(Copy, Eq)
+priv struct MintOwnerRunRec {
+    pub mint: codec.Key
+    pub amount: u64
+    pub prefix8: u64
+    pub owner: codec.Key
+    pub count: u32
+}
+
+priv fn compare_mint_owner_spill_rec(a: MintOwnerSpillRec, b: MintOwnerSpillRec) -> std.Ordering {
+    match compare_keys(a.mint, b.mint) {
+        std.Ordering.Equal => {
+            if a.amount > b.amount { std.Ordering.Less }
+            else if a.amount < b.amount { std.Ordering.Greater }
+            else if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { compare_keys(a.owner, b.owner) }
+        },
+        other => other,
+    }
+}
+
+priv fn compare_mint_owner_run_rec(a: MintOwnerRunRec, b: MintOwnerRunRec) -> std.Ordering {
+    match compare_keys(a.mint, b.mint) {
+        std.Ordering.Equal => {
+            if a.amount > b.amount { std.Ordering.Less }
+            else if a.amount < b.amount { std.Ordering.Greater }
+            else if a.prefix8 < b.prefix8 { std.Ordering.Less }
+            else if a.prefix8 > b.prefix8 { std.Ordering.Greater }
+            else { compare_keys(a.owner, b.owner) }
+        },
+        other => other,
+    }
+}
+
+priv fn read_mint_owner_spill_chunk(
+    fd: std.os.Fd,
+    shard_id: u64,
+    mut r: SpillByteReader,
+    max_recs: u64,
+    mut out: Vec<MintOwnerSpillRec>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    let got: u64 = 0u64
+    while got < max_recs {
+        if !spill_reader_refill(mut r, fd, SPILL_MINT_OWNER_RECORD_BYTES)? {
+            break
+        }
+        let avail_recs: u64 = (r.buf.len() - r.buf_pos) / SPILL_MINT_OWNER_RECORD_BYTES
+        let need_recs: u64 = max_recs - got
+        let take_recs: u64 = if avail_recs < need_recs { avail_recs } else { need_recs }
+        let rv: [u8] = r.buf.view_of()
+        let off: u64 = r.buf_pos
+        let end: u64 = off + take_recs * SPILL_MINT_OWNER_RECORD_BYTES
+        while off < end {
+            let m: codec.Key = read_key32_at(rv, off)
+            if index_shard_of_key(m) != shard_id {
+                fail IndexError.Io { msg: "mint owner spill record key does not belong to shard ${shard_id}" }
+            }
+            let amount: u64 = std.bytes.load_u64_le(rv, off + 32u64)
+            let p8: u64 = std.bytes.load_u64_le(rv, off + 40u64)
+            let owner: codec.Key = read_key32_at(rv, off + 48u64)
+            out.push(MintOwnerSpillRec { mint: m, amount, prefix8: p8, owner })
+            off += SPILL_MINT_OWNER_RECORD_BYTES
+        }
+        r.buf_pos = end
+        r.raw_consumed += take_recs * SPILL_MINT_OWNER_RECORD_BYTES
+        got += take_recs
+    }
+}
+
+priv fn write_sorted_mint_owner_run_file(
+    run_path: str,
+    recs: [MintOwnerSpillRec],
+) needs { std.sys.Fs } fails { IndexError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(run_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail io_to_index_err("create mint owner sort run", e),
+    }
+    let io_err: Option<IndexError> = try {
+        let out = std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 128u64)
+        let lz4_scratch: Vec<u8> = Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 4096u64)
+        let foff: u64 = 0u64
+        let i: u64 = 0u64
+        let n: u64 = recs.len()
+        while i < n {
+            let cur_m: codec.Key = recs[i].mint
+            let cur_amt: u64 = recs[i].amount
+            let cur_p8: u64 = recs[i].prefix8
+            let cur_ow: codec.Key = recs[i].owner
+            let cnt: u32 = 1u32
+            while i + 1u64 < n
+                && recs[i + 1u64].mint == cur_m
+                && recs[i + 1u64].amount == cur_amt
+                && recs[i + 1u64].prefix8 == cur_p8
+                && recs[i + 1u64].owner == cur_ow
+            {
+                cnt = clamp_u32_add(cnt, 1u32)
+                i += 1u64
+            }
+            out.push_bytes(cur_m.bytes)
+            out.push_u64_le(cur_amt)
+            out.push_u64_le(cur_p8)
+            out.push_bytes(cur_ow.bytes)
+            out.push_u32_le(cnt)
+            if out.len() >= SPILL_IO_CHUNK_BYTES {
+                write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write mint owner run chunk")?
+                out.clear()
+            }
+            i += 1u64
+        }
+        if !out.is_empty() {
+            write_lz4_run_frame(fd, mut foff, out.view_of(), mut lz4_scratch, "write mint owner run tail")?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(run_path)? } catch { _ => {} }
+            fail io_to_index_err("close mint owner sort run", e)
+        },
+    }
+}
+
+priv struct OwnerRunReaderState {
+    pub path: str
+    pub file_len: u64
+    pub file_pos: u64
+    pub buf: Vec<u8>
+    pub buf_pos: u64
+    pub buf_len: u64
+    pub has_cur: bool
+    pub cur_mint: codec.Key
+    pub cur_amount: u64
+    pub cur_prefix8: u64
+    pub cur_owner: codec.Key
+    pub cur_count: u32
+}
+
+priv fn owner_run_reader_advance(mut st: OwnerRunReaderState) needs { std.sys.Fs } fails { IndexError } {
+    if st.buf_pos >= st.buf_len {
+        if st.file_pos >= st.file_len {
+            st.has_cur = false
+            return
+        }
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(st.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        } catch {
+            e => fail io_to_index_err("open owner run reader chunk", e),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        if st.file_len - st.file_pos < SPILL_FRAME_HDR_LEN {
+            fail IndexError.Io { msg: "corrupt LZ4 owner run frame header (${st.path})" }
+        }
+        let fh: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, st.file_pos, SPILL_FRAME_HDR_LEN)?
+        } catch {
+            e => fail io_to_index_err("read owner run frame header", e),
+        }
+        let flag = fh[0]
+        let slen = std.bytes.load_u32_le(fh.view_of(), 1u64).to_u64()
+        st.file_pos += SPILL_FRAME_HDR_LEN
+        if st.file_len - st.file_pos < slen {
+            fail IndexError.Io { msg: "corrupt LZ4 owner run frame body (${st.path})" }
+        }
+        let body: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, st.file_pos, slen)?
+        } catch {
+            e => fail io_to_index_err("read owner run frame body", e),
+        }
+        st.file_pos += slen
+        st.buf.clear()
+        if flag == SPILL_FRAME_RAW {
+            st.buf.push_bytes(body.view_of())
+        } else if flag == SPILL_FRAME_LZ4 {
+            pack.lz4_decompress_prepended_into(body.view_of(), IDX_SPILL_MAX_FRAME_UNPACKED, mut st.buf) catch {
+                e => fail IndexError.Io { msg: "corrupt LZ4 owner run decompress (${st.path}): ${e}" }
+            }
+        } else {
+            fail IndexError.Io { msg: "invalid LZ4 owner run flag ${flag} (${st.path})" }
+        }
+        if st.buf.is_empty() || st.buf.len() % RUN_MINT_OWNER_RECORD_BYTES != 0u64 {
+            fail IndexError.Io { msg: "corrupt decoded owner run frame length (${st.path})" }
+        }
+        st.buf_pos = 0u64
+        st.buf_len = st.buf.len()
+    }
+    let bv: [u8] = st.buf.view_of()
+    let p: u64 = st.buf_pos
+    st.cur_mint = read_key32_at(bv, p)
+    st.cur_amount = std.bytes.load_u64_le(bv, p + 32u64)
+    st.cur_prefix8 = std.bytes.load_u64_le(bv, p + 40u64)
+    st.cur_owner = read_key32_at(bv, p + 48u64)
+    st.cur_count = std.bytes.load_u32_le(bv, p + 80u64)
+    st.buf_pos += RUN_MINT_OWNER_RECORD_BYTES
+    st.has_cur = true
+}
+
+priv fn init_owner_run_readers(paths: [str]) -> Vec<OwnerRunReaderState> needs { std.sys.Fs } fails { IndexError } {
+    let readers: Vec<OwnerRunReaderState> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(p)?
+        } catch {
+            e => fail io_to_index_err("stat owner run reader", e),
+        }
+        let r = OwnerRunReaderState {
+            path: p.clone(),
+            file_len: st.len,
+            file_pos: 0u64,
+            buf: Vec.with_capacity_u8(MERGE_READ_BUF_BYTES + 128u64),
+            buf_pos: 0u64,
+            buf_len: 0u64,
+            has_cur: false,
+            cur_mint: codec.Key.zero(),
+            cur_amount: 0u64,
+            cur_prefix8: 0u64,
+            cur_owner: codec.Key.zero(),
+            cur_count: 0u32,
+        }
+        owner_run_reader_advance(mut r)?
+        readers.push(move r)
+    }
+    readers
+}
+
+priv fn owner_run_state_lt(a: OwnerRunReaderState, b: OwnerRunReaderState) -> bool {
+    compare_mint_owner_run_rec(
+        MintOwnerRunRec { mint: a.cur_mint, amount: a.cur_amount, prefix8: a.cur_prefix8, owner: a.cur_owner, count: a.cur_count },
+        MintOwnerRunRec { mint: b.cur_mint, amount: b.cur_amount, prefix8: b.cur_prefix8, owner: b.cur_owner, count: b.cur_count },
+    ) is std.Ordering.Less
+}
+
+priv fn owner_heap_sift_up(mut heap: Vec<u64>, readers: [OwnerRunReaderState], start_pos: u64) {
+    let pos: u64 = start_pos
+    while pos > 0u64 {
+        let parent: u64 = (pos - 1u64) / 2u64
+        if owner_run_state_lt(readers[heap[pos]], readers[heap[parent]]) {
+            let tmp: u64 = heap[parent]
+            heap[parent] = heap[pos]
+            heap[pos] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn owner_heap_sift_down(mut heap: Vec<u64>, readers: [OwnerRunReaderState], start_pos: u64) {
+    let pos: u64 = start_pos
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= n { break }
+        let right: u64 = left + 1u64
+        let best: u64 = left
+        if right < n && owner_run_state_lt(readers[heap[right]], readers[heap[left]]) {
+            best = right
+        }
+        if owner_run_state_lt(readers[heap[best]], readers[heap[pos]]) {
+            let tmp: u64 = heap[pos]
+            heap[pos] = heap[best]
+            heap[best] = tmp
+            pos = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn merge_owner_runs_to_run_file(
+    in_paths: [str],
+    out_path: str,
+) needs { std.sys.Fs } fails { IndexError } {
+    let readers = init_owner_run_readers(in_paths)?
+    let heap: Vec<u64> = Vec.with_capacity(readers.len())
+    for i in 0u64..readers.len() {
+        if readers[i].has_cur {
+            heap.push(i)
+            owner_heap_sift_up(mut heap, readers.view_of(), heap.len() - 1u64)
+        }
+    }
+
+    let out_fd: std.os.Fd = try {
+        std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    } catch {
+        e => fail io_to_index_err("create merged owner run file", e),
+    }
+
+    let io_err: Option<IndexError> = try {
+        let buf = std.bytes.Bytes.with_capacity(SPILL_IO_CHUNK_BYTES + 128u64)
+        let lz4_scratch: Vec<u8> = Vec.with_capacity_u8(SPILL_IO_CHUNK_BYTES + 4096u64)
+        let foff: u64 = 0u64
+        let has_pending: bool = false
+        let pend_mint: codec.Key = codec.Key.zero()
+        let pend_amt: u64 = 0u64
+        let pend_p8: u64 = 0u64
+        let pend_ow: codec.Key = codec.Key.zero()
+        let pend_cnt: u32 = 0u32
+
+        while !heap.is_empty() {
+            let idx: u64 = heap[0]
+            let rm = readers[idx].cur_mint
+            let ramt = readers[idx].cur_amount
+            let rp8 = readers[idx].cur_prefix8
+            let row = readers[idx].cur_owner
+            let rcnt = readers[idx].cur_count
+
+            owner_run_reader_advance(mut readers[idx])?
+            if readers[idx].has_cur {
+                owner_heap_sift_down(mut heap, readers.view_of(), 0u64)
+            } else {
+                let last: u64 = heap.len() - 1u64
+                heap[0] = heap[last]
+                let _ = heap.pop() ?? 0u64
+                if !heap.is_empty() {
+                    owner_heap_sift_down(mut heap, readers.view_of(), 0u64)
+                }
+            }
+
+            if has_pending && pend_mint == rm && pend_amt == ramt && pend_p8 == rp8 && pend_ow == row {
+                pend_cnt = clamp_u32_add(pend_cnt, rcnt)
+            } else {
+                if has_pending {
+                    buf.push_bytes(pend_mint.bytes)
+                    buf.push_u64_le(pend_amt)
+                    buf.push_u64_le(pend_p8)
+                    buf.push_bytes(pend_ow.bytes)
+                    buf.push_u32_le(pend_cnt)
+                    if buf.len() >= SPILL_IO_CHUNK_BYTES {
+                        write_lz4_run_frame(out_fd, mut foff, buf.view_of(), mut lz4_scratch, "write merged owner run chunk")?
+                        buf.clear()
+                    }
+                }
+                has_pending = true
+                pend_mint = rm
+                pend_amt = ramt
+                pend_p8 = rp8
+                pend_ow = row
+                pend_cnt = rcnt
+            }
+        }
+        if has_pending {
+            buf.push_bytes(pend_mint.bytes)
+            buf.push_u64_le(pend_amt)
+            buf.push_u64_le(pend_p8)
+            buf.push_bytes(pend_ow.bytes)
+            buf.push_u32_le(pend_cnt)
+        }
+        if !buf.is_empty() {
+            write_lz4_run_frame(out_fd, mut foff, buf.view_of(), mut lz4_scratch, "write merged owner run tail")?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if io_err is .Some(err) {
+        std.sys.Fs.close_quiet(move out_fd)
+        let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => {} }
+        fail err
+    }
+    try {
+        std.sys.Fs.close(move out_fd)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => {} }
+            fail io_to_index_err("close merged owner run file", e)
+        },
+    }
+}
+
+/// Paired writer accumulator that simultaneously feeds a `BsixV2StreamWriter` (coalesced over
+/// `(mint, amount, prefix8)`) and a `BsioStreamWriter` (exact per-owner entries) in one pass!
+pub linear struct PairedMintWriters {
+    bsix: BsixV2StreamWriter
+    bsio: BsioStreamWriter
+    has_acc: bool
+    acc_mint: codec.Key
+    acc_amt: u64
+    acc_p8: u64
+    acc_cnt: u32
+}
+
+pub fn PairedMintWriters.create(
+    dir: str,
+    shard: u64,
+    generation: u64,
+    slot: u64,
+    compacted_seq: u32,
+) -> PairedMintWriters needs { std.sys.Fs } fails { IndexError } {
+    let bsix = BsixV2StreamWriter.create(dir, INDEX_FAMILY_MINT, shard, generation, slot, compacted_seq)?
+    let bsio: BsioStreamWriter = try {
+        BsioStreamWriter.create(dir, shard, generation, slot, compacted_seq)?
+    } catch {
+        e => {
+            bsix.abort()
+            fail e
+        },
+    }
+    PairedMintWriters {
+        bsix: move bsix,
+        bsio: move bsio,
+        has_acc: false,
+        acc_mint: codec.Key.zero(),
+        acc_amt: 0u64,
+        acc_p8: 0u64,
+        acc_cnt: 0u32,
+    }
+}
+
+pub fn PairedMintWriters.push(
+    mut pw: PairedMintWriters,
+    mint: codec.Key,
+    amount: u64,
+    prefix8: u64,
+    owner: codec.Key,
+    count: u32,
+) needs { std.sys.Fs } fails { IndexError } {
+    if count == 0u32 {
+        return
+    }
+    pw.bsio.push_entry(mint, amount, prefix8, owner, count)?
+    if pw.has_acc && pw.acc_mint == mint && pw.acc_amt == amount && pw.acc_p8 == prefix8 {
+        pw.acc_cnt = clamp_u32_add(pw.acc_cnt, count)
+    } else {
+        if pw.has_acc {
+            pw.bsix.push_mint_entry(pw.acc_mint, pw.acc_amt, pw.acc_p8, pw.acc_cnt)?
+        }
+        pw.has_acc = true
+        pw.acc_mint = mint
+        pw.acc_amt = amount
+        pw.acc_p8 = prefix8
+        pw.acc_cnt = count
+    }
+}
+
+pub fn PairedMintWriters.abort(move pw: PairedMintWriters) needs { std.sys.Fs } {
+    let PairedMintWriters { bsix, bsio, .. } = move pw
+    bsix.abort()
+    bsio.abort()
+}
+
+pub fn PairedMintWriters.finish(
+    move pw: PairedMintWriters,
+    write_empty_marker: bool,
+    sync_each_file: bool,
+) -> (Option<IndexShardMeta>, Option<IndexShardMeta>) needs { std.sys.Fs } fails { IndexError } {
+    if pw.has_acc {
+        let flush_err: Option<IndexError> = try {
+            pw.bsix.push_mint_entry(pw.acc_mint, pw.acc_amt, pw.acc_p8, pw.acc_cnt)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if flush_err is .Some(err) {
+            pw.abort()
+            fail err
+        }
+    }
+    let PairedMintWriters { bsix, bsio, .. } = move pw
+    let bsix_res: Result<Option<IndexShardMeta>, IndexError> = try {
+        bsix_v2_finish_impl(move bsix, write_empty_marker, sync_each_file)?
+    }
+    match move bsix_res {
+        .Err(err) => {
+            bsio.abort()
+            fail err
+        },
+        .Ok(.None) => {
+            bsio.abort()
+            (.None, .None)
+        },
+        .Ok(.Some(bsix_meta)) => {
+            let bsix_len = bsix_meta.file_len
+            let bsix_crc = bsix_meta.checksum.crc32c
+            let bsio_res: Result<Option<IndexShardMeta>, IndexError> = try {
+                bsio.finish_paired(write_empty_marker, bsix_len, bsix_crc, sync_each_file)?
+            }
+            match move bsio_res {
+                .Ok(bsio_meta_opt) => (.Some(move bsix_meta), move bsio_meta_opt),
+                .Err(err) => fail err,
+            }
+        },
+    }
+}
+
+priv fn merge_owner_runs_into_paired(
+    in_paths: [str],
+    dir: str,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let readers = init_owner_run_readers(in_paths)?
+    let heap: Vec<u64> = Vec.with_capacity(readers.len())
+    for i in 0u64..readers.len() {
+        if readers[i].has_cur {
+            heap.push(i)
+            owner_heap_sift_up(mut heap, readers.view_of(), heap.len() - 1u64)
+        }
+    }
+
+    let pw = PairedMintWriters.create(dir, shard_id, generation, slot, 0u32)?
+    let has_pending: bool = false
+    let pend_mint: codec.Key = codec.Key.zero()
+    let pend_amt: u64 = 0u64
+    let pend_p8: u64 = 0u64
+    let pend_ow: codec.Key = codec.Key.zero()
+    let pend_cnt: u32 = 0u32
+
+    let merge_err: Option<IndexError> = try {
+        while !heap.is_empty() {
+            let idx: u64 = heap[0]
+            let rm = readers[idx].cur_mint
+            let ramt = readers[idx].cur_amount
+            let rp8 = readers[idx].cur_prefix8
+            let row = readers[idx].cur_owner
+            let rcnt = readers[idx].cur_count
+
+            owner_run_reader_advance(mut readers[idx])?
+            if readers[idx].has_cur {
+                owner_heap_sift_down(mut heap, readers.view_of(), 0u64)
+            } else {
+                let last: u64 = heap.len() - 1u64
+                heap[0] = heap[last]
+                let _ = heap.pop() ?? 0u64
+                if !heap.is_empty() {
+                    owner_heap_sift_down(mut heap, readers.view_of(), 0u64)
+                }
+            }
+
+            if has_pending && pend_mint == rm && pend_amt == ramt && pend_p8 == rp8 && pend_ow == row {
+                pend_cnt = clamp_u32_add(pend_cnt, rcnt)
+            } else {
+                if has_pending {
+                    pw.push(pend_mint, pend_amt, pend_p8, pend_ow, pend_cnt)?
+                }
+                has_pending = true
+                pend_mint = rm
+                pend_amt = ramt
+                pend_p8 = rp8
+                pend_ow = row
+                pend_cnt = rcnt
+            }
+        }
+        if has_pending {
+            pw.push(pend_mint, pend_amt, pend_p8, pend_ow, pend_cnt)?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        pw.abort()
+        fail err
+    }
+    let (bsix_meta, _bsio_meta) = pw.finish(false, sync_each_file)?
+    bsix_meta
+}
+
+/// Builds BOTH `idx_f3_s<shard:02>_g<gen:06>.bsix` AND companion `idx_f3o_s<shard:02>_g<gen:06>.bsio`
+/// in a single external-sort pass from an 80-byte raw or LZ4-framed mint-owner spill file.
+pub fn build_mint_owner_shard_from_spill(
+    dir: str,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_mint_owner_shard_from_spill_core(
+        dir, shard_id, generation, slot, spill_path, tmp_dir, SPILL_DEFAULT_RUN_CAP_BYTES, true,
+    )?
+}
+
+pub fn build_mint_owner_shard_from_spill_bulk(
+    dir: str,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_mint_owner_shard_from_spill_core(
+        dir, shard_id, generation, slot, spill_path, tmp_dir, run_cap_bytes, false,
+    )?
+}
+
+pub fn build_mint_owner_shard_from_spill_with_run_cap(
+    dir: str,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    build_mint_owner_shard_from_spill_core(
+        dir, shard_id, generation, slot, spill_path, tmp_dir, run_cap_bytes, true,
+    )?
+}
+
+priv fn build_mint_owner_shard_from_spill_core(
+    dir: str,
+    shard_id: u64,
+    generation: u64,
+    slot: u64,
+    spill_path: str,
+    tmp_dir: str,
+    run_cap_bytes: u64,
+    sync_each_file: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    if shard_id >= INDEX_SHARDS {
+        fail IndexError.Io { msg: "build_mint_owner_shard_from_spill: invalid shard ${shard_id}" }
+    }
+    if spill_path.len() == 0u64 {
+        return .None
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(spill_path)?
+    } catch {
+        e => fail io_to_index_err("build_mint_owner_shard_from_spill exists", e),
+    }
+    if !exists {
+        return .None
+    }
+
+    let spill_fd: std.os.Fd = try {
+        std.sys.Fs.open(spill_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_index_err("build_mint_owner_shard_from_spill open", e),
+    }
+    defer std.sys.Fs.close_quiet(move spill_fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(spill_fd)?
+    } catch {
+        e => fail io_to_index_err("build_mint_owner_shard_from_spill stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail IndexError.Io { msg: "build_mint_owner_shard_from_spill: spill is not a regular file (${spill_path})" }
+    }
+    let spill_len: u64 = st.len
+    if spill_len == 0u64 {
+        return .None
+    }
+
+    let spill_reader = SpillByteReader.init(spill_fd, spill_len, SPILL_MINT_OWNER_RECORD_BYTES)?
+    let raw_len: u64 = spill_reader.raw_len
+    if raw_len == 0u64 {
+        return .None
+    }
+    let effective_cap: u64 = if run_cap_bytes < SPILL_MINT_OWNER_RECORD_BYTES {
+        SPILL_MINT_OWNER_RECORD_BYTES
+    } else {
+        run_cap_bytes
+    }
+    let max_recs_per_run: u64 = effective_cap / SPILL_MINT_OWNER_RECORD_BYTES
+
+    // Fast 1-pass in-RAM path when spill fits inside `effective_cap`.
+    if raw_len <= effective_cap {
+        let total_recs: u64 = raw_len / SPILL_MINT_OWNER_RECORD_BYTES
+        let pw = PairedMintWriters.create(dir, shard_id, generation, slot, 0u32)?
+        let fast_err: Option<IndexError> = try {
+            let recs: Vec<MintOwnerSpillRec> = Vec.with_capacity(total_recs)
+            read_mint_owner_spill_chunk(spill_fd, shard_id, mut spill_reader, total_recs, mut recs)?
+            if spill_reader.raw_consumed != raw_len {
+                fail IndexError.Io { msg: "framed mint owner spill truncated: consumed ${spill_reader.raw_consumed} of ${raw_len}" }
+            }
+            recs.sort_unstable_by { a, b => compare_mint_owner_spill_rec(a, b) }
+            let i: u64 = 0u64
+            let n: u64 = recs.len()
+            while i < n {
+                let m = recs[i].mint
+                let amt = recs[i].amount
+                let p8 = recs[i].prefix8
+                let ow = recs[i].owner
+                let cnt: u32 = 1u32
+                while i + 1u64 < n
+                    && recs[i + 1u64].mint == m
+                    && recs[i + 1u64].amount == amt
+                    && recs[i + 1u64].prefix8 == p8
+                    && recs[i + 1u64].owner == ow
+                {
+                    cnt = clamp_u32_add(cnt, 1u32)
+                    i += 1u64
+                }
+                pw.push(m, amt, p8, ow, cnt)?
+                i += 1u64
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if fast_err is .Some(err) {
+            pw.abort()
+            fail err
+        }
+        let (bsix_meta, _bsio_meta) = pw.finish(false, sync_each_file)?
+        return bsix_meta
+    }
+
+    // External multi-run sort + k-way streaming merge!
+    let work_tmp: str = if tmp_dir.len() > 0u64 { tmp_dir } else { dir }
+    ensure_dir_exists(work_tmp, "build_mint_owner_shard_from_spill tmp_dir")?
+
+    let run_paths: Vec<str> = Vec.new<str>()
+    let run_seq: u64 = 0u64
+    let split_err: Option<IndexError> = try {
+        let recs: Vec<MintOwnerSpillRec> = Vec.with_capacity(max_recs_per_run)
+        while spill_reader.raw_consumed < raw_len {
+            read_mint_owner_spill_chunk(spill_fd, shard_id, mut spill_reader, max_recs_per_run, mut recs)?
+            if recs.is_empty() { break }
+            recs.sort_unstable_by { a, b => compare_mint_owner_spill_rec(a, b) }
+            let rname: str = "bsio_run_s${format_u64_padded(shard_id, 2u64)}_g${format_u64_padded(generation, 6u64)}_r${format_u64_padded(run_seq, 6u64)}.tmp"
+            let rpath: str = std.path.join(work_tmp, rname)
+            write_sorted_mint_owner_run_file(rpath, recs.view_of())?
+            run_paths.push(move rpath)
+            run_seq += 1u64
+        }
+        if spill_reader.raw_consumed != raw_len {
+            fail IndexError.Io { msg: "framed mint owner spill truncated during external split" }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if split_err is .Some(err) {
+        remove_paths_quiet(run_paths.view_of())
+        fail err
+    }
+
+    while run_paths.len() > MAX_MERGE_FANIN {
+        let next_runs: Vec<str> = Vec.new<str>()
+        let rpos: u64 = 0u64
+        let pass_err: Option<IndexError> = try {
+            while rpos < run_paths.len() {
+                let rend: u64 = if rpos + MAX_MERGE_FANIN < run_paths.len() { rpos + MAX_MERGE_FANIN } else { run_paths.len() }
+                let batch_paths = run_paths.slice(rpos, rend)
+                let out_name: str = "bsio_run_s${format_u64_padded(shard_id, 2u64)}_g${format_u64_padded(generation, 6u64)}_r${format_u64_padded(run_seq, 6u64)}.tmp"
+                let out_path: str = std.path.join(work_tmp, out_name)
+                merge_owner_runs_to_run_file(batch_paths.view_of(), out_path)?
+                remove_paths_quiet(batch_paths.view_of())
+                next_runs.push(move out_path)
+                run_seq += 1u64
+                rpos = rend
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if pass_err is .Some(err) {
+            remove_paths_quiet(run_paths.view_of())
+            remove_paths_quiet(next_runs.view_of())
+            fail err
+        }
+        run_paths = move next_runs
+    }
+
+    let final_res: Option<IndexShardMeta> = try {
+        merge_owner_runs_into_paired(run_paths.view_of(), dir, shard_id, generation, slot, sync_each_file)?
+    } catch {
+        e => {
+            remove_paths_quiet(run_paths.view_of())
+            fail e
+        },
+    }
+    remove_paths_quiet(run_paths.view_of())
+    final_res
+}
+
+// ============================================================================
+// Paired Mint Shard Compaction (Fast Path + Legacy Backfill Upgrade Path)
+// ============================================================================
+
+/// Fast zero-account-read compaction for an already owner-complete mint shard (or fresh empty shard):
+/// stream-merges `old_bsio` + `delta_owner_rows`, writing BOTH `gen+1 .bsix` AND `gen+1 .bsio`.
+pub fn compact_mint_owner_shard_stream(
+    dir: str,
+    shard_id: u64,
+    next_gen: u64,
+    slot: u64,
+    watermark_seq: u32,
+    old_bsio_opt: Option<IndexShardMeta>,
+    delta_owner_rows: [(codec.Key, u64, u64, codec.Key, i64)],
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    let pw = PairedMintWriters.create(dir, shard_id, next_gen, slot, watermark_seq)?
+    let merge_err: Option<IndexError> = try {
+        let di: u64 = 0u64
+        let dn: u64 = delta_owner_rows.len()
+
+        if old_bsio_opt is .Some(old_meta) {
+            if !old_meta.pages.is_empty() {
+                let old_path: str = std.path.join(dir, old_meta.file_name)
+                let old_fd: std.os.Fd = try {
+                    std.sys.Fs.open(old_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("compact_mint_owner open old bsio", e),
+                }
+                defer std.sys.Fs.close_quiet(move old_fd)
+
+                let page_entries: Vec<(codec.Key, u64, u64, codec.Key, u32)> = Vec.with_capacity(512u64)
+                let pi: u64 = 0u64
+                while pi < old_meta.pages.len() {
+                    let pe: IndexPageEntry = old_meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(old_fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("compact_mint_owner pread old bsio page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_mint_owner_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    let ei: u64 = 0u64
+                    while ei < page_entries.len() {
+                        let om = page_entries[ei].0
+                        let oamt = page_entries[ei].1
+                        let op8 = page_entries[ei].2
+                        let oow = page_entries[ei].3
+                        let ocnt = page_entries[ei].4
+
+                        while di < dn {
+                            let dm = delta_owner_rows[di].0
+                            let damt = delta_owner_rows[di].1
+                            let dp8 = delta_owner_rows[di].2
+                            let dow = delta_owner_rows[di].3
+                            let dval = delta_owner_rows[di].4
+                            let cmp = compare_mint_owner_delta_row((dm, damt, dp8, dow, 0i64), (om, oamt, op8, oow, 0i64))
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    pw.push(dm, damt, dp8, dow, clamp_i64_to_u32(dval))?
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn
+                            && delta_owner_rows[di].0 == om
+                            && delta_owner_rows[di].1 == oamt
+                            && delta_owner_rows[di].2 == op8
+                            && delta_owner_rows[di].3 == oow
+                        {
+                            net = sat_add_i64(net, delta_owner_rows[di].4)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            pw.push(om, oamt, op8, oow, clamp_i64_to_u32(net))?
+                        }
+                        ei += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+
+        while di < dn {
+            let dm = delta_owner_rows[di].0
+            let damt = delta_owner_rows[di].1
+            let dp8 = delta_owner_rows[di].2
+            let dow = delta_owner_rows[di].3
+            let dval = delta_owner_rows[di].4
+            if dval > 0i64 {
+                pw.push(dm, damt, dp8, dow, clamp_i64_to_u32(dval))?
+            }
+            di += 1u64
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        pw.abort()
+        fail err
+    }
+    let (bsix_meta, _bsio_meta) = pw.finish(watermark_seq > 0u32, true)?
+    bsix_meta
+}
+
+priv fn flush_backfill_batch(
+    mut pending: Vec<(codec.Key, u64, u64, u32)>,
+    acct_view: accounts.AccountSnapshotView,
+    mut bsix_writer: BsixV2StreamWriter,
+    mut bsio_writer: BsioStreamWriter,
+    mut backfill_ok: bool,
+) needs { std.sys.Fs } fails { IndexError } {
+    if pending.is_empty() {
+        return
+    }
+    let by_p8: Map<u64, Vec<codec.TokenAccountMeta>> = Map.new()
+    if backfill_ok {
+        let p8s: Vec<u64> = Vec.with_capacity(pending.len())
+        for row in pending {
+            p8s.push(row.2)
+        }
+        sort_and_dedup_u64_in_place(mut p8s)
+        let fetched: Vec<(codec.Key, codec.StoredAccount)> = try {
+            accounts.AccountSnapshotView.get_many_by_prefix8(acct_view, p8s.view_of())?
+        } catch {
+            _ => {
+                backfill_ok = false
+                []
+            },
+        }
+        if backfill_ok {
+            for pair in move fetched {
+                if pair.1.lamports > 0u64 {
+                    if codec.parse_token_account_meta(pair.1.owner, pair.1.data.view_of()) is .Some(meta) {
+                        by_p8.push_entry(key_prefix8(pair.0), meta)
+                    }
+                }
+            }
+        }
+    }
+
+    for row in pending {
+        let m = row.0
+        let amt = row.1
+        let p8 = row.2
+        let cnt = row.3
+        bsix_writer.push_mint_entry(m, amt, p8, cnt)?
+        if backfill_ok {
+            let owners: Vec<(codec.Key, u32)> = []
+            let matched_sum: u64 = 0u64
+            if by_p8.get_view(p8) is .Some(metas) {
+                for meta in metas.view_of() {
+                    if meta.mint == m && meta.amount == amt {
+                        matched_sum += 1u64
+                        let found_idx: Option<u64> = .None
+                        for oi in 0u64..owners.len() {
+                            if owners[oi].0 == meta.owner {
+                                found_idx = .Some(oi)
+                                break
+                            }
+                        }
+                        match found_idx {
+                            .Some(oi) => {
+                                owners[oi] = (owners[oi].0, clamp_u32_add(owners[oi].1, 1u32))
+                            },
+                            .None => {
+                                owners.push((meta.owner, 1u32))
+                            },
+                        }
+                    }
+                }
+            }
+            if matched_sum == cnt.to_u64() {
+                if owners.len() > 1u64 {
+                    owners.sort_by { a, b => compare_keys(a.0, b.0) }
+                }
+                for pair in owners {
+                    bsio_writer.push_entry(m, amt, p8, pair.0, pair.1)?
+                }
+            } else {
+                // Never store a guess if live account count does not match exact net count.
+                backfill_ok = false
+            }
+        }
+    }
+    pending.clear()
+}
+
+/// Upgrade compaction for a legacy `.bsix` mint shard (or owner-incomplete shard):
+/// stream-merges `old_bsix + delta_mint_rows` and resolves exact owners from `acct_view`
+/// (verified at `acct_view.slot == slot` with exact per-entry cardinality check).
+/// Always writes `gen+1 .bsix`; writes `gen+1 .bsio` iff 100% of entries verified cleanly!
+pub fn compact_mint_shard_backfill_stream(
+    dir: str,
+    shard_id: u64,
+    next_gen: u64,
+    slot: u64,
+    watermark_seq: u32,
+    old_meta_opt: Option<IndexShardMeta>,
+    delta_rows: [(codec.Key, u64, u64, i64)],
+    acct_view: accounts.AccountSnapshotView,
+    has_bsix_deltas: bool,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    if acct_view.slot != slot {
+        if !has_bsix_deltas {
+            fail IndexError.Io { msg: "mint owner backfill skipped: account view slot mismatch" }
+        }
+        return compact_mint_shard_stream(dir, shard_id, next_gen, slot, watermark_seq, old_meta_opt, delta_rows)?
+    }
+    let bsix_writer = BsixV2StreamWriter.create(dir, INDEX_FAMILY_MINT, shard_id, next_gen, slot, watermark_seq)?
+    let bsio_writer: BsioStreamWriter = try {
+        BsioStreamWriter.create(dir, shard_id, next_gen, slot, watermark_seq)?
+    } catch {
+        e => {
+            bsix_writer.abort()
+            fail e
+        },
+    }
+
+    let backfill_ok: bool = true
+    let pending: Vec<(codec.Key, u64, u64, u32)> = Vec.with_capacity(BACKFILL_BATCH_SIZE)
+
+    let merge_err: Option<IndexError> = try {
+        let di: u64 = 0u64
+        let dn: u64 = delta_rows.len()
+
+        if old_meta_opt is .Some(old_meta) {
+            if !old_meta.pages.is_empty() {
+                let old_path: str = std.path.join(dir, old_meta.file_name)
+                let old_fd: std.os.Fd = try {
+                    std.sys.Fs.open(old_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                } catch {
+                    e => fail io_to_index_err("backfill open old mint shard", e),
+                }
+                defer std.sys.Fs.close_quiet(move old_fd)
+
+                let page_entries: Vec<(codec.Key, u64, u64, u32)> = Vec.with_capacity(1_000u64)
+                let pi: u64 = 0u64
+                while pi < old_meta.pages.len() {
+                    let pe: IndexPageEntry = old_meta.pages[pi]
+                    let raw_page: Vec<u8> = try {
+                        std.sys.Fs.read_exact_at(old_fd, pe.offset, pe.stored_len.to_u64())?
+                    } catch {
+                        e => fail io_to_index_err("backfill pread old mint page", e),
+                    }
+                    let (rc, dec) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+                    page_entries.clear()
+                    decode_all_mint_entries_from_page(rc, dec.view_of(), mut page_entries)?
+
+                    let ei: u64 = 0u64
+                    while ei < page_entries.len() {
+                        let om = page_entries[ei].0
+                        let oamt = page_entries[ei].1
+                        let op8 = page_entries[ei].2
+                        let ocnt = page_entries[ei].3
+
+                        while di < dn {
+                            let dm = delta_rows[di].0
+                            let damt = delta_rows[di].1
+                            let dp8 = delta_rows[di].2
+                            let dval = delta_rows[di].3
+                            let cmp = compare_mint_delta_row((dm, damt, dp8, 0i64), (om, oamt, op8, 0i64))
+                            if cmp is std.Ordering.Less {
+                                if dval > 0i64 {
+                                    pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
+                                    if pending.len() >= BACKFILL_BATCH_SIZE {
+                                        flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                                    }
+                                }
+                                di += 1u64
+                            } else {
+                                break
+                            }
+                        }
+
+                        let net: i64 = ocnt.to_i64()
+                        if di < dn && delta_rows[di].0 == om && delta_rows[di].1 == oamt && delta_rows[di].2 == op8 {
+                            net = sat_add_i64(net, delta_rows[di].3)
+                            di += 1u64
+                        }
+                        if net > 0i64 {
+                            pending.push((om, oamt, op8, clamp_i64_to_u32(net)))
+                            if pending.len() >= BACKFILL_BATCH_SIZE {
+                                flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                            }
+                        }
+                        ei += 1u64
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+
+        while di < dn {
+            let dm = delta_rows[di].0
+            let damt = delta_rows[di].1
+            let dp8 = delta_rows[di].2
+            let dval = delta_rows[di].3
+            if dval > 0i64 {
+                pending.push((dm, damt, dp8, clamp_i64_to_u32(dval)))
+                if pending.len() >= BACKFILL_BATCH_SIZE {
+                    flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+                }
+            }
+            di += 1u64
+        }
+        if !pending.is_empty() {
+            flush_backfill_batch(mut pending, acct_view, mut bsix_writer, mut bsio_writer, mut backfill_ok)?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if merge_err is .Some(err) {
+        bsix_writer.abort()
+        bsio_writer.abort()
+        fail err
+    }
+
+    if !backfill_ok && !has_bsix_deltas {
+        bsix_writer.abort()
+        bsio_writer.abort()
+        fail IndexError.Io { msg: "mint owner backfill aborted: incomplete owner verification" }
+    }
+
+    let bsix_res: Result<Option<IndexShardMeta>, IndexError> = try {
+        bsix_writer.finish(watermark_seq > 0u32)?
+    }
+    match move bsix_res {
+        .Err(err) => {
+            bsio_writer.abort()
+            fail err
+        },
+        .Ok(.None) => {
+            bsio_writer.abort()
+            .None
+        },
+        .Ok(.Some(bsix_meta)) => {
+            if backfill_ok {
+                let _ = try {
+                    bsio_writer.finish_paired(watermark_seq > 0u32, bsix_meta.file_len, bsix_meta.checksum.crc32c, true)?
+                }
+            } else {
+                bsio_writer.abort()
+            }
+            .Some(move bsix_meta)
+        },
+    }
+}
+
+// ============================================================================
+// Streaming Page Cursor Over Owner-Enriched Mint Shards (`MintOwnerStreamCursor`)
+// ============================================================================
+
+pub linear struct MintOwnerStreamCursor {
+    priv fd: Option<std.os.Fd>
+    priv target_mint: codec.Key
+    priv next_page_idx: u64
+    priv end_page_idx: u64
+    priv disk_exhausted: bool
+    pub pages_read: u64
+    priv cur_page_entries: Vec<MintOwnerEntry>
+    priv cur_page_pos: u64
+    priv mem_entries: Vec<MintOwnerEntry>
+    priv mem_pos: u64
+    priv delta_entries: Vec<(MintOwnerKey, i64)>
+    priv delta_pos: u64
+    priv ov_entries: Vec<MintOwnerEntry>
+    priv ov_pos: u64
+}
+
+pub fn MintOwnerStreamCursor.open(
+    dir: str,
+    shard_file_name: str,
+    shard_pages: [IndexPageEntry],
+    mem_base: [MintOwnerBucket],
+    delta_table: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    target_mint: codec.Key,
+) -> MintOwnerStreamCursor needs { std.sys.Fs } fails { IndexError } {
+    let start_page: u64 = 0u64
+    let end_page: u64 = 0u64
+    let disk_exhausted: bool = true
+    let mem_entries: Vec<MintOwnerEntry> = []
+
+    let fd_opt: Option<std.os.Fd> = if shard_file_name.len() > 0u64 {
+        let (sp, ep) = find_bsix_page_range(shard_pages, target_mint, 0u64)
+        if sp < ep {
+            let path: str = std.path.join(dir, shard_file_name)
+            let opened: std.os.Fd = try {
+                std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+            } catch {
+                e => fail io_to_index_err("MintOwnerStreamCursor open bsio shard", e),
+            }
+            start_page = sp
+            end_page = ep
+            disk_exhausted = false
+            .Some(move opened)
+        } else {
+            .None
+        }
+    } else {
+        if !mem_base.is_empty() {
+            if find_mint_owner_bucket(mem_base, target_mint) is .Some(bi) {
+                mem_entries = mem_base[bi].entries.view_of().to_vec()
+            }
+        }
+        .None
+    }
+
+    let delta_entries: Vec<(MintOwnerKey, i64)> = []
+    if delta_table.get_view(target_mint) is .Some(dv) {
+        dv.for_each { mk, d =>
+            if d != 0i64 {
+                delta_entries.push((mk, d))
+            }
+        }
+        if delta_entries.len() > 1u64 {
+            delta_entries.sort_by { a, b => compare_mint_owner_key(a.0, b.0) }
+        }
+    }
+
+    let ov_entries: Vec<MintOwnerEntry> = []
+    if overlay is .Some(ov) {
+        if ov.mint_owners.get_view(target_mint) is .Some(oe) {
+            let raw_ov: Vec<MintOwnerEntry> = Vec.with_capacity(oe.len())
+            for e in oe.view_of() {
+                raw_ov.push(e)
+            }
+            if raw_ov.len() > 1u64 {
+                raw_ov.sort_by { a, b => compare_mint_owner_entry(a, b) }
+            }
+            for e in raw_ov {
+                let ec: u32 = if e.count == 0u32 { 1u32 } else { e.count }
+                if !ov_entries.is_empty() {
+                    let last_i = ov_entries.len() - 1u64
+                    let last = ov_entries[last_i]
+                    if last.amount == e.amount && last.prefix8 == e.prefix8 && last.owner == e.owner {
+                        ov_entries[last_i] = MintOwnerEntry {
+                            amount: last.amount,
+                            prefix8: last.prefix8,
+                            owner: last.owner,
+                            count: clamp_u32_add(last.count, ec),
+                        }
+                        continue
+                    }
+                }
+                ov_entries.push(MintOwnerEntry { amount: e.amount, prefix8: e.prefix8, owner: e.owner, count: ec })
+            }
+        }
+    }
+
+    MintOwnerStreamCursor {
+        fd: move fd_opt,
+        target_mint,
+        next_page_idx: start_page,
+        end_page_idx: end_page,
+        disk_exhausted,
+        pages_read: 0u64,
+        cur_page_entries: [],
+        cur_page_pos: 0u64,
+        mem_entries: move mem_entries,
+        mem_pos: 0u64,
+        delta_entries: move delta_entries,
+        delta_pos: 0u64,
+        ov_entries: move ov_entries,
+        ov_pos: 0u64,
+    }
+}
+
+pub fn MintOwnerStreamCursor.close(move cur: MintOwnerStreamCursor) needs { std.sys.Fs } {
+    let MintOwnerStreamCursor { fd, .. } = move cur
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => {},
+    }
+}
+
+priv fn mint_owner_cursor_ensure_base(
+    mut cur: MintOwnerStreamCursor,
+    pages: [IndexPageEntry],
+) -> Option<MintOwnerEntry> needs { std.sys.Fs } fails { IndexError } {
+    if cur.mem_pos < cur.mem_entries.len() {
+        return .Some(cur.mem_entries[cur.mem_pos])
+    }
+    if cur.cur_page_pos < cur.cur_page_entries.len() {
+        return .Some(cur.cur_page_entries[cur.cur_page_pos])
+    }
+    while !cur.disk_exhausted && cur.next_page_idx < cur.end_page_idx {
+        let pe: IndexPageEntry = pages[cur.next_page_idx]
+        cur.next_page_idx += 1u64
+        cur.pages_read += 1u64
+        let raw_page: Vec<u8> = match cur.fd {
+            .Some(f) => try {
+                std.sys.Fs.read_exact_at(f, pe.offset, pe.stored_len.to_u64())?
+            } catch {
+                e => fail io_to_index_err("MintOwnerStreamCursor pread bsio page", e),
+            },
+            .None => {
+                cur.disk_exhausted = true
+                return .None
+            },
+        }
+        let (row_count, decoded) = decode_bsix_v2_page_bytes(raw_page.view_of())?
+        cur.cur_page_entries.clear()
+        cur.cur_page_pos = 0u64
+        let passed: bool = extract_mint_owner_entries_from_page(
+            row_count,
+            decoded.view_of(),
+            cur.target_mint,
+            mut cur.cur_page_entries,
+        )?
+        if passed {
+            cur.disk_exhausted = true
+        }
+        if !cur.cur_page_entries.is_empty() {
+            return .Some(cur.cur_page_entries[0])
+        }
+    }
+    .None
+}
+
+priv fn mint_owner_cursor_consume_base(mut cur: MintOwnerStreamCursor) {
+    if cur.mem_pos < cur.mem_entries.len() {
+        cur.mem_pos += 1u64
+    } else if cur.cur_page_pos < cur.cur_page_entries.len() {
+        cur.cur_page_pos += 1u64
+    }
+}
+
+pub fn mint_owner_cursor_next_batch(
+    mut cur: MintOwnerStreamCursor,
+    pages: [IndexPageEntry],
+    max_items: u64,
+    mut out: Vec<StreamMintItem>,
+) needs { std.sys.Fs } fails { IndexError } {
+    out.clear()
+    while out.len() < max_items {
+        let base_opt: Option<MintOwnerEntry> = mint_owner_cursor_ensure_base(mut cur, pages)?
+        let has_delta: bool = cur.delta_pos < cur.delta_entries.len()
+        let has_ov: bool = cur.ov_pos < cur.ov_entries.len()
+        if base_opt.is_none() && !has_delta && !has_ov {
+            break
+        }
+
+        let has_min: bool = false
+        let min_mk = MintOwnerKey { amount: 0u64, prefix8: 0u64, owner: codec.Key.zero() }
+        if base_opt is .Some(be) {
+            min_mk = MintOwnerKey { amount: be.amount, prefix8: be.prefix8, owner: be.owner }
+            has_min = true
+        }
+        if has_delta {
+            let dmk: MintOwnerKey = cur.delta_entries[cur.delta_pos].0
+            if !has_min || (compare_mint_owner_key(dmk, min_mk) is std.Ordering.Less) {
+                min_mk = dmk
+                has_min = true
+            }
+        }
+        if has_ov {
+            let oe: MintOwnerEntry = cur.ov_entries[cur.ov_pos]
+            let omk = MintOwnerKey { amount: oe.amount, prefix8: oe.prefix8, owner: oe.owner }
+            if !has_min || (compare_mint_owner_key(omk, min_mk) is std.Ordering.Less) {
+                min_mk = omk
+            }
+        }
+
+        let base_cnt: i64 = 0i64
+        if base_opt is .Some(be) {
+            if be.amount == min_mk.amount && be.prefix8 == min_mk.prefix8 && be.owner == min_mk.owner {
+                base_cnt = be.count.to_i64()
+                mint_owner_cursor_consume_base(mut cur)
+            }
+        }
+        let delta_val: i64 = 0i64
+        if has_delta && cur.delta_entries[cur.delta_pos].0 == min_mk {
+            delta_val = cur.delta_entries[cur.delta_pos].1
+            cur.delta_pos += 1u64
+        }
+        let in_ov: bool = false
+        let ov_cnt: u32 = 0u32
+        if has_ov
+            && cur.ov_entries[cur.ov_pos].amount == min_mk.amount
+            && cur.ov_entries[cur.ov_pos].prefix8 == min_mk.prefix8
+            && cur.ov_entries[cur.ov_pos].owner == min_mk.owner
+        {
+            in_ov = true
+            ov_cnt = cur.ov_entries[cur.ov_pos].count
+            cur.ov_pos += 1u64
+        }
+
+        let bd_net: i64 = sat_add_i64(base_cnt, delta_val)
+        let from_bd: bool = bd_net > 0i64
+        if from_bd || in_ov {
+            let ov_eff: u32 = if ov_cnt > 0u32 { ov_cnt } else { 1u32 }
+            let eff_cnt: u32 = if from_bd && in_ov {
+                clamp_u32_add(clamp_i64_to_u32(bd_net), ov_eff)
+            } else if from_bd {
+                clamp_i64_to_u32(bd_net)
+            } else {
+                ov_eff
+            }
+            out.push(StreamMintItem {
+                amount: min_mk.amount,
+                prefix8: min_mk.prefix8,
+                owner: .Some(min_mk.owner),
+                count: eff_cnt,
+                from_base_delta: from_bd,
+                from_overlay: in_ov,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Mint-Index Filter Pre-Filtering (Mint [0..32], Owner [32..64], Amount [64..72])
+// ============================================================================
+
+/// Returns `false` if a `StreamMintItem` provably CANNOT satisfy `filters` based solely on
+/// the token account's indexed `mint` (`0..32`), `owner` (`32..64`, when present), and
+/// `amount` (`64..72`, little-endian u64) — eliminating disk reads for non-matching accounts!
+pub fn mint_item_may_match_filters(
+    mint: codec.Key,
+    it: StreamMintItem,
+    filters: [AccountFilter],
+) -> bool {
+    let amt_bytes: [u8; 8] = [
+        (it.amount & 0xffu64).to_u8(),
+        ((it.amount >> 8u64) & 0xffu64).to_u8(),
+        ((it.amount >> 16u64) & 0xffu64).to_u8(),
+        ((it.amount >> 24u64) & 0xffu64).to_u8(),
+        ((it.amount >> 32u64) & 0xffu64).to_u8(),
+        ((it.amount >> 40u64) & 0xffu64).to_u8(),
+        ((it.amount >> 48u64) & 0xffu64).to_u8(),
+        ((it.amount >> 56u64) & 0xffu64).to_u8(),
+    ]
+    for f in filters {
+        if f is AccountFilter.Memcmp { offset, bytes } {
+            let blen = bytes.len()
+            if blen == 0u64 { continue }
+            if offset > std.u64.MAX - blen { return false }
+            let end = offset + blen
+
+            // Overlap with [0..32): mint
+            let m_lo = if offset > 0u64 { offset } else { 0u64 }
+            let m_hi = if end < 32u64 { end } else { 32u64 }
+            let pos = m_lo
+            while pos < m_hi {
+                if bytes[pos - offset] != mint.bytes[pos] {
+                    return false
+                }
+                pos += 1u64
+            }
+
+            // Overlap with [32..64): owner (when present in index!)
+            if it.owner is .Some(owner) {
+                let o_lo = if offset > 32u64 { offset } else { 32u64 }
+                let o_hi = if end < 64u64 { end } else { 64u64 }
+                let opos = o_lo
+                while opos < o_hi {
+                    if bytes[opos - offset] != owner.bytes[opos - 32u64] {
+                        return false
+                    }
+                    opos += 1u64
+                }
+            }
+
+            // Overlap with [64..72): amount (u64 LE)
+            let a_lo = if offset > 64u64 { offset } else { 64u64 }
+            let a_hi = if end < 72u64 { end } else { 72u64 }
+            let apos = a_lo
+            while apos < a_hi {
+                if bytes[apos - offset] != amt_bytes[apos - 64u64] {
+                    return false
+                }
+                apos += 1u64
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Fast Exact `getTokenLargestAccounts` Executor (`(amount DESC, pubkey DESC)`)
+// ============================================================================
+
+priv fn u64_min_heap_sift_up(mut heap: Vec<u64>, start_idx: u64) {
+    let idx: u64 = start_idx
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if heap[idx] < heap[parent] {
+            let tmp = heap[parent]
+            heap[parent] = heap[idx]
+            heap[idx] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn u64_min_heap_sift_down(mut heap: Vec<u64>, start_idx: u64) {
+    let n = heap.len()
+    let idx: u64 = start_idx
+    while true {
+        let left = idx * 2u64 + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let best = left
+        if right < n && heap[right] < heap[left] {
+            best = right
+        }
+        if heap[best] < heap[idx] {
+            let tmp = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn push_top_p8_candidate(
+    it: StreamMintItem,
+    cap: u64,
+    mut heap: Vec<u64>,
+    mut by_p8: Map<u64, Vec<StreamMintItem>>,
+) {
+    if by_p8.contains(it.prefix8) {
+        by_p8.push_entry(it.prefix8, it)
+        return
+    }
+    if heap.len() < cap {
+        heap.push(it.prefix8)
+        u64_min_heap_sift_up(mut heap, heap.len() - 1u64)
+        by_p8.push_entry(it.prefix8, it)
+        return
+    }
+    if it.prefix8 > heap[0] {
+        let evicted = heap[0]
+        let _ = by_p8.remove(evicted)
+        heap[0] = it.prefix8
+        u64_min_heap_sift_down(mut heap, 0u64)
+        by_p8.push_entry(it.prefix8, it)
+    }
+}
+
+/// Streams top-`limit` largest token accounts of `mint` in exact Solana order
+/// `(amount DESC, pubkey DESC)`.
+/// - Uses `MintOwnerStreamCursor` when available (verifying `owner` on `prefix8` collisions).
+/// - Uses tight initial batch sizing to minimize account disk reads.
+/// - When rank `limit` ties with rank `limit + 1`, scans the tied `amount == tie_amount` band
+///   STRAIGHT IN THE MINT INDEX and resolves ONLY the top `need` highest-`prefix8` entries
+///   instead of reading up to 50,000 tied accounts from disk!
+pub fn exec_largest_accounts_by_mint_streaming(
+    dir: str,
+    use_owner_index: bool,
+    bsix_file_name: str,
+    bsix_pages: [IndexPageEntry],
+    bsio_file_name: str,
+    bsio_pages: [IndexPageEntry],
+    base_mint: [MintBucket],
+    base_mint_owners: [MintOwnerBucket],
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    overlay: Option<LayerOverlay>,
+    mint: codec.Key,
+    limit: u64,
+    fetch_p8s: [u64] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError, E } {
+    if limit == 0u64 {
+        return []
+    }
+    if use_owner_index {
+        let cur = MintOwnerStreamCursor.open(
+            dir, bsio_file_name, bsio_pages, base_mint_owners, delta_mint_owners, overlay, mint,
+        )?
+        defer cur.close()
+        return exec_largest_from_next(
+            mint,
+            limit,
+            overlay,
+            { want, mut dst => mint_owner_cursor_next_batch(mut cur, bsio_pages, want, mut dst)? },
+            fetch_p8s,
+        )?
+    }
+    let cur = MintStreamCursor.open(
+        dir, bsix_file_name, bsix_pages, base_mint, delta_mint, overlay, mint,
+    )?
+    defer cur.close()
+    exec_largest_from_next(
+        mint,
+        limit,
+        overlay,
+        { want, mut dst => mint_cursor_next_batch(mut cur, bsix_pages, want, mut dst)? },
+        fetch_p8s,
+    )?
+}
+
+priv fn exec_largest_from_next(
+    mint: codec.Key,
+    limit: u64,
+    overlay: Option<LayerOverlay>,
+    next_batch: (u64, mut Vec<StreamMintItem>) -> () fails E,
+    fetch_p8s: [u64] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> fails { IndexError, E } {
+    let seen_keys: Set<codec.Key> = Set.new()
+    let confirmed: Vec<(codec.Key, u64, codec.StoredAccount)> = []
+    let batch: Vec<StreamMintItem> = Vec.with_capacity(64u64)
+    let leftover: Vec<StreamMintItem> = []
+    let has_unabsorbed_cutoff: bool = false
+    let exhausted: bool = false
+
+    // Phase 1: Collect up to `limit` verified accounts in `amount DESC` order using tight batches.
+    while confirmed.len() < limit {
+        let want: u64 = limit - confirmed.len()
+        // Fetch 1 extra item beyond `want` to immediately detect whether rank `limit` ties!
+        let batch_sz: u64 = if want >= 128u64 {
+            STREAM_PREFIX_BATCH_SIZE
+        } else {
+            want + 4u64
+        }
+        next_batch(batch_sz, mut batch)?
+        if batch.is_empty() {
+            exhausted = true
+            break
+        }
+        let p8s: Vec<u64> = Vec.with_capacity(batch.len())
+        for it in batch {
+            if it.from_base_delta {
+                p8s.push(it.prefix8)
+            }
+        }
+        sort_and_dedup_u64_in_place(mut p8s)
+        let fetched: Vec<(codec.Key, codec.StoredAccount)> = if p8s.is_empty() {
+            []
+        } else {
+            fetch_p8s(p8s.view_of())?
+        }
+        // Absorb up to `limit` and preserve any unconsumed items in `batch` into `leftover`!
+        let before_len = confirmed.len()
+        let _ = absorb_resolved_mint_batch(
+            batch.view_of(),
+            move fetched,
+            overlay,
+            mint,
+            limit,
+            mut seen_keys,
+            mut confirmed,
+        )
+        if confirmed.len() >= limit {
+            let cutoff = confirmed[limit - 1u64].1
+            let absorbed_at_cutoff: u64 = 0u64
+            for ci in before_len..confirmed.len() {
+                if confirmed[ci].1 == cutoff {
+                    absorbed_at_cutoff += 1u64
+                }
+            }
+            let batch_at_cutoff: u64 = 0u64
+            for it in batch {
+                if it.amount == cutoff {
+                    let c: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+                    batch_at_cutoff += c
+                    leftover.push(it)
+                }
+            }
+            if batch_at_cutoff > absorbed_at_cutoff {
+                has_unabsorbed_cutoff = true
+            }
+            break
+        }
+    }
+
+    if confirmed.is_empty() {
+        return confirmed
+    }
+    if confirmed.len() < limit || exhausted {
+        if confirmed.len() > 1u64 {
+            confirmed.sort_by { a, b =>
+                if a.1 > b.1 { std.Ordering.Less }
+                else if a.1 < b.1 { std.Ordering.Greater }
+                else { compare_keys(b.0, a.0) }
+            }
+        }
+        return confirmed
+    }
+
+    let cutoff: u64 = confirmed[limit - 1u64].1
+    // Peek next batch from cursor to see if there are any more entries with `amount == cutoff`!
+    let peek_batch: Vec<StreamMintItem> = Vec.with_capacity(256u64)
+    next_batch(256u64, mut peek_batch)?
+    let has_tie_after: bool = has_unabsorbed_cutoff
+        || (!peek_batch.is_empty() && peek_batch[0].amount == cutoff)
+
+    if !has_tie_after {
+        if confirmed.len() > 1u64 {
+            confirmed.sort_by { a, b =>
+                if a.1 > b.1 { std.Ordering.Less }
+                else if a.1 < b.1 { std.Ordering.Greater }
+                else { compare_keys(b.0, a.0) }
+            }
+        }
+        return confirmed
+    }
+
+    // Phase 2 (Tie band): Keep strictly-above accounts, scan entire `amount == cutoff` band in index,
+    // retain ONLY the top `need + 32` highest `prefix8`s, and resolve ONLY those from AccountStore!
+    let above: Vec<(codec.Key, u64, codec.StoredAccount)> = []
+    let tie_verified: Vec<(codec.Key, u64, codec.StoredAccount)> = []
+    for row in move confirmed {
+        if row.1 > cutoff {
+            above.push(move row)
+        } else if row.1 == cutoff {
+            tie_verified.push(move row)
+        }
+    }
+    let need: u64 = limit - above.len()
+    let ov_extra: u64 = match overlay {
+        .Some(ov) => ov.changed.len(),
+        .None => 0u64,
+    }
+    let keep_cap: u64 = need + 32u64 + ov_extra
+    let min_heap: Vec<u64> = Vec.with_capacity(keep_cap)
+    let top_by_p8: Map<u64, Vec<StreamMintItem>> = Map.with_capacity(keep_cap)
+
+    for it in leftover {
+        if it.amount == cutoff {
+            push_top_p8_candidate(it, keep_cap, mut min_heap, mut top_by_p8)
+        }
+    }
+    let cur_scan = move peek_batch
+    while !cur_scan.is_empty() {
+        let saw_smaller: bool = false
+        for it in cur_scan {
+            if it.amount == cutoff {
+                push_top_p8_candidate(it, keep_cap, mut min_heap, mut top_by_p8)
+            } else if it.amount < cutoff {
+                saw_smaller = true
+                break
+            }
+        }
+        if saw_smaller {
+            break
+        }
+        next_batch(1_024u64, mut cur_scan)?
+    }
+
+    // Resolve ONLY the selected highest-prefix8 tie candidates!
+    let top_p8s: Vec<u64> = Vec.with_capacity(top_by_p8.len())
+    for p8 in top_by_p8.keys_view() {
+        top_p8s.push(p8)
+    }
+    top_p8s.sort_by { a, b =>
+        if a > b { std.Ordering.Less } else if a < b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let top_items: Vec<StreamMintItem> = []
+    let fetch_list: Vec<u64> = []
+    for p8 in top_p8s {
+        if top_by_p8.get_view(p8) is .Some(its) {
+            for it in its.view_of() {
+                top_items.push(it)
+                if it.from_base_delta {
+                    fetch_list.push(p8)
+                }
+            }
+        }
+    }
+    sort_and_dedup_u64_in_place(mut fetch_list)
+    let fetched_tie: Vec<(codec.Key, codec.StoredAccount)> = if fetch_list.is_empty() {
+        []
+    } else {
+        fetch_p8s(fetch_list.view_of())?
+    }
+
+    let tie_seen: Set<codec.Key> = Set.new()
+    for row in tie_verified {
+        let _ = tie_seen.insert(row.0)
+    }
+    let _ = absorb_resolved_mint_batch(
+        top_items.view_of(),
+        move fetched_tie,
+        overlay,
+        mint,
+        0xffff_ffff_ffff_ffffu64,
+        mut tie_seen,
+        mut tie_verified,
+    )
+
+    if tie_verified.len() > 1u64 {
+        tie_verified.sort_by { a, b => compare_keys(b.0, a.0) }
+    }
+    if above.len() > 1u64 {
+        above.sort_by { a, b =>
+            if a.1 > b.1 { std.Ordering.Less }
+            else if a.1 < b.1 { std.Ordering.Greater }
+            else { compare_keys(b.0, a.0) }
+        }
+    }
+    let take_tie = std.num.min(need, tie_verified.len())
+    for i in 0u64..take_tie {
+        above.push((tie_verified[i].0, tie_verified[i].1, clone_account(tie_verified[i].2)))
+    }
+    above
+}

@@ -81,6 +81,16 @@ pub fn HistoryStore.take_late_rows(mut h: HistoryStore, move p: LateRowsPlan, lo
     let .Some(vidx) = find_volume_index(h, numbers.vol_from) else { return 0u64 }
     h.volumes[vidx].lists_len = log_end.0
     h.volumes[vidx].lists_crc = log_end.1
+    if numbers.heads_len > h.volumes[vidx].synced_heads_len { h.volumes[vidx].synced_heads_len = numbers.heads_len }
+    if numbers.names_len > h.volumes[vidx].synced_names_len { h.volumes[vidx].synced_names_len = numbers.names_len }
+    if numbers.bodies_len > h.volumes[vidx].synced_bodies_len { h.volumes[vidx].synced_bodies_len = numbers.bodies_len }
+    if numbers.sigs_len > h.volumes[vidx].synced_sigs_len { h.volumes[vidx].synced_sigs_len = numbers.sigs_len }
+    if log_end.0 > h.volumes[vidx].synced_lists_len { h.volumes[vidx].synced_lists_len = log_end.0 }
+    h.volumes[vidx].vol_desc_dirty = h.volumes[vidx].heads_len > h.volumes[vidx].synced_heads_len
+        || h.volumes[vidx].names_len > h.volumes[vidx].synced_names_len
+        || h.volumes[vidx].bodies_len > h.volumes[vidx].synced_bodies_len
+        || h.volumes[vidx].sigs_len > h.volumes[vidx].synced_sigs_len
+        || h.volumes[vidx].lists_len > h.volumes[vidx].synced_lists_len
     let taken: u64 = 0u64
     for block in move blocks {
         let LateBlockRows { slot_offset, generation, rows } = move block

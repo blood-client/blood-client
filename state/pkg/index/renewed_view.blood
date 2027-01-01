@@ -12,13 +12,15 @@ pub struct IndexViewChange {
     pub version: u64
     pub family: u8
     pub is_whole_list: bool
+    pub is_mint_owner: bool = false
     pub list_key: codec.Key
     pub amount: u64
     pub prefix8: u64
+    pub owner: codec.Key = codec.Key.zero()
 }
 
-/// The entries that `unflushed_ops` names from `from` on have changed.
-priv fn note_index_ops(mut idx: IndexStore, from: u64) {
+/// The entries that `unflushed_ops` and `unflushed_mint_owner_ops` name from `from`/`from_owner` on have changed.
+priv fn note_index_ops(mut idx: IndexStore, from: u64, from_owner: u64) {
     idx.version += 1u64
     for i in from..idx.unflushed_ops.len() {
         let op = idx.unflushed_ops[i]
@@ -26,9 +28,24 @@ priv fn note_index_ops(mut idx: IndexStore, from: u64) {
             version: idx.version,
             family: op.family,
             is_whole_list: false,
+            is_mint_owner: false,
             list_key: op.list_key,
             amount: op.amount,
             prefix8: op.prefix8,
+            owner: codec.Key.zero(),
+        })
+    }
+    for i in from_owner..idx.unflushed_mint_owner_ops.len() {
+        let op = idx.unflushed_mint_owner_ops[i]
+        idx.view_changes.push(IndexViewChange {
+            version: idx.version,
+            family: INDEX_FAMILY_MINT,
+            is_whole_list: false,
+            is_mint_owner: true,
+            list_key: op.mint,
+            amount: op.amount,
+            prefix8: op.prefix8,
+            owner: op.owner,
         })
     }
     forget_old_index_changes(mut idx, INDEX_CHANGES_KEPT)
@@ -50,6 +67,19 @@ priv fn mint_entries_left(table: Map<codec.Key, Map<MintHolderKey, i64>>, lists:
     out
 }
 
+priv fn mint_owner_entries_left(
+    table: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    lists: [codec.Key],
+) -> Vec<(codec.Key, u64, u64, codec.Key)> {
+    let out: Vec<(codec.Key, u64, u64, codec.Key)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) {
+            list.for_each { place, _ => out.push((k, place.amount, place.prefix8, place.owner)) }
+        }
+    }
+    out
+}
+
 /// The directory of the shard is another one now, and `lists` are in it, except for what changed while it was written.
 priv fn note_index_shard_folded(mut idx: IndexStore, family: u8, shard: u64, lists: [codec.Key]) {
     idx.version += 1u64
@@ -60,10 +90,24 @@ priv fn note_index_shard_folded(mut idx: IndexStore, family: u8, shard: u64, lis
             version: idx.version,
             family,
             is_whole_list: true,
+            is_mint_owner: false,
             list_key: lists[i],
             amount: 0u64,
             prefix8: 0u64,
+            owner: codec.Key.zero(),
         })
+        if family == INDEX_FAMILY_MINT {
+            idx.view_changes.push(IndexViewChange {
+                version: idx.version,
+                family: INDEX_FAMILY_MINT,
+                is_whole_list: true,
+                is_mint_owner: true,
+                list_key: lists[i],
+                amount: 0u64,
+                prefix8: 0u64,
+                owner: codec.Key.zero(),
+            })
+        }
     }
     let left: Vec<(codec.Key, u64, u64)> = if family == INDEX_FAMILY_MINT {
         mint_entries_left(idx.delta_mint_holders, lists)
@@ -81,10 +125,27 @@ priv fn note_index_shard_folded(mut idx: IndexStore, family: u8, shard: u64, lis
             version: idx.version,
             family,
             is_whole_list: false,
+            is_mint_owner: false,
             list_key: left[i].0,
             amount: left[i].1,
             prefix8: left[i].2,
+            owner: codec.Key.zero(),
         })
+    }
+    if family == INDEX_FAMILY_MINT {
+        let left_ow = mint_owner_entries_left(idx.delta_mint_owners, lists)
+        for i in 0u64..left_ow.len() {
+            idx.view_changes.push(IndexViewChange {
+                version: idx.version,
+                family: INDEX_FAMILY_MINT,
+                is_whole_list: false,
+                is_mint_owner: true,
+                list_key: left_ow[i].0,
+                amount: left_ow[i].1,
+                prefix8: left_ow[i].2,
+                owner: left_ow[i].3,
+            })
+        }
     }
     forget_old_index_changes(mut idx, INDEX_CHANGES_KEPT)
 }
@@ -161,6 +222,31 @@ priv fn renew_mint_entry(now: Map<codec.Key, Map<MintHolderKey, i64>>, mut then:
     })
 }
 
+/// Makes `then` say about the entry what `now` says.
+priv fn renew_mint_owner_entry(
+    now: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    mut then: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    c: IndexViewChange,
+) {
+    let .Some(list) = now.get_view(c.list_key) else {
+        let _ = then.remove(c.list_key)
+        return
+    }
+    if c.is_whole_list {
+        let _ = then.remove(c.list_key)
+        return
+    }
+    let place = MintOwnerKey { amount: c.amount, prefix8: c.prefix8, owner: c.owner }
+    let value: Option<i64> = list.lookup(place)
+    let at = then.ensure(c.list_key, Map.new())
+    then.with_value_mut(at, { mut inner =>
+        match value {
+            .Some(d) => { inner.insert(place, d) },
+            .None => { let _ = inner.remove(place) },
+        }
+    })
+}
+
 pub fn IndexSnapshotView.version(v: IndexSnapshotView) -> u64 { v.version }
 
 /// Whether everything is still noted that has changed since the view was made. Indexes that stand in memory as a whole note nothing.
@@ -179,6 +265,13 @@ priv fn bring_index_up_to_date(idx: IndexStore, mut v: IndexSnapshotView) -> boo
                     .Some(m) => .Some(clone_index_shard_meta(m)),
                     .None => .None,
                 }
+                if fi == INDEX_FAMILY_MINT.to_u64() {
+                    v.mint_owner_shards[si] = match idx.mint_owner_shards[si] {
+                        .Some(m) => .Some(clone_index_shard_meta(m)),
+                        .None => .None,
+                    }
+                    v.mint_owner_incomplete[si] = idx.mint_owner_incomplete[si]
+                }
             }
         }
     }
@@ -186,7 +279,11 @@ priv fn bring_index_up_to_date(idx: IndexStore, mut v: IndexSnapshotView) -> boo
     for i in first..idx.view_changes.len() {
         let c = idx.view_changes[i]
         if c.family == INDEX_FAMILY_MINT {
-            renew_mint_entry(idx.delta_mint_holders, mut v.delta_mint_holders, c)
+            if c.is_mint_owner {
+                renew_mint_owner_entry(idx.delta_mint_owners, mut v.delta_mint_owners, c)
+            } else {
+                renew_mint_entry(idx.delta_mint_holders, mut v.delta_mint_holders, c)
+            }
         } else if c.family == INDEX_FAMILY_OWNER {
             renew_prefix_entry(idx.delta_owner_tokens, mut v.delta_owner_tokens, c)
         } else if c.family == INDEX_FAMILY_DELEGATE {
@@ -198,6 +295,7 @@ priv fn bring_index_up_to_date(idx: IndexStore, mut v: IndexSnapshotView) -> boo
         }
     }
     if v.delta_mint_holders.len() != idx.delta_mint_holders.len()
+        || v.delta_mint_owners.len() != idx.delta_mint_owners.len()
         || v.delta_owner_tokens.len() != idx.delta_owner_tokens.len()
         || v.delta_delegate_tokens.len() != idx.delta_delegate_tokens.len()
         || v.delta_program_accounts.len() != idx.delta_program_accounts.len()
@@ -241,6 +339,19 @@ priv fn waiting_entries(idx: IndexStore) -> Vec<u64> {
     for i in 0u64..mints.len() {
         counts[INDEX_FAMILY_MINT.to_u64() * INDEX_SHARDS + index_shard_of_key(mints[i])] += holders[i].len()
     }
+    let owner_mints = idx.delta_mint_owners.keys_view()
+    let owner_holders = idx.delta_mint_owners.values_view()
+    for i in 0u64..owner_mints.len() {
+        let m = owner_mints[i]
+        let base_n: u64 = match idx.delta_mint_holders.get_view(m) {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+        let ow_n: u64 = owner_holders[i].len()
+        if ow_n > base_n {
+            counts[INDEX_FAMILY_MINT.to_u64() * INDEX_SHARDS + index_shard_of_key(m)] += ow_n - base_n
+        }
+    }
     counts
 }
 
@@ -251,19 +362,27 @@ priv const PAGES_LIKE_NOTHING: u64 = 4_096u64
 /// all shards together.
 pub fn IndexStore.shard_to_fold(idx: IndexStore) -> (u8, u64, u64, u64) {
     let counts = waiting_entries(idx)
+    let cursor = idx.compact_state.cursor % IDX_TOTAL_SHARDS
     let best = 0u64
     let best_worth = 0u64
+    let has_best = false
     let all = 0u64
     for i in 0u64..counts.len() {
         all += counts[i]
-        let pages: u64 = match idx.shards[i / INDEX_SHARDS][i % INDEX_SHARDS] {
-            .Some(m) => m.pages.len(),
+        if counts[i] == 0u64 { continue }
+        let sb: u64 = match idx.shards[i / INDEX_SHARDS][i % INDEX_SHARDS] {
+            .Some(m) => m.file_len,
             .None => 0u64,
         }
-        let worth = counts[i] * PAGES_LIKE_NOTHING / (pages + PAGES_LIKE_NOTHING)
-        if worth > best_worth {
+        let worth = idx_yield_score(counts[i], sb)
+        let better = !has_best
+            || worth > best_worth
+            || (worth == best_worth && counts[i] > counts[best])
+            || (worth == best_worth && counts[i] == counts[best] && idx_cyclic_dist(i, cursor) < idx_cyclic_dist(best, cursor))
+        if better {
             best = i
             best_worth = worth
+            has_best = true
         }
     }
     ((best / INDEX_SHARDS).to_u8(), best % INDEX_SHARDS, counts[best], all)

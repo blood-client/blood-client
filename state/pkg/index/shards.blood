@@ -1319,17 +1319,17 @@ priv fn remove_paths_quiet(paths: [str]) needs { std.sys.Fs } {
 }
 
 /// Unified sequential reader for raw OR `"BSISLZ4\0"` LZ4-framed index spill files.
-priv struct SpillByteReader {
-    framed: bool
-    file_len: u64
-    file_pos: u64
-    raw_len: u64
-    raw_consumed: u64
-    buf: Vec<u8>
-    buf_pos: u64
+pub struct SpillByteReader {
+    pub framed: bool
+    pub file_len: u64
+    pub file_pos: u64
+    pub raw_len: u64
+    pub raw_consumed: u64
+    pub buf: Vec<u8>
+    pub buf_pos: u64
 }
 
-priv fn SpillByteReader.init(
+pub fn SpillByteReader.init(
     fd: std.os.Fd,
     spill_len: u64,
     rec_size: u64,

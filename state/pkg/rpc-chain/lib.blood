@@ -79,6 +79,7 @@ pub fn is_long_chain_rpc_method(method: str) -> bool {
         || method == "getVoteAccounts"
         || method == "getBlockProduction"
         || method == "getRecentPerformanceSamples"
+        || method == "getInflationReward"
         || method == "blood_getFundingAncestry"
 }
 
@@ -101,7 +102,7 @@ pub struct ChainContext {
     pub votor_finalized_slot: u64
     pub now_unix_secs: Option<i64>
     pub identity_pubkey: Option<str>
-    pub proof_signer: proof.ProofSigner
+    pub proof_signer: Option<proof.ProofSigner>
     pub proof_store: Option<proof.ShredProofStore>
     pub fee_oracle: FeeOracle
     pub cluster_nodes: Vec<ClusterNodeInfo>
@@ -111,12 +112,11 @@ pub struct ChainContext {
 }
 
 pub fn ChainContext.default_ctx() -> ChainContext {
-    let default_seed: [u8; 32] = [0x42u8; 32]
     ChainContext {
         votor_finalized_slot: 0,
         now_unix_secs: .None,
         identity_pubkey: .None,
-        proof_signer: proof.ProofSigner.from_seed(default_seed),
+        proof_signer: .None,
         proof_store: .None,
         fee_oracle: FeeOracle.new(),
         cluster_nodes: [],
@@ -125,9 +125,12 @@ pub fn ChainContext.default_ctx() -> ChainContext {
 }
 
 pub fn ChainContext.identity_b58(ctx: ChainContext) -> str {
-    match ctx.identity_pubkey {
-        .Some(id) => if !id.is_empty() { id.clone() } else { ctx.proof_signer.pubkey_base58() },
-        .None => ctx.proof_signer.pubkey_base58(),
+    if ctx.identity_pubkey is .Some(id) && !id.is_empty() {
+        return id.clone()
+    }
+    match ctx.proof_signer {
+        .Some(ps) => ps.pubkey_base58(),
+        .None => "",
     }
 }
 
@@ -187,6 +190,7 @@ priv fn is_known_chain_method(method: str) -> bool {
         || method == "getEpochSchedule"
         || method == "getInflationGovernor"
         || method == "getInflationRate"
+        || method == "getInflationReward"
         || method == "getMaxRetransmitSlot"
         || method == "getMaxShredInsertSlot"
         || method == "getHighestSnapshotSlot"
@@ -234,11 +238,7 @@ pub fn dispatch_chain_method_with_ctx(
     sched: leaders.LeaderScheduleCache,
     ctx: ChainContext,
 ) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
-    // Unsupported methods and unknown methods MUST refuse with `-32601` BEFORE
-    // checking `minContextSlot` or parameter types (`docs/rpc.md` Section 11).
-    if method == "getInflationReward" {
-        return plain_outcome(rpc_get_inflation_reward()?)
-    }
+    // Unknown methods MUST refuse with `-32601` BEFORE checking `minContextSlot` or parameter types.
     if !is_known_chain_method(method) {
         fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
     }
@@ -278,7 +278,7 @@ pub fn dispatch_chain_method_with_ctx(
         return plain_outcome(rpc_get_inflation_rate(params, store, hist, exact, bank_state)?)
     }
     if method == "getInflationReward" {
-        return plain_outcome(rpc_get_inflation_reward()?)
+        return plain_outcome(rpc_get_inflation_reward_no_net(params, hist, exact, bank_state, ctx)?)
     }
     if method == "getMaxRetransmitSlot" {
         return plain_outcome(rpc_get_max_retransmit_slot(params, hist, exact, bank_state)?)
@@ -411,9 +411,6 @@ pub fn dispatch_chain_method_with_view(
     sched: leaders.LeaderScheduleCache,
     ctx: ChainContext,
 ) -> ChainRpcOutcome needs { std.sys.Fs } fails { ChainRpcError } {
-    if method == "getInflationReward" {
-        return plain_outcome(rpc_get_inflation_reward()?)
-    }
     if !is_known_chain_method(method) {
         fail ChainRpcError.new(ERR_METHOD_NOT_FOUND, "Method not found: ${method}")
     }
@@ -452,7 +449,7 @@ pub fn dispatch_chain_method_with_view(
         return plain_outcome(rpc_get_inflation_rate_view(params, acct_view, hist, exact, bank_state)?)
     }
     if method == "getInflationReward" {
-        return plain_outcome(rpc_get_inflation_reward()?)
+        return plain_outcome(rpc_get_inflation_reward_no_net(params, hist, exact, bank_state, ctx)?)
     }
     if method == "getMaxRetransmitSlot" {
         return plain_outcome(rpc_get_max_retransmit_slot(params, hist, exact, bank_state)?)

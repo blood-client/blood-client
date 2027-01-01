@@ -114,6 +114,7 @@ pub struct LayerOverlay {
     pub delegate_tokens: Map<codec.Key, Vec<u64>>
     pub program_accounts: Map<codec.Key, Vec<u64>>
     pub mint_holders: Map<codec.Key, Vec<MintHolderEntry>>
+    pub mint_owners: Map<codec.Key, Vec<MintOwnerEntry>> = Map.new()
     pub fields: Map<codec.Key, Vec<u64>>
     pub prefix_keys: Map<u64, Vec<codec.Key>>
 }
@@ -125,6 +126,10 @@ pub struct IndexStore {
     priv base_slot: u64
     // Disk-backed `BSIX` v2 partitioned shards (`5 families x 64 shards`).
     priv shards: Vec<Vec<Option<IndexShardMeta>>>
+    // Optional companion `BSO1` mint-owner shards (`64 shards`), paired to `shards[INDEX_FAMILY_MINT]`.
+    priv mint_owner_shards: Vec<Option<IndexShardMeta>>
+    // Per-shard flag set when `idx_log` contains frames not mirrored in `idx_olog` (e.g. after rollback).
+    priv mint_owner_incomplete: Vec<bool>
     priv shard_gens: Vec<Vec<u64>>
     priv shard_compacted_seq: Vec<Vec<u32>>
     // Small in-memory deltas since base shards.
@@ -132,12 +137,15 @@ pub struct IndexStore {
     priv delta_delegate_tokens: Map<codec.Key, Map<u64, i64>>
     priv delta_program_accounts: Map<codec.Key, Map<u64, i64>>
     priv delta_mint_holders: Map<codec.Key, Map<MintHolderKey, i64>>
+    priv delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>
     priv delta_fields: Map<codec.Key, Map<u64, i64>>
-    // Append-only delta log state (`idx_log_<seg:08>.bin`).
+    // Append-only delta log state (`idx_log_<seg:08>.bin` + companion `idx_olog_<seg:08>.bin`).
     priv unflushed_ops: Vec<DeltaLogOp>
+    priv unflushed_mint_owner_ops: Vec<MintOwnerDeltaOp>
     priv sealed_log_files: Map<u64, safe.FileChecksumEntry>
     priv active_log_segment: u64
     priv active_log_offset: u64
+    priv active_olog_offset: u64
     priv next_frame_seq: u32
     priv persisted_slot: u64
     priv persisted_total_supply: u64
@@ -151,6 +159,7 @@ pub struct IndexStore {
     priv base_delegate_tokens: Vec<PrefixBucket>
     priv base_program_accounts: Vec<PrefixBucket>
     priv base_mint_holders: Vec<MintBucket>
+    priv base_mint_owners: Vec<MintOwnerBucket>
     priv base_fields: Vec<PrefixBucket>
     priv mem_prefix_keys_base: Vec<PrefixKeysBucket>
     priv mem_prefix_keys_delta: Map<u64, Map<codec.Key, bool>>
@@ -164,6 +173,11 @@ pub struct IndexStore {
     priv views_since: u64 = 1u64
     priv shard_versions: Vec<Vec<u64>> = []
     priv view_changes: Vec<IndexViewChange> = []
+    // Per-segment sequence metadata for incremental `idx_log` retirement + persisted compaction state (`compaction.blood`).
+    priv sealed_log_meta: Map<u64, IdxLogSegmentMeta> = Map.new()
+    priv active_log_meta: IdxLogSegmentMeta = IdxLogSegmentMeta.empty(0u64)
+    priv log_segment_cap: u64 = IDX_LOG_SEGMENT_CAP
+    priv compact_state: IndexCompactState = IndexCompactState.empty()
 }
 
 // ============================================================================
@@ -365,6 +379,10 @@ pub fn clone_layer_overlay(ov: LayerOverlay) -> LayerOverlay {
     ov.mint_holders.for_each { k, v =>
         mint_t.insert(k, v.view_of().to_vec())
     }
+    let mint_ow_t: Map<codec.Key, Vec<MintOwnerEntry>> = Map.with_capacity(ov.mint_owners.len())
+    ov.mint_owners.for_each { k, v =>
+        mint_ow_t.insert(k, v.view_of().to_vec())
+    }
     let field_t: Map<codec.Key, Vec<u64>> = Map.with_capacity(ov.fields.len())
     ov.fields.for_each { k, v =>
         field_t.insert(k, v.view_of().to_vec())
@@ -381,6 +399,7 @@ pub fn clone_layer_overlay(ov: LayerOverlay) -> LayerOverlay {
         delegate_tokens: move del_t,
         program_accounts: move prog_t,
         mint_holders: move mint_t,
+        mint_owners: move mint_ow_t,
         fields: move field_t,
         prefix_keys: move pkeys,
     }
@@ -659,6 +678,7 @@ pub fn LayerOverlay.from_changes(
     let delegate_tokens: Map<codec.Key, Vec<u64>> = Map.new()
     let program_accounts: Map<codec.Key, Vec<u64>> = Map.new()
     let mint_holders: Map<codec.Key, Vec<MintHolderEntry>> = Map.new()
+    let mint_owners: Map<codec.Key, Vec<MintOwnerEntry>> = Map.new()
     let fields: Map<codec.Key, Vec<u64>> = Map.new()
     let prefix_keys: Map<u64, Vec<codec.Key>> = Map.new()
 
@@ -678,6 +698,7 @@ pub fn LayerOverlay.from_changes(
                 if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
                     owner_tokens.push_entry(meta.owner, p8)
                     mint_holders.push_entry(meta.mint, MintHolderEntry { amount: meta.amount, prefix8: p8, count: 1u32 })
+                    mint_owners.push_entry(meta.mint, MintOwnerEntry { amount: meta.amount, prefix8: p8, owner: meta.owner, count: 1u32 })
                     if meta.delegate is .Some(del) {
                         delegate_tokens.push_entry(del, p8)
                     }
@@ -705,6 +726,9 @@ pub fn LayerOverlay.from_changes(
     mint_holders.for_each_mut { _, mut v =>
         v.sort_by { a, b => compare_mint_entry(a, b) }
     }
+    mint_owners.for_each_mut { _, mut v =>
+        v.sort_by { a, b => compare_mint_owner_entry(a, b) }
+    }
     prefix_keys.for_each_mut { _, mut v =>
         sort_and_dedup_keys_in_place(mut v)
     }
@@ -717,6 +741,7 @@ pub fn LayerOverlay.from_changes(
         delegate_tokens,
         program_accounts,
         mint_holders,
+        mint_owners,
         fields,
         prefix_keys,
     }
@@ -734,17 +759,22 @@ pub fn IndexStore.empty(dir: str) -> IndexStore {
         total_supply: 0u64,
         base_slot: 0u64,
         shards: make_empty_index_shards(),
+        mint_owner_shards: make_empty_mint_owner_shards(),
+        mint_owner_incomplete: make_false_mint_owner_flags(),
         shard_gens: make_zero_index_u64_table(),
         shard_compacted_seq: make_zero_index_u32_table(),
         delta_owner_tokens: Map.new(),
         delta_delegate_tokens: Map.new(),
         delta_program_accounts: Map.new(),
         delta_mint_holders: Map.new(),
+        delta_mint_owners: Map.new(),
         delta_fields: Map.new(),
         unflushed_ops: [],
+        unflushed_mint_owner_ops: [],
         sealed_log_files: Map.new(),
         active_log_segment: 0u64,
         active_log_offset: 0u64,
+        active_olog_offset: 0u64,
         next_frame_seq: 1u32,
         persisted_slot: 0u64,
         persisted_total_supply: 0u64,
@@ -756,6 +786,7 @@ pub fn IndexStore.empty(dir: str) -> IndexStore {
         base_delegate_tokens: [],
         base_program_accounts: [],
         base_mint_holders: [],
+        base_mint_owners: [],
         base_fields: [],
         mem_prefix_keys_base: [],
         mem_prefix_keys_delta: Map.new(),
@@ -763,6 +794,10 @@ pub fn IndexStore.empty(dir: str) -> IndexStore {
         active_save_slot: 1u8,
         has_save_slot: false,
         is_legacy_v1: false,
+        sealed_log_meta: Map.new(),
+        active_log_meta: IdxLogSegmentMeta.empty(0u64),
+        log_segment_cap: IDX_LOG_SEGMENT_CAP,
+        compact_state: IndexCompactState.empty(),
     }
 }
 
@@ -811,7 +846,31 @@ pub fn IndexStore.mem_base_buckets_len(idx: IndexStore) -> u64 {
         + idx.base_delegate_tokens.len()
         + idx.base_program_accounts.len()
         + idx.base_mint_holders.len()
+        + idx.base_mint_owners.len()
         + idx.base_fields.len()
+}
+
+/// Diagnostic: returns true if mint shard `shard_id` has 100% owner-complete coverage.
+pub fn IndexStore.has_mint_owners_for_shard(idx: IndexStore, shard_id: u64) -> bool {
+    shard_mint_owners_complete(
+        idx.dir,
+        idx.is_legacy_v1,
+        idx.shards[INDEX_FAMILY_MINT.to_u64()].view_of(),
+        idx.mint_owner_shards.view_of(),
+        idx.mint_owner_incomplete.view_of(),
+        shard_id,
+    )
+}
+
+/// Diagnostic: clones compact companion `.bsio` `IndexShardMeta` for mint shard `shard_id` if present.
+pub fn IndexStore.mint_owner_shard_meta_cloned(idx: IndexStore, shard_id: u64) -> Option<IndexShardMeta> {
+    if shard_id >= INDEX_SHARDS {
+        return .None
+    }
+    match idx.mint_owner_shards[shard_id] {
+        .Some(m) => .Some(clone_index_shard_meta(m)),
+        .None => .None,
+    }
 }
 
 /// Diagnostic: clones compact `IndexShardMeta` for `(family, shard_id)` if present.
@@ -832,8 +891,12 @@ pub fn IndexStore.shard_delta_key_count(idx: IndexStore, family: u8, shard_id: u
     }
     let cnt: u64 = 0u64
     if family == INDEX_FAMILY_MINT {
+        let seen: Set<codec.Key> = Set.new()
         for k in idx.delta_mint_holders.keys_view() {
-            if index_shard_of_key(k) == shard_id { cnt += 1u64 }
+            if index_shard_of_key(k) == shard_id && seen.insert(k) { cnt += 1u64 }
+        }
+        for k in idx.delta_mint_owners.keys_view() {
+            if index_shard_of_key(k) == shard_id && seen.insert(k) { cnt += 1u64 }
         }
     } else if family == INDEX_FAMILY_OWNER {
         for k in idx.delta_owner_tokens.keys_view() {
@@ -860,6 +923,7 @@ priv fn add_account_contribution_to_maps(
     mut d_del: Map<codec.Key, Map<u64, i64>>,
     mut d_prog: Map<codec.Key, Map<u64, i64>>,
     mut d_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mut d_mint_ow: Map<codec.Key, Map<MintOwnerKey, i64>>,
     mut d_fields: Map<codec.Key, Map<u64, i64>>,
     key: codec.Key,
     acct: codec.StoredAccount,
@@ -881,6 +945,7 @@ priv fn add_account_contribution_to_maps(
     if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
         add_prefix_delta(mut d_owner, meta.owner, p8, sign)
         add_mint_delta(mut d_mint, meta.mint, meta.amount, p8, sign)
+        add_mint_owner_delta(mut d_mint_ow, meta.mint, meta.amount, p8, meta.owner, sign)
         if meta.delegate is .Some(del) {
             add_prefix_delta(mut d_del, del, p8, sign)
         }
@@ -980,6 +1045,7 @@ pub fn IndexStore.apply_changes(
     let call_del: Map<codec.Key, Map<u64, i64>> = Map.new()
     let call_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
     let call_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+    let call_mint_ow: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
     let call_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
 
     for key in touched_keys.items_view() {
@@ -1003,6 +1069,7 @@ pub fn IndexStore.apply_changes(
                     mut call_del,
                     mut call_prog,
                     mut call_mint,
+                    mut call_mint_ow,
                     mut call_fields,
                     key,
                     oa,
@@ -1017,6 +1084,7 @@ pub fn IndexStore.apply_changes(
                     mut call_del,
                     mut call_prog,
                     mut call_mint,
+                    mut call_mint_ow,
                     mut call_fields,
                     key,
                     clone_account(na),
@@ -1039,12 +1107,14 @@ pub fn IndexStore.apply_changes(
     }
 
     let told = idx.unflushed_ops.len()
+    let told_owner = idx.unflushed_mint_owner_ops.len()
     absorb_call_prefix_deltas(mut idx.delta_owner_tokens, call_owner, INDEX_FAMILY_OWNER, record_log_ops, mut idx.unflushed_ops)
     absorb_call_prefix_deltas(mut idx.delta_delegate_tokens, call_del, INDEX_FAMILY_DELEGATE, record_log_ops, mut idx.unflushed_ops)
     absorb_call_prefix_deltas(mut idx.delta_program_accounts, call_prog, INDEX_FAMILY_PROGRAM, record_log_ops, mut idx.unflushed_ops)
     absorb_call_mint_deltas(mut idx.delta_mint_holders, call_mint, record_log_ops, mut idx.unflushed_ops)
+    absorb_call_mint_owner_deltas(mut idx.delta_mint_owners, call_mint_ow, record_log_ops, mut idx.unflushed_mint_owner_ops)
     absorb_call_prefix_deltas(mut idx.delta_fields, call_fields, INDEX_FAMILY_FIELDS, record_log_ops, mut idx.unflushed_ops)
-    if record_log_ops { note_index_ops(mut idx, told) } else { note_index_all_changed(mut idx) }
+    if record_log_ops { note_index_ops(mut idx, told, told_owner) } else { note_index_all_changed(mut idx) }
 
     if slot > idx.slot {
         idx.slot = slot
@@ -1179,6 +1249,11 @@ pub fn IndexStore.compact_to_base(mut idx: IndexStore) {
     idx.base_mint_holders = compact_mint_table_view(old_mint.view_of(), idx.delta_mint_holders)
     idx.delta_mint_holders.clear()
 
+    let empty_mob: Vec<MintOwnerBucket> = []
+    let old_mint_ow = std.mem.replace(mut idx.base_mint_owners, move empty_mob)
+    idx.base_mint_owners = compact_mint_owner_table_view(old_mint_ow.view_of(), idx.delta_mint_owners)
+    idx.delta_mint_owners.clear()
+
     let old_fields = std.mem.replace(mut idx.base_fields, [])
     idx.base_fields = compact_prefix_table_view(old_fields.view_of(), idx.delta_fields)
     idx.delta_fields.clear()
@@ -1200,6 +1275,7 @@ pub fn IndexStore.rebuild_from_rows(
     idx.base_delegate_tokens.clear()
     idx.base_program_accounts.clear()
     idx.base_mint_holders.clear()
+    idx.base_mint_owners.clear()
     idx.base_fields.clear()
     idx.mem_prefix_keys_base.clear()
     idx.mem_prefix_keys_delta.clear()
@@ -1208,8 +1284,10 @@ pub fn IndexStore.rebuild_from_rows(
     idx.delta_delegate_tokens.clear()
     idx.delta_program_accounts.clear()
     idx.delta_mint_holders.clear()
+    idx.delta_mint_owners.clear()
     idx.delta_fields.clear()
     idx.unflushed_ops.clear()
+    idx.unflushed_mint_owner_ops.clear()
     idx.overlay = .None
     idx.is_legacy_v1 = false
 
@@ -1222,7 +1300,14 @@ pub fn IndexStore.rebuild_from_rows(
                 }
             }
         }
+        for si in 0u64..INDEX_SHARDS {
+            if idx.mint_owner_shards[si] is .Some(old_om) {
+                idx.pending_stale_files.push(old_om.file_name.clone())
+            }
+        }
         idx.shards = make_empty_index_shards()
+        idx.mint_owner_shards = make_empty_mint_owner_shards()
+        idx.mint_owner_incomplete = make_false_mint_owner_flags()
         idx.shard_compacted_seq = make_zero_index_u32_table()
         idx.needs_log_reset = true
     }
@@ -1231,6 +1316,7 @@ pub fn IndexStore.rebuild_from_rows(
     let call_del: Map<codec.Key, Map<u64, i64>> = Map.new()
     let call_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
     let call_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+    let call_mint_ow: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
     let call_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
 
     for pair in rows {
@@ -1243,6 +1329,7 @@ pub fn IndexStore.rebuild_from_rows(
                 mut call_del,
                 mut call_prog,
                 mut call_mint,
+                mut call_mint_ow,
                 mut call_fields,
                 key,
                 clone_account(acct),
@@ -1260,6 +1347,7 @@ pub fn IndexStore.rebuild_from_rows(
     absorb_call_prefix_deltas(mut idx.delta_delegate_tokens, call_del, INDEX_FAMILY_DELEGATE, record_ops, mut idx.unflushed_ops)
     absorb_call_prefix_deltas(mut idx.delta_program_accounts, call_prog, INDEX_FAMILY_PROGRAM, record_ops, mut idx.unflushed_ops)
     absorb_call_mint_deltas(mut idx.delta_mint_holders, call_mint, record_ops, mut idx.unflushed_ops)
+    absorb_call_mint_owner_deltas(mut idx.delta_mint_owners, call_mint_ow, record_ops, mut idx.unflushed_mint_owner_ops)
     absorb_call_prefix_deltas(mut idx.delta_fields, call_fields, INDEX_FAMILY_FIELDS, record_ops, mut idx.unflushed_ops)
     note_index_all_changed(mut idx)
 
@@ -1365,6 +1453,7 @@ priv fn rebuild_from_accounts_disk(
                         spill_bufs[m_idx].push_bytes(meta.mint.bytes)
                         spill_bufs[m_idx].push_u64_le(meta.amount)
                         spill_bufs[m_idx].push_u64_le(p8)
+                        spill_bufs[m_idx].push_bytes(meta.owner.bytes)
                         if spill_bufs[m_idx].len() >= REBUILD_SPILL_BUF_CAP {
                             let off_v: u64 = spill_offs[m_idx]
                             flush_rebuild_spill_buf(spill_paths[m_idx], mut spill_bufs[m_idx], mut off_v)?
@@ -1426,16 +1515,31 @@ priv fn rebuild_from_accounts_disk(
                     continue
                 }
                 let next_gen: u64 = idx.shard_gens[fi][si] + 1u64
-                if build_index_shard_from_spill(
-                    idx.dir,
-                    fi.to_u8(),
-                    si,
-                    next_gen,
-                    snap_slot,
-                    spill_paths[slot_i],
-                    tmp_dir,
-                )? is .Some(meta) {
+                let meta_opt: Option<IndexShardMeta> = if fi == INDEX_FAMILY_MINT.to_u64() {
+                    build_mint_owner_shard_from_spill(
+                        idx.dir,
+                        si,
+                        next_gen,
+                        snap_slot,
+                        spill_paths[slot_i],
+                        tmp_dir,
+                    )?
+                } else {
+                    build_index_shard_from_spill(
+                        idx.dir,
+                        fi.to_u8(),
+                        si,
+                        next_gen,
+                        snap_slot,
+                        spill_paths[slot_i],
+                        tmp_dir,
+                    )?
+                }
+                if meta_opt is .Some(meta) {
                     built_paths.push(std.path.join(idx.dir, meta.file_name))
+                    if fi == INDEX_FAMILY_MINT.to_u64() {
+                        built_paths.push(std.path.join(idx.dir, mint_owner_shard_filename(si, next_gen)))
+                    }
                     built.push(move meta)
                 }
                 let _ = try { std.sys.Fs.remove(spill_paths[slot_i])? } catch { _ => {} }
@@ -1491,6 +1595,7 @@ pub fn IndexStore.rebuild_from_accounts(
                     mut rebuilt.delta_delegate_tokens,
                     mut rebuilt.delta_program_accounts,
                     mut rebuilt.delta_mint_holders,
+                    mut rebuilt.delta_mint_owners,
                     mut rebuilt.delta_fields,
                     key,
                     clone_account(acct),
@@ -1514,6 +1619,7 @@ pub fn IndexStore.rebuild_from_accounts(
     idx.base_delegate_tokens = move rebuilt.base_delegate_tokens
     idx.base_program_accounts = move rebuilt.base_program_accounts
     idx.base_mint_holders = move rebuilt.base_mint_holders
+    idx.base_mint_owners = move rebuilt.base_mint_owners
     idx.base_fields = move rebuilt.base_fields
     idx.mem_prefix_keys_base = move rebuilt.mem_prefix_keys_base
     idx.mem_prefix_keys_delta.clear()
@@ -1521,6 +1627,7 @@ pub fn IndexStore.rebuild_from_accounts(
     idx.delta_delegate_tokens.clear()
     idx.delta_program_accounts.clear()
     idx.delta_mint_holders.clear()
+    idx.delta_mint_owners.clear()
     idx.delta_fields.clear()
     idx.mem_account_meta = move rebuilt.mem_account_meta
     idx.overlay = .None
@@ -1673,6 +1780,61 @@ priv fn mint_key_candidates_sorted_by_key(idx: IndexStore, mint: codec.Key) -> V
     out
 }
 
+priv fn mint_key_candidates_filtered(
+    idx: IndexStore,
+    mint: codec.Key,
+    filters: [AccountFilter],
+) -> Vec<codec.Key> {
+    if !idx.is_legacy_v1 {
+        let entries = merge_mint_owner_entries(idx.base_mint_owners.view_of(), idx.delta_mint_owners, mint)
+        let out: Vec<codec.Key> = Vec.with_capacity(entries.len())
+        for e in entries {
+            let it = StreamMintItem {
+                amount: e.amount,
+                prefix8: e.prefix8,
+                owner: .Some(e.owner),
+                count: e.count,
+                from_base_delta: true,
+                from_overlay: false,
+            }
+            if !mint_item_may_match_filters(mint, it, filters) {
+                continue
+            }
+            let full_keys = resolve_base_delta_prefix_keys(idx, e.prefix8)
+            for k in full_keys {
+                if !overlay_has_changed(idx, k) {
+                    out.push(k)
+                }
+            }
+        }
+        if idx.overlay is .Some(ov) {
+            if ov.mint_owners.get_view(mint) is .Some(ov_entries) {
+                for e in ov_entries.view_of() {
+                    let it = StreamMintItem {
+                        amount: e.amount,
+                        prefix8: e.prefix8,
+                        owner: .Some(e.owner),
+                        count: e.count,
+                        from_base_delta: false,
+                        from_overlay: true,
+                    }
+                    if !mint_item_may_match_filters(mint, it, filters) {
+                        continue
+                    }
+                    if ov.prefix_keys.get_view(e.prefix8) is .Some(ks) {
+                        for k in ks.view_of() {
+                            out.push(k)
+                        }
+                    }
+                }
+            }
+        }
+        sort_and_dedup_keys_in_place(mut out)
+        return out
+    }
+    mint_key_candidates_sorted_by_key(idx, mint)
+}
+
 /// Plans the optimal secondary index for `(program, filters)` and returns `(index_used, sorted_candidates)`.
 /// Full candidate list is populated for pure in-memory stores.
 pub fn IndexStore.plan_program_query(
@@ -1704,10 +1866,10 @@ pub fn IndexStore.plan_program_query(
             best_keys = move ks
         }
         if mint_opt is .Some(mint) {
-            let ks = mint_key_candidates_sorted_by_key(idx, mint)
-            if best_used.is_none() || ks.len() < best_keys.len() {
+            let full_cnt = mint_key_candidates_sorted_by_key(idx, mint).len()
+            if best_used.is_none() || full_cnt < best_keys.len() {
                 best_used = .Some(QueryIndexUsed.MintHolders)
-                best_keys = move ks
+                best_keys = mint_key_candidates_filtered(idx, mint, filters)
             }
         }
         if del_opt is .Some(del) {
@@ -2209,6 +2371,115 @@ pub fn IndexStore.holders_by_mint(
     rows
 }
 
+/// Returns up to `limit` largest token accounts of `mint` in exact Solana order `(amount DESC, pubkey DESC)`,
+/// using owner-enriched mint shards when available and scanning tie bands straight in the mint index.
+pub fn IndexStore.largest_accounts_by_mint(
+    idx: IndexStore,
+    store: accounts.AccountStore,
+    mint: codec.Key,
+    limit: u64,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let use_owner_index: bool = idx.has_mint_owners_for_shard(sh)
+    let bsix_fname: str = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let bsix_pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let bsio_fname: str = if use_owner_index {
+        match idx.mint_owner_shards[sh] {
+            .Some(m) => m.file_name,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let bsio_pages: [IndexPageEntry] = if use_owner_index {
+        match idx.mint_owner_shards[sh] {
+            .Some(m) => m.pages.view_of(),
+            .None => empty_pages,
+        }
+    } else {
+        empty_pages
+    }
+    exec_largest_accounts_by_mint_streaming(
+        idx.dir,
+        use_owner_index,
+        bsix_fname,
+        bsix_pages,
+        bsio_fname,
+        bsio_pages,
+        idx.base_mint_holders.view_of(),
+        idx.base_mint_owners.view_of(),
+        idx.delta_mint_holders,
+        idx.delta_mint_owners,
+        idx.overlay,
+        mint,
+        limit,
+        { p8s =>
+            try {
+                accounts.AccountStore.get_many_by_prefix8(store, p8s)?
+            } catch {
+                e => fail accounts_err_to_index_err(e),
+            }
+        },
+    )?
+}
+
+/// Streams mint entries directly from `IndexStore`, including verified owners when available.
+pub fn IndexStore.mint_entries(
+    idx: IndexStore,
+    mint: codec.Key,
+    most: u64,
+    keep_empty: u64,
+) -> MintEntries needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let use_owners: bool = idx.has_mint_owners_for_shard(sh) && idx.overlay.is_none()
+    if use_owners {
+        let fname: str = match idx.mint_owner_shards[sh] {
+            .Some(m) => m.file_name,
+            .None => "",
+        }
+        let pages: [IndexPageEntry] = match idx.mint_owner_shards[sh] {
+            .Some(m) => m.pages.view_of(),
+            .None => empty_pages,
+        }
+        let cursor = MintOwnerStreamCursor.open(
+            idx.dir, fname, pages, idx.base_mint_owners.view_of(), idx.delta_mint_owners, idx.overlay, mint,
+        )?
+        defer cursor.close()
+        return collect_mint_entries_from_next(
+            most,
+            keep_empty,
+            true,
+            { want, mut dst => mint_owner_cursor_next_batch(mut cursor, pages, want, mut dst)? },
+        )?
+    }
+    let fname: str = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let pages: [IndexPageEntry] = match idx.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let cursor = MintStreamCursor.open(
+        idx.dir, fname, pages, idx.base_mint_holders.view_of(), idx.delta_mint_holders, idx.overlay, mint,
+    )?
+    defer cursor.close()
+    collect_mint_entries_from_next(
+        most,
+        keep_empty,
+        false,
+        { want, mut dst => mint_cursor_next_batch(mut cursor, pages, want, mut dst)? },
+    )?
+}
+
 /// Pure in-memory lookup variant of `holders_by_mint`.
 pub fn IndexStore.holders_by_mint_with_lookup(
     idx: IndexStore,
@@ -2265,18 +2536,23 @@ pub fn IndexStore.program_accounts(
     let is_paginated = query.limit.is_some() || query.pagination_key.is_some()
     let page_limit = if is_paginated { effective_v2_limit(query.limit)? } else { MAX_LIST_ACCOUNTS }
 
-    let (rows, next_key, _, _) = exec_program_accounts_streaming(
+    let (rows, next_key, _, _) = exec_program_accounts_streaming_with_owners(
         idx.dir,
+        idx.is_legacy_v1,
         idx.shards.view_of(),
+        idx.mint_owner_shards.view_of(),
+        idx.mint_owner_incomplete.view_of(),
         idx.base_owner_tokens.view_of(),
         idx.base_delegate_tokens.view_of(),
         idx.base_program_accounts.view_of(),
         idx.base_mint_holders.view_of(),
+        idx.base_mint_owners.view_of(),
         idx.base_fields.view_of(),
         idx.delta_owner_tokens,
         idx.delta_delegate_tokens,
         idx.delta_program_accounts,
         idx.delta_mint_holders,
+        idx.delta_mint_owners,
         idx.delta_fields,
         idx.overlay,
         query.program,
@@ -2392,18 +2668,23 @@ pub fn IndexStore.program_accounts_v2_with_stats(
         }
     }
 
-    let (rows, next_key, index_used, pages_read) = exec_program_accounts_streaming(
+    let (rows, next_key, index_used, pages_read) = exec_program_accounts_streaming_with_owners(
         idx.dir,
+        idx.is_legacy_v1,
         idx.shards.view_of(),
+        idx.mint_owner_shards.view_of(),
+        idx.mint_owner_incomplete.view_of(),
         idx.base_owner_tokens.view_of(),
         idx.base_delegate_tokens.view_of(),
         idx.base_program_accounts.view_of(),
         idx.base_mint_holders.view_of(),
+        idx.base_mint_owners.view_of(),
         idx.base_fields.view_of(),
         idx.delta_owner_tokens,
         idx.delta_delegate_tokens,
         idx.delta_program_accounts,
         idx.delta_mint_holders,
+        idx.delta_mint_owners,
         idx.delta_fields,
         idx.overlay,
         query.program,

@@ -1133,32 +1133,10 @@ pub fn rpc_get_token_largest_accounts_view(
         fail err_invalid_params("Invalid param: not a Token mint")
     }
 
-    let raw_largest = try {
-        idx_view.holders_by_mint(acct_view, mint_key, MAX_TOKEN_LARGEST + 1u64)?
+    let largest = try {
+        idx_view.largest_accounts_by_mint(acct_view, mint_key, MAX_TOKEN_LARGEST)?
     } catch {
         e => fail map_index_error(e),
-    }
-    let largest: Vec<(codec.Key, u64, codec.StoredAccount)> = if raw_largest.len() > MAX_TOKEN_LARGEST
-        && raw_largest[MAX_TOKEN_LARGEST].1 == raw_largest[MAX_TOKEN_LARGEST - 1u64].1
-    {
-        try {
-            idx_view.holders_by_mint(acct_view, mint_key, index.MAX_LIST_ACCOUNTS)?
-        } catch {
-            e => fail map_index_error(e),
-        }
-    } else {
-        move raw_largest
-    }
-    if largest.len() > 1u64 {
-        largest.sort_by { a, b =>
-            if a.1 > b.1 {
-                Ordering.Less
-            } else if a.1 < b.1 {
-                Ordering.Greater
-            } else {
-                index.compare_keys(b.0, a.0)
-            }
-        }
     }
     let take_n = std.num.min(largest.len(), MAX_TOKEN_LARGEST)
 

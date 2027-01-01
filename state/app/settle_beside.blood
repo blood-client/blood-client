@@ -45,41 +45,109 @@ priv fn take_beside(told: codec.JsonValue, wanted: [codec.Key], slot: u64, mut o
             out.push(accounts.AccountChange { key: wanted[i], account: .None })
             continue
         }
-        let .Some(account) = account_beside(found) else { return false }
-        out.push(accounts.AccountChange { key: wanted[i], account: .Some(move account) })
+        match account_beside(found) {
+            .Live(account) => out.push(accounts.AccountChange { key: wanted[i], account: .Some(move account) }),
+            .Closed => out.push(accounts.AccountChange { key: wanted[i], account: .None }),
+            .Invalid => return false,
+        }
     }
     true
 }
 
-/// What our engine says of accounts in doubt. It speaks of the moment when it is asked, a minute after the slot of the layer, so the sum of that layer may not
-/// fit: somebody has written to some of them in between. The next layer lists those. All others have not been written since the base, so the words for them stay
-/// good until the sum proves them. The engine forgets what nobody names for some minutes: it has to be asked soon.
+/// What our full replay or engine says of accounts in doubt. It speaks of the moment when it is asked, a minute after the slot of the layer, so the sum of
+/// that layer may not fit: somebody has written to some of them in between. The next layer lists those. All others have not been written since the base, so the
+/// words for them stay good until the sum proves them. The engine forgets what nobody names for some minutes: it has to be asked soon.
 pub struct EngineWords {
     pub base_slot: u64 = 0
     pub rounds: u64 = 0
-    /// The newest slot of which the engine has spoken.
+    pub replay_rounds: u64 = 0
+    /// The newest slot of which the replay or engine has spoken.
     pub told_at: u64 = 0
     pub rows: Map<codec.Key, Option<codec.StoredAccount>> = Map.new()
+}
+
+/// Takes over what an answer of `POST /market/rpc/accounts` has for `wanted`: all that the source is sure of.
+/// When `require_bank_hash` is true (used for `REPLAY_URL`), every accepted entry MUST carry `bankHashVerified: true`
+/// (at batch or item level); unverified responses are rejected cleanly so callers fall through to our engine or
+/// the streaming full snapshot picker. Truncated accounts (>512 KB, marked `"truncated": true` on row or account)
+/// are ALWAYS skipped so they fall through as well.
+pub fn EngineWords.take_verified(
+    mut w: EngineWords,
+    told: codec.JsonValue,
+    wanted: [codec.Key],
+    require_bank_hash: bool,
+) -> bool {
+    let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
+    if rows.len() != wanted.len() { return false }
+    let batch_verified = rpc_accounts.svm_bank_hash_verified(told)
+    let any_verified = !require_bank_hash || batch_verified
+    if !any_verified {
+        for i in 0u64..rows.len() {
+            if rpc_accounts.svm_item_bank_hash_verified(rows[i], false) {
+                any_verified = true
+                break
+            }
+        }
+    }
+    if !any_verified {
+        return false
+    }
+    w.told_at = std.num.max(w.told_at, beside_number(told, "slot") ?? 0u64)
+    for i in 0u64..rows.len() {
+        if require_bank_hash && !rpc_accounts.svm_item_bank_hash_verified(rows[i], batch_verified) {
+            continue
+        }
+        let is_sure = beside_bool(rows[i], "known")
+            && beside_bool(rows[i], "sure")
+            && !beside_bool(rows[i], "stale")
+            && !beside_bool(rows[i], "truncated")
+        if !is_sure { continue }
+        let changed = beside_number(rows[i], "changedSlot") ?? 0u64
+        if !require_bank_hash && changed == 0u64 { continue }
+        let .Some(found) = rows[i].get_field_view("account") else { continue }
+        if found is .Null {
+            w.rows.insert(wanted[i], .None)
+        } else {
+            if beside_bool(found, "truncated") { continue }
+            match account_beside(found) {
+                .Live(account) => w.rows.insert(wanted[i], .Some(move account)),
+                .Closed => w.rows.insert(wanted[i], .None),
+                .Invalid => {},
+            }
+        }
+    }
+    true
 }
 
 /// Takes over what an answer of `POST /market/rpc/accounts` has for `wanted`: all that the engine is sure of. When it has changed there does not matter,
 /// for that is also the slot at which the engine has asked for an account, and a fee does not move it.
 pub fn EngineWords.take(mut w: EngineWords, told: codec.JsonValue, wanted: [codec.Key]) -> bool {
-    let .Some(.Array(rows)) = told.get_field_view("accounts") else { return false }
-    if rows.len() != wanted.len() { return false }
-    w.told_at = std.num.max(w.told_at, beside_number(told, "slot") ?? 0u64)
-    for i in 0u64..rows.len() {
-        let is_sure = beside_bool(rows[i], "known") && beside_bool(rows[i], "sure") && !beside_bool(rows[i], "stale") && !beside_bool(rows[i], "truncated")
-        let changed = beside_number(rows[i], "changedSlot") ?? 0u64
-        if !is_sure || changed == 0u64 { continue }
-        let .Some(found) = rows[i].get_field_view("account") else { continue }
-        if found is .Null {
-            w.rows.insert(wanted[i], .None)
-        } else if account_beside(found) is .Some(account) {
-            w.rows.insert(wanted[i], .Some(move account))
-        }
+    w.take_verified(told, wanted, false)
+}
+
+/// Asks `REPLAY_URL` (`POST /market/rpc/accounts`, strictly requiring `bankHashVerified: true` and skipping
+/// truncated >512 KB accounts) for those of `wanted` not yet known. Uses its own `replay_rounds` counter so
+/// replay queries never consume our engine's retry budget.
+pub fn EngineWords.learn_replay(
+    mut w: EngineWords,
+    replay: rpc_chain.HistoryOlderClient,
+    wanted: [codec.Key],
+    base_slot: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if w.base_slot != base_slot { w = EngineWords { base_slot } }
+    let open: Vec<codec.Key> = []
+    for i in 0u64..wanted.len() { if !w.rows.contains(wanted[i]) { open.push(wanted[i]) } }
+    if open.is_empty() || w.replay_rounds >= ENGINE_ROUNDS || !replay.is_enabled() { return false }
+    w.replay_rounds += 1u64
+    let before = w.rows.len()
+    let at: u64 = 0
+    while at < open.len() {
+        let end = std.num.min(at + ENGINE_AT_ONCE, open.len())
+        let .Some(told) = ask_for_accounts(replay, "/market/rpc/accounts", open.view_of()[at..end]) else { break }
+        if !w.take_verified(told, open.view_of()[at..end], true) { break }
+        at = end
     }
-    true
+    w.rows.len() > before
 }
 
 /// Asks the engine for those of `wanted` that it has not told yet. Whether it knew any of them.
@@ -99,10 +167,26 @@ pub fn EngineWords.learn(
     while at < open.len() {
         let end = std.num.min(at + ENGINE_AT_ONCE, open.len())
         let .Some(told) = ask_for_accounts(engine, "/market/rpc/accounts", open.view_of()[at..end]) else { break }
-        if !w.take(told, open.view_of()[at..end]) { break }
+        if !w.take_verified(told, open.view_of()[at..end], false) { break }
         at = end
     }
     w.rows.len() > before
+}
+
+/// Asks `REPLAY_URL` first (requiring `bankHashVerified: true`, skipping truncated >512 KB accounts),
+/// then asks `NODE_URL` ONLY for whatever replay did not know or truncated. Returns `(known_after_replay, total_known)`.
+pub fn EngineWords.learn_replay_then_engine(
+    mut w: EngineWords,
+    replay: rpc_chain.HistoryOlderClient,
+    engine: rpc_chain.HistoryOlderClient,
+    wanted: [codec.Key],
+    base_slot: u64,
+) -> (u64, u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.base_slot != base_slot { w = EngineWords { base_slot } }
+    let _ = w.learn_replay(replay, wanted, base_slot)
+    let of_replay = w.rows.len()
+    let _ = w.learn(engine, wanted, base_slot)
+    (of_replay, w.rows.len())
 }
 
 /// The sum of the layer `slot` does not fit with the words. If they are all older than it, one of them is wrong, and the engine is asked anew.
@@ -131,14 +215,24 @@ pub fn EngineWords.told_of(w: EngineWords, wanted: [codec.Key], base_slot: u64) 
     .Some(move out)
 }
 
-/// The accounts of `beside`, those that are there and those that are closed.
+/// The accounts of `beside`, those that are there (`lamports > 0`) and those that are closed
+/// (`.None` or `lamports == 0`, matching `AccountStore` semantics).
 priv fn settled_by_beside(beside: Map<codec.Key, bool>, changes: [accounts.AccountChange]) -> (Vec<codec.Key>, Vec<codec.Key>) {
     let (there, closed): (Vec<codec.Key>, Vec<codec.Key>) = ([], [])
     for i in 0u64..changes.len() {
         if !beside.contains(changes[i].key) { continue }
-        if changes[i].account is .Some(_) { there.push(changes[i].key) } else { closed.push(changes[i].key) }
+        match changes[i].account {
+            .Some(acc) => if acc.lamports > 0u64 { there.push(changes[i].key) } else { closed.push(changes[i].key) },
+            .None => closed.push(changes[i].key),
+        }
     }
     (move there, move closed)
+}
+
+priv enum BesideAccount {
+    Live(codec.StoredAccount)
+    Closed
+    Invalid
 }
 
 priv fn beside_bool(row: codec.JsonValue, name: str) -> bool {
@@ -153,14 +247,17 @@ priv fn beside_number(row: codec.JsonValue, name: str) -> Option<u64> {
     v.as_u64()
 }
 
-priv fn account_beside(v: codec.JsonValue) -> Option<codec.StoredAccount> {
-    let .Some(lamports) = beside_number(v, "lamports") else { return .None }
-    let .Some(.Str(owner_text)) = v.get_field_view("owner") else { return .None }
-    let .Ok(owner) = try codec.key_from_base58(owner_text) else { return .None }
-    let .Some(.Bool(executable)) = v.get_field_view("executable") else { return .None }
-    let .Some(.Str(data_text)) = v.get_field_view("dataBase64") else { return .None }
-    let .Ok(data) = try codec.base64_decode(data_text) else { return .None }
-    .Some(codec.StoredAccount { lamports, owner, executable, rent_epoch: u64.MAX, data: move data })
+priv fn account_beside(v: codec.JsonValue) -> BesideAccount {
+    let .Some(lamports) = beside_number(v, "lamports") else { return .Invalid }
+    let .Some(.Str(owner_text)) = v.get_field_view("owner") else { return .Invalid }
+    let .Ok(owner) = try codec.key_from_base58(owner_text) else { return .Invalid }
+    let .Some(.Bool(executable)) = v.get_field_view("executable") else { return .Invalid }
+    let .Some(.Str(data_text)) = v.get_field_view("dataBase64") else { return .Invalid }
+    let .Ok(data) = try codec.base64_decode(data_text) else { return .Invalid }
+    if lamports == 0u64 {
+        return .Closed
+    }
+    .Live(codec.StoredAccount { lamports, owner, executable, rent_epoch: u64.MAX, data: move data })
 }
 
 priv fn ask_for_accounts(
@@ -286,4 +383,210 @@ test "beside: an answer that is not sure of one account, is of a later slot or i
     let short = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[]}")?
     assert !take_beside(short, wanted, 100, mut out)
     assert out.is_empty()
+}
+
+test "beside: replay-first requires bankHashVerified, skips truncated >512KB accounts so they fall through to engine" {
+    let wanted: [codec.Key; 4] = [beside_key(1), beside_key(2), beside_key(3), beside_key(4)]
+    let words = EngineWords { base_slot: 100 }
+
+    // 1. Unverified replay response (`bankHashVerified: false`) MUST be completely rejected!
+    let unverified = beside_answer("{\"slot\":150,\"bankHashVerified\":false,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":95,\"account\":{\"lamports\":999,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":0,\"account\":null},{\"slot\":150,\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null},{\"slot\":150,\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}]}")?
+    assert !words.take_verified(unverified, wanted, true)
+    assert words.rows.is_empty()
+
+    // 2. Verified replay (`bankHashVerified: true`):
+    //    - key 1: live verified -> accepted
+    //    - key 2: closed verified with changedSlot=0 -> accepted
+    //    - key 3: row-level truncated=true (>512KB) -> skipped (falls through!)
+    //    - key 4: nested account.truncated=true (>512KB) -> skipped (falls through!)
+    let verified_replay = beside_answer("{\"slot\":150,\"bankHashVerified\":true,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":98,\"account\":{\"lamports\":77,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":0,\"account\":null},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"truncated\":true,\"changedSlot\":99,\"account\":{\"lamports\":55,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":99,\"account\":{\"lamports\":88,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"truncated\":true,\"space\":0,\"dataBase64\":\"\"}}]}")?
+    assert words.take_verified(verified_replay, wanted, true)
+    assert words.rows.len() == 2
+    assert words.rows.contains(wanted[0])
+    assert words.rows.contains(wanted[1])
+    assert !words.rows.contains(wanted[2])
+    assert !words.rows.contains(wanted[3])
+
+    // 3. Engine fills truncated key 3 that fell through from replay, while key 4 stays missing (for full snapshot picker!).
+    let engine_fill = beside_answer("{\"slot\":151,\"accounts\":[{\"slot\":151,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":99,\"account\":{\"lamports\":555,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":1,\"dataBase64\":\"AA==\"}},{\"slot\":151,\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}]}")?
+    assert words.take_verified(engine_fill, wanted[2..4], false)
+    assert words.rows.len() == 3
+    let .Some(found) = words.told_of(wanted, 100) else { assert false; return }
+    assert found.len() == 3
+    assert found[0].key == wanted[0]
+    let .Some(a0) = found[0].account else { assert false; return }
+    assert a0.lamports == 77
+    assert found[1].key == wanted[1] && found[1].account is .None
+    assert found[2].key == wanted[2]
+    let .Some(a2) = found[2].account else { assert false; return }
+    assert a2.lamports == 555
+}
+
+priv fn serve_one_mock_accounts_http(
+    body_json: str,
+) -> (u16, std.sys.Thread<u64>, std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Threads } fails { http.HttpError } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+    } catch {
+        e => fail http.HttpError.Io { msg: e.path.clone() },
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail http.HttpError.Io { msg: e.path.clone() }
+        },
+    }
+    let hits = std.sync.Shared.new_atomic(0u64)
+    let hits_t = hits.share()
+    let resp_body = body_json.clone()
+    let th = match std.sys.Thread.spawn(
+        (move listener, move hits_t, move resp_body),
+        std.sys.Thread.Options { name: .Some("mock-settle"), stack_bytes: .None },
+        { move arg =>
+            let (ln, h, body) = move arg
+            defer std.sys.Net.close_quiet(move ln)
+            defer std.sync.Shared.release_atomic(move h)
+            if (try std.sys.Net.accept(ln)) is .Ok(fd) {
+                let inbox = std.bytes.Bytes.with_capacity(4096)
+                let _ = try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", 65_536u64)
+                h.with { a => let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let hdr_bs: [u8] = hdr
+                let body_bs: [u8] = body
+                let _ = try http.write_all_fd(fd, hdr_bs)
+                let _ = try http.write_all_fd(fd, body_bs)
+                std.sys.Net.close_quiet(move fd)
+            }
+            1u64
+        },
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let (ln, h, _) = move ret
+            std.sys.Net.close_quiet(move ln)
+            std.sync.Shared.release_atomic(move h)
+            std.sync.Shared.release_atomic(move hits)
+            fail http.HttpError.Io { msg: "spawn failed" }
+        },
+    }
+    (port, move th, move hits)
+}
+
+test "beside: learn_replay_then_engine queries REPLAY_URL first and only asks NODE_URL for missing/truncated keys" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let wanted: [codec.Key; 2] = [beside_key(10), beside_key(11)]
+        // Replay knows key 10 (bankHashVerified: true) and truncates key 11 (>512KB).
+        let replay_json = "{\"slot\":200,\"bankHashVerified\":true,\"accounts\":[{\"slot\":200,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":190,\"account\":{\"lamports\":101,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":200,\"known\":true,\"sure\":false,\"stale\":false,\"truncated\":true,\"changedSlot\":195,\"account\":null}]}"
+        // Engine receives ONLY key 11 and resolves it!
+        let engine_json = "{\"slot\":201,\"accounts\":[{\"slot\":201,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":195,\"account\":{\"lamports\":202,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}}]}"
+
+        let (rport, rth, rhits) = serve_one_mock_accounts_http(replay_json)?
+        defer std.sync.Shared.release_atomic(move rhits)
+        let .Ok((eport, eth, ehits)) = try serve_one_mock_accounts_http(engine_json) else {
+            let _ = rth.join()
+            assert false
+            return
+        }
+        defer std.sync.Shared.release_atomic(move ehits)
+
+        let replay = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$rport", 2_000u64)
+        let engine = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$eport", 2_000u64)
+        let words = EngineWords {}
+        let (of_replay, total) = words.learn_replay_then_engine(replay, engine, wanted, 180u64)
+
+        let _ = rth.join()
+        let _ = eth.join()
+
+        assert rhits.with { a => a.load(std.sync.Ordering.Acquire) } == 1u64
+        assert ehits.with { a => a.load(std.sync.Ordering.Acquire) } == 1u64
+        assert of_replay == 1u64
+        assert total == 2u64
+        let .Some(found) = words.told_of(wanted, 180u64) else { assert false; return }
+        assert found.len() == 2u64
+        let .Some(a0) = found[0].account else { assert false; return }
+        let .Some(a1) = found[1].account else { assert false; return }
+        assert a0.lamports == 101u64
+        assert a1.lamports == 202u64
+    }
+}
+
+test "beside: partial cached replay words are topped up from engine without wiping replay rows on >512KB truncation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let wanted: [codec.Key; 2] = [beside_key(20), beside_key(21)]
+        // Step 1: Pre-ask filled ONLY key 20 from replay (key 21 was truncated >512KB and engine was offline).
+        let words = EngineWords { base_slot: 300u64 }
+        let replay_only = "{\"slot\":310,\"bankHashVerified\":true,\"accounts\":[{\"slot\":310,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":305,\"account\":{\"lamports\":555,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":310,\"known\":true,\"sure\":false,\"stale\":false,\"truncated\":true,\"changedSlot\":306,\"account\":null}]}"
+        let parsed = codec.json_parse(std.bytes.of_str(replay_only))?
+        assert words.take_verified(parsed, wanted, true)
+        assert words.told_of(wanted, 300u64) is .Some(pre) && pre.len() == 1u64
+
+        // Step 2: Now engine comes back and answers key 21 while replay STILL truncates key 21.
+        // Calling `learn_replay_then_engine` preserves key 20 from replay AND tops up key 21 from engine!
+        let replay_trunc_21 = "{\"slot\":310,\"bankHashVerified\":true,\"accounts\":[{\"slot\":310,\"known\":true,\"sure\":false,\"stale\":false,\"truncated\":true,\"changedSlot\":306,\"account\":null}]}"
+        let engine_ok_21 = "{\"slot\":311,\"accounts\":[{\"slot\":311,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":306,\"account\":{\"lamports\":999,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}}]}"
+        let (rport, rth, rhits) = serve_one_mock_accounts_http(replay_trunc_21)?
+        defer std.sync.Shared.release_atomic(move rhits)
+        let .Ok((eport, eth, ehits)) = try serve_one_mock_accounts_http(engine_ok_21) else {
+            let _ = rth.join()
+            assert false
+            return
+        }
+        defer std.sync.Shared.release_atomic(move ehits)
+
+        let replay = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$rport", 2_000u64)
+        let engine = rpc_chain.HistoryOlderClient.with_timeout_ms("http://127.0.0.1:$eport", 2_000u64)
+        let (of_replay, total) = words.learn_replay_then_engine(replay, engine, wanted, 300u64)
+        let _ = rth.join()
+        let _ = eth.join()
+
+        assert of_replay == 1u64
+        assert total == 2u64
+        let .Some(combined) = words.told_of(wanted, 300u64) else { assert false; return }
+        assert combined.len() == 2u64
+        assert combined[0].account is .Some(a0) && a0.lamports == 555u64
+        assert combined[1].account is .Some(a1) && a1.lamports == 999u64
+    }
+}
+
+test "beside: 0-lamport account objects normalize to closed across take_beside, take_verified, and settled_by_beside" {
+    let k_live = beside_key(30)
+    let k_zero = beside_key(31)
+    let k_null = beside_key(32)
+    let wanted: [codec.Key; 3] = [k_live, k_zero, k_null]
+
+    // 1. `take_beside` normalizes `"lamports": 0` object into `.None` (closed) instead of `.Some(0)` or parse error!
+    let beside_json = beside_answer("{\"slot\":120,\"exactSlot\":100,\"accounts\":[{\"slot\":100,\"known\":true,\"exact\":true,\"account\":{\"lamports\":42,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":1,\"dataBase64\":\"AQ==\"}},{\"slot\":100,\"known\":true,\"exact\":true,\"account\":{\"lamports\":0,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":100,\"known\":true,\"exact\":true,\"account\":null}]}")?
+    let out: Vec<accounts.AccountChange> = []
+    assert take_beside(beside_json, wanted, 100u64, mut out)
+    assert out.len() == 3u64
+    assert out[0].account is .Some(a0) && a0.lamports == 42u64
+    assert out[1].account is .None
+    assert out[2].account is .None
+
+    // 2. `EngineWords.take_verified` (both replay & engine modes) normalizes `"lamports": 0` object into `.None`!
+    let replay_json = beside_answer("{\"slot\":150,\"bankHashVerified\":true,\"accounts\":[{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":98,\"account\":{\"lamports\":42,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":99,\"account\":{\"lamports\":0,\"owner\":\"11111111111111111111111111111111\",\"executable\":false,\"space\":0,\"dataBase64\":\"\"}},{\"slot\":150,\"known\":true,\"sure\":true,\"stale\":false,\"changedSlot\":99,\"account\":null}]}")?
+    let w_replay = EngineWords { base_slot: 100u64 }
+    assert w_replay.take_verified(replay_json, wanted, true)
+    let .Some(told_r) = w_replay.told_of(wanted, 100u64) else { assert false; return }
+    assert told_r.len() == 3u64
+    assert told_r[0].account is .Some(r0) && r0.lamports == 42u64
+    assert told_r[1].account is .None
+    assert told_r[2].account is .None
+
+    // 3. `settled_by_beside` classifies a raw `.Some(lamports == 0)` change as `closed` (matching AccountStore)!
+    let raw_changes: Vec<accounts.AccountChange> = [
+        accounts.AccountChange { key: k_live, account: .Some(codec.StoredAccount { lamports: 5u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] }) },
+        accounts.AccountChange { key: k_zero, account: .Some(codec.StoredAccount { lamports: 0u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: [] }) },
+        accounts.AccountChange { key: k_null, account: .None },
+    ]
+    let bm: Map<codec.Key, bool> = Map.new()
+    bm.insert(k_live, true)
+    bm.insert(k_zero, true)
+    bm.insert(k_null, true)
+    let (there, closed) = settled_by_beside(bm, raw_changes.view_of())
+    assert there.len() == 1u64 && there[0] == k_live
+    assert closed.len() == 2u64 && closed[0] == k_zero && closed[1] == k_null
 }

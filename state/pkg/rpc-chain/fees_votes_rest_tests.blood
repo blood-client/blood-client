@@ -141,6 +141,8 @@ test "getPriorityFeeEstimate getRecentPrioritizationFees and blood_getPriorityFe
     let busy = test_key(1)
     let quiet = test_key(2)
     let ctx = ChainContext.default_ctx()
+    let test_signer = proof.ProofSigner.from_seed([0x42u8; 32])
+    ctx.proof_signer = .Some(test_signer)
     ctx.fee_oracle.record_block(500, .Some(1_798_000_000_000), 3, [
         FeeTxSample { micro_lamports_per_cu: 100, writable_accounts: [] },
         FeeTxSample { micro_lamports_per_cu: 900, writable_accounts: [busy] },
@@ -356,6 +358,8 @@ test "blood extensions and REST formatters work end to end" {
     let exact = tap.ExactState.new(slot, slot)
     let sched = leaders.LeaderScheduleCache.from_turns(0, 0, [funder])
     let ctx = ChainContext.default_ctx()
+    let test_signer = proof.ProofSigner.from_seed([0x42u8; 32])
+    ctx.proof_signer = .Some(test_signer)
 
     // blood_getLive, blood_getExplorerOverview, blood_getSchedule, blood_getEpochValidators, blood_getTerminalSpoofs
     let live = try { dispatch_chain_method("blood_getLive", .Array([]), store, mut hist, exact, bmanifest, sched)? } catch { _ => .Null }
@@ -388,7 +392,7 @@ test "blood extensions and REST formatters work end to end" {
     let vr = proof.verify_tier2_account_proof_json(
         acct_proof.result,
         .Some(wallet),
-        .Some([codec.Key { bytes: ctx.proof_signer.keypair.pubkey }]),
+        .Some([codec.Key { bytes: test_signer.keypair.pubkey }]),
         .None,
         false,
     )

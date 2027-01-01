@@ -1436,6 +1436,10 @@ priv fn normalize_rpc_tx(rpc_tx: codec.JsonValue, include_meta: bool) -> codec.J
                         let .Some(ebin) = error_in_bincode(es) else { assert false; return codec.JsonValue.Null }
                         nf.push(("err", codec.JsonValue.Str(codec.base64_encode(ebin.view_of()))))
                     }
+                } else if (mf.0 == "preTokenBalances" || mf.0 == "postTokenBalances") && mf.1.is_null() {
+                    // JSON-RPC returns `null` when token balances are unknown; protobuf3 `repeated TokenBalance`
+                    // has no null/empty distinction on the wire and always decodes as `[]`.
+                    nf.push((mf.0.clone(), codec.JsonValue.Array([])))
                 } else {
                     nf.push((mf.0.clone(), clone_json(mf.1)))
                 }

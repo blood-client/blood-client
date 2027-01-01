@@ -1,0 +1,1275 @@
+/// Streaming HTTP full-snapshot doubt settler:
+/// - Streams full snapshots (134 GB+ on mainnet) directly from validator peers in memory
+///   (ZERO disk writes — statically enforced by omitting `std.sys.Fs` from the streaming transport!).
+/// - Rate-limited to at most 64 MB/s (`FULL_PICK_MAX_BPS = 64_000_000 B/s`) via `DownloadPacer`.
+/// - Preserves live zstd/bzip2/tar/AppendVec decoder state (`snapshot.StreamingFullSnapshotPicker`)
+///   across mid-stream TCP disconnects by reconnecting with `Range: bytes=<compressed_bytes>-`
+///   (+ `If-Range: <etag>`), verifying `206 Partial Content` + `Content-Range` + matching target
+///   URL / `ETag` / `Content-Length`, and continuing seamlessly without restarting from byte 0.
+/// - Cleanly switches to the next peer (restarting from byte 0) if a peer refuses `Range`
+///   (`200`, `416`, `404`, `410`), serves a corrupt archive, or fails LtHash verification.
+/// - Refreshes the live `wanted` in-doubt set concurrently against `meta_cell` so accounts written
+///   by incoming incremental layers leave `wanted` immediately and streaming aborts early if empty.
+/// - Never trusts any validator blindly: picked accounts are submitted to `layer-worker` via
+///   `FullSnapshotSettleJob` and accepted ONLY if the full-store SIMD-0215 LtHash matches the
+///   chain's afterwards; lying peers are penalized and the next honest peer is tried.
+namespace state_app
+
+// ============================================================================
+// 1. Constants, Options, & Cross-Thread Settlement Job
+// ============================================================================
+
+/// Maximum full snapshot streaming bandwidth cap: 64 MB/s (`64_000_000 B/s`).
+pub const FULL_PICK_MAX_BPS: u64 = 64_000_000u64
+/// Fixed reusable HTTP socket receive chunk size (64 KiB, flat working set).
+pub const FULL_PICK_CHUNK_BYTES: u64 = 65_536u64
+/// Hard upper bound on a full snapshot archive size (512 GiB).
+pub const FULL_PICK_MAX_ARCHIVE_BYTES: u64 = 549_755_813_888u64
+/// Default per-peer TCP connect timeout (3 s).
+pub const FULL_PICK_CONNECT_TIMEOUT_MS: u64 = 3_000u64
+/// Default per-peer HEAD / GET response header timeout (4 s).
+pub const FULL_PICK_HEAD_TIMEOUT_MS: u64 = 4_000u64
+/// Default mid-stream socket stall timeout (15 s).
+pub const FULL_PICK_STALL_TIMEOUT_MS: u64 = 15_000u64
+/// Initial reconnect backoff on mid-stream disconnect (250 ms).
+pub const FULL_PICK_RETRY_BASE_MS: u64 = 250u64
+/// Maximum reconnect backoff (5 s).
+pub const FULL_PICK_RETRY_MAX_MS: u64 = 5_000u64
+/// Consecutive mid-stream breaks without progress before switching to the next peer.
+pub const FULL_PICK_MAX_BREAKS: u32 = 12u32
+/// Bytes gained in one connection that reset the consecutive-break counter (16 MiB).
+pub const FULL_PICK_PROGRESS_RESET_BYTES: u64 = 16_777_216u64
+/// Uncompressed decode interval for refreshing the live `wanted` doubt set from `meta_cell` (1 MiB).
+pub const FULL_PICK_REFRESH_EVERY_BYTES: u64 = 1_048_576u64
+/// Cooldown penalty for a lying, corrupt, or non-Range peer (30 minutes).
+pub const FULL_PICK_PEER_PENALTY_MS: u64 = 1_800_000u64
+/// Grace delay before spawning background full-snapshot streaming after doubts appear (15 s),
+/// giving replay/engine/the next layer a window to settle first without starting a 134 GB stream.
+pub const FULL_PICK_SPAWN_GRACE_MS: u64 = 15_000u64
+/// Initial retry cooldown when a full-snapshot attempt finds no matching peer or does not settle (15 s).
+pub const FULL_PICK_RETRY_MIN_COOLDOWN_MS: u64 = 15_000u64
+/// Maximum exponential retry cooldown between full-snapshot probe rounds (5 min).
+pub const FULL_PICK_RETRY_MAX_COOLDOWN_MS: u64 = 300_000u64
+
+/// Tuning parameters for streaming full snapshot doubt settlement.
+@derive(Copy, Eq)
+pub struct FullPickOptions {
+    pub rate_limit_bps: u64
+    pub connect_timeout_ms: u64
+    pub head_timeout_ms: u64
+    pub stall_timeout_ms: u64
+    pub retry_base_ms: u64
+    pub retry_max_ms: u64
+    pub max_consecutive_breaks: u32
+    pub progress_reset_bytes: u64
+    pub refresh_every_bytes: u64
+    pub peer_penalty_ms: u64
+    pub spawn_grace_ms: u64 = FULL_PICK_SPAWN_GRACE_MS
+    pub retry_min_cooldown_ms: u64 = FULL_PICK_RETRY_MIN_COOLDOWN_MS
+    pub retry_max_cooldown_ms: u64 = FULL_PICK_RETRY_MAX_COOLDOWN_MS
+}
+
+/// Production defaults enforcing `<= 64 MB/s` pacing and bounded timeouts.
+pub fn FullPickOptions.production() -> FullPickOptions {
+    FullPickOptions {
+        rate_limit_bps: FULL_PICK_MAX_BPS,
+        connect_timeout_ms: FULL_PICK_CONNECT_TIMEOUT_MS,
+        head_timeout_ms: FULL_PICK_HEAD_TIMEOUT_MS,
+        stall_timeout_ms: FULL_PICK_STALL_TIMEOUT_MS,
+        retry_base_ms: FULL_PICK_RETRY_BASE_MS,
+        retry_max_ms: FULL_PICK_RETRY_MAX_MS,
+        max_consecutive_breaks: FULL_PICK_MAX_BREAKS,
+        progress_reset_bytes: FULL_PICK_PROGRESS_RESET_BYTES,
+        refresh_every_bytes: FULL_PICK_REFRESH_EVERY_BYTES,
+        peer_penalty_ms: FULL_PICK_PEER_PENALTY_MS,
+        spawn_grace_ms: FULL_PICK_SPAWN_GRACE_MS,
+        retry_min_cooldown_ms: FULL_PICK_RETRY_MIN_COOLDOWN_MS,
+        retry_max_cooldown_ms: FULL_PICK_RETRY_MAX_COOLDOWN_MS,
+    }
+}
+
+/// Full snapshot archive advertised by a validator peer after `HEAD` redirect resolution.
+pub struct ProbedFullOffer {
+    pub slot: u64
+    pub hash: str
+    pub filename: str
+    pub compression: str
+    pub peer_label: str
+    priv endpoint: PeerEndpoint
+    pub path: str
+    pub url: str
+    pub total_bytes: u64
+    pub etag: Option<str>
+}
+
+priv fn clone_probed_full_offer(o: ProbedFullOffer) -> ProbedFullOffer {
+    let etag_copy: Option<str> = match o.etag {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    ProbedFullOffer {
+        slot: o.slot,
+        hash: o.hash.clone(),
+        filename: o.filename.clone(),
+        compression: o.compression.clone(),
+        peer_label: o.peer_label.clone(),
+        endpoint: clone_peer_endpoint(o.endpoint),
+        path: o.path.clone(),
+        url: o.url.clone(),
+        total_bytes: o.total_bytes,
+        etag: move etag_copy,
+    }
+}
+
+/// Outcome of streaming a full snapshot from one peer.
+pub enum FullPickPeerOutcome {
+    Picked { result: snapshot.StreamingPickResult, resumes_used: u64, peer_label: str }
+    SwitchPeer { reason: str, resumes_used: u64 }
+    CorruptArchive { reason: str, resumes_used: u64 }
+    AbortedNoLongerNeeded { compressed_bytes: u64, uncompressed_bytes: u64, resumes_used: u64 }
+    Stopped
+}
+
+/// Result of attempting to verify (via full-store LtHash) and apply a picked doubt batch.
+pub enum FullPickApplyResult {
+    Applied { settled_count: u64 }
+    LtHashRejected { msg: str }
+    /// A concurrent layer introduced new in-doubt keys not covered by this stream's `wanted` set.
+    /// Honest peers MUST NOT be penalized when this occurs!
+    IncompleteDoubts { msg: str }
+    NoLongerNeeded
+}
+
+/// Reply sent from `layer-worker` back to the background `"full-snap-pick"` worker thread.
+pub enum FullSettleReply {
+    Applied { settled_count: u64 }
+    NoLongerNeeded
+    IncompleteDoubts { msg: str }
+    LtHashRejected { msg: str }
+}
+
+/// Summary report returned by `stream_pick_and_settle_across_peers`.
+pub struct FullPickRunReport {
+    pub settled: bool
+    pub aborted_unneeded: bool
+    pub stopped: bool
+    pub settled_count: u64
+    pub winning_peer: str
+    pub resumes_used: u64
+    pub peers_tried: u64
+    pub rejected_peers: Vec<str>
+    pub compressed_bytes: u64
+    pub uncompressed_bytes: u64
+    pub accounts_scanned: u64
+}
+
+/// Serialized settlement batch handed from the background `"full-snap-pick"` worker thread to
+/// `layer-worker` (preserving the single-writer invariant on `AccountStore`, `IndexStore`, and
+/// `ExactState` without ever blocking live layers during the 35-minute stream).
+pub linear struct FullSnapshotSettleJob {
+    pub snapshot_slot: u64
+    pub peer_label: str
+    pub changes: Vec<accounts.AccountChange>
+    pub reply_tx: std.sync.Sink<FullSettleReply>
+}
+
+pub fn release_full_snapshot_settle_job(move job: FullSnapshotSettleJob) {
+    let FullSnapshotSettleJob { snapshot_slot: _, peer_label: _, changes: _, reply_tx } = move job
+    let _ = reply_tx.try_send(FullSettleReply.NoLongerNeeded)
+    reply_tx.release()
+}
+
+// ============================================================================
+// 2. Full-Snapshot Peer Probing (`HEAD /snapshot.tar.bz2` / `.tar.zst` / `.tar`)
+// ============================================================================
+
+/// Returns true if ANY `Transfer-Encoding` header is non-empty (rejects chunked/duplicate TEs).
+priv fn has_any_transfer_encoding(headers: [(str, str)]) -> bool {
+    let vals = http.header_get_all(headers, "transfer-encoding")
+    for v in vals {
+        if !v.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses ALL `Content-Length` headers strictly: rejects invalid/oversized values or conflicting duplicates.
+priv fn parse_full_content_length_strict(headers: [(str, str)]) -> Result<Option<u64>, str> {
+    let vals = http.header_get_all(headers, "content-length")
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    let agreed: Option<u64> = .None
+    for raw in vals {
+        let t = raw.trim()
+        if t.is_empty() || t.len() > 20u64 {
+            return .Err("invalid Content-Length header")
+        }
+        let bs: [u8] = t
+        let .Some(val) = parse_u64_ascii_strict(bs) else {
+            return .Err("malformed Content-Length header")
+        }
+        if val > FULL_PICK_MAX_ARCHIVE_BYTES {
+            return .Err("oversized Content-Length header")
+        }
+        match agreed {
+            .None => { agreed = .Some(val) }
+            .Some(prev) => {
+                if prev != val {
+                    return .Err("conflicting duplicate Content-Length headers")
+                }
+            }
+        }
+    }
+    .Ok(agreed)
+}
+
+/// Parses ALL `ETag` headers strictly: rejects oversized values or conflicting duplicate ETags.
+priv fn parse_full_etag_strict(headers: [(str, str)]) -> Result<Option<str>, str> {
+    let vals = http.header_get_all(headers, "etag")
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    let agreed: Option<str> = .None
+    for raw in vals {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if t.len() > 256u64 {
+            return .Err("oversized ETag header")
+        }
+        match agreed {
+            .None => { agreed = .Some(t.clone()) }
+            .Some(prev) => {
+                if prev != t {
+                    return .Err("conflicting duplicate ETag headers")
+                }
+            }
+        }
+    }
+    .Ok(agreed)
+}
+
+/// Parses a single strict `Content-Range: bytes <start>-<end>/<total>` header (rejecting duplicates).
+priv fn parse_full_content_range_strict(headers: [(str, str)]) -> Result<(u64, u64, u64), str> {
+    let vals = http.header_get_all(headers, "content-range")
+    if vals.is_empty() {
+        return .Err("HTTP 206 missing Content-Range")
+    }
+    if vals.len() > 1u64 {
+        return .Err("duplicate Content-Range headers")
+    }
+    let raw = vals[0].trim()
+    if raw.len() > 128u64 || !raw.starts_with("bytes ") {
+        return .Err("malformed Content-Range header")
+    }
+    let pos: u64 = 6u64
+    let n = raw.len()
+    let dash: u64 = n
+    for i in pos..n {
+        if raw.byte(i) == '-' { dash = i; break }
+    }
+    if dash >= n || dash == pos {
+        return .Err("malformed Content-Range header")
+    }
+    let slash: u64 = n
+    for i in (dash + 1u64)..n {
+        if raw.byte(i) == '/' { slash = i; break }
+    }
+    if slash >= n || slash == dash + 1u64 || slash + 1u64 >= n {
+        return .Err("malformed Content-Range header")
+    }
+    let s_bs: [u8] = raw[pos..dash]
+    let e_bs: [u8] = raw[(dash + 1u64)..slash]
+    let t_bs: [u8] = raw[(slash + 1u64)..n]
+    let .Some(start) = parse_u64_ascii_strict(s_bs) else { return .Err("malformed Content-Range start") }
+    let .Some(end_pos) = parse_u64_ascii_strict(e_bs) else { return .Err("malformed Content-Range end") }
+    let .Some(total) = parse_u64_ascii_strict(t_bs) else { return .Err("malformed Content-Range total") }
+    if start > end_pos || end_pos >= total {
+        return .Err("invalid Content-Range bounds")
+    }
+    .Ok((start, end_pos, total))
+}
+
+priv fn head_probe_full_following_redirects(
+    start_ep: PeerEndpoint,
+    start_path: str,
+    opts: FullPickOptions,
+    stop_flag: evloop.StopFlag,
+) -> Option<HeadProbeResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur_ep = clone_peer_endpoint(start_ep)
+    let cur_path = start_path.clone()
+
+    for _ in 0u64..=LIVE_HEAL_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .None }
+        let .Some(fd) = connect_interruptible(cur_ep.host, cur_ep.port, opts.connect_timeout_ms, stop_flag) else {
+            return .None
+        }
+        // NEVER send `X-Send-Key` or any secret to snapshot peers!
+        let req_hdrs: Vec<(str, str)> = [("User-Agent", "blood-state/0.1")]
+        let wire = http.encode_http_request_host("HEAD", cur_ep.host_hdr, cur_path, req_hdrs.view_of(), [], false)
+        let ok_send = send_all_interruptible(fd, wire.view_of(), opts.head_timeout_ms, stop_flag)
+        let head_opt: Option<HttpResponseHead> = if ok_send {
+            recv_http_response_head_interruptible(fd, opts.head_timeout_ms, stop_flag)
+        } else {
+            .None
+        }
+        std.sys.Net.close_quiet(move fd)
+
+        let .Some(resp) = move head_opt else { return .None }
+        if is_redirect_status(resp.status) {
+            let .Some(loc) = http.header_get(resp.headers.view_of(), "location") else { return .None }
+            let .Some((next_ep, next_path)) = resolve_same_host_redirect(cur_ep, cur_path, loc) else { return .None }
+            cur_ep = move next_ep
+            cur_path = move next_path
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .None
+        }
+
+        let in_url = basename_from_url_path(cur_path)
+        let fname: str = if is_safe_archive_basename(in_url) && snapshot.parse_snapshot_filename(in_url).is_some() {
+            move in_url
+        } else if parse_content_disposition_filename(resp.headers.view_of()) is .Some(cd_name) {
+            move cd_name
+        } else if is_safe_archive_basename(in_url) {
+            move in_url
+        } else {
+            return .None
+        }
+
+        if has_any_transfer_encoding(resp.headers.view_of()) {
+            return .None
+        }
+        let total_bytes: u64 = match parse_full_content_length_strict(resp.headers.view_of()) {
+            .Ok(.Some(cl)) => cl,
+            .Ok(.None) => 0u64,
+            .Err(_) => return .None,
+        }
+        let etag: Option<str> = match parse_full_etag_strict(resp.headers.view_of()) {
+            .Ok(e) => move e,
+            .Err(_) => return .None,
+        }
+        let final_url = endpoint_full_url(cur_ep, cur_path)
+        return .Some(HeadProbeResult {
+            endpoint: move cur_ep,
+            path: move cur_path,
+            url: move final_url,
+            filename: move fname,
+            total_bytes,
+            etag: move etag,
+        })
+    }
+    .None
+}
+
+/// Probes every peer in `peers` for a full snapshot archive (`HEAD /snapshot.tar.bz2`, fallback
+/// `.tar.zst` / `.tar`). When `target_slot > 0`, returns ONLY peers hosting `target_slot`.
+pub fn probe_full_snapshot_peers_for_slot(
+    peers: [PeerEndpoint],
+    target_slot: u64,
+    opts: FullPickOptions,
+    stop_flag: evloop.StopFlag,
+) -> Vec<ProbedFullOffer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<ProbedFullOffer> = []
+    for i in 0u64..peers.len() {
+        if stop_flag.is_stopped() { break }
+        let ep = peers[i]
+        let p1 = join_endpoint_path(ep.base_path, "snapshot.tar.bz2")
+        let head_opt = head_probe_full_following_redirects(ep, p1, opts, stop_flag)
+        if head_opt is .None && !stop_flag.is_stopped() {
+            let p2 = join_endpoint_path(ep.base_path, "snapshot.tar.zst")
+            head_opt = head_probe_full_following_redirects(ep, p2, opts, stop_flag)
+        }
+        let .Some(head) = move head_opt else { continue }
+        let .Some(parsed) = snapshot.parse_snapshot_filename(head.filename) else { continue }
+        if parsed.is_incremental || !is_supported_layer_compression(parsed.compression) {
+            continue
+        }
+        if !is_valid_b58_hash32_strict(parsed.hash_str) {
+            continue
+        }
+        if target_slot > 0u64 && parsed.slot != target_slot {
+            continue
+        }
+        out.push(ProbedFullOffer {
+            slot: parsed.slot,
+            hash: parsed.hash_str,
+            filename: head.filename,
+            compression: parsed.compression,
+            peer_label: ep.label.clone(),
+            endpoint: head.endpoint,
+            path: head.path,
+            url: head.url,
+            total_bytes: head.total_bytes,
+            etag: head.etag,
+        })
+    }
+    out
+}
+
+// ============================================================================
+// 3. Zero-Disk Streaming HTTP GET + Exact `Range` Resume Keeping Live Decoder
+// ============================================================================
+
+priv linear enum OpenFullGetResult {
+    Opened { fd: std.os.Fd, head: HttpResponseHead, final_url: str }
+    Retry
+    PeerGone
+    Stopped
+}
+
+priv fn is_strong_etag(etag: str) -> bool {
+    !etag.is_empty() && !etag.starts_with("W/") && !etag.starts_with("w/")
+}
+
+priv fn open_full_get_following_redirects(
+    offer: ProbedFullOffer,
+    from_offset: u64,
+    expected_etag: Option<str>,
+    opts: FullPickOptions,
+    stop_flag: evloop.StopFlag,
+) -> OpenFullGetResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur_ep = clone_peer_endpoint(offer.endpoint)
+    let cur_path = offer.path.clone()
+
+    for _ in 0u64..=LIVE_HEAL_MAX_REDIRECTS {
+        if stop_flag.is_stopped() { return .Stopped }
+        let .Some(fd) = connect_interruptible(cur_ep.host, cur_ep.port, opts.connect_timeout_ms, stop_flag) else {
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+
+        // Clean GET headers — NEVER send `X-Send-Key` to snapshot peers!
+        let hdrs: Vec<(str, str)> = [("User-Agent", "blood-state/0.1")]
+        if from_offset > 0u64 {
+            hdrs.push(("Range", "bytes=${from_offset}-"))
+            if expected_etag is .Some(et) {
+                if is_strong_etag(et) {
+                    hdrs.push(("If-Range", et.clone()))
+                }
+            }
+        }
+        let wire = http.encode_http_request_host("GET", cur_ep.host_hdr, cur_path, hdrs.view_of(), [], false)
+        if !send_all_interruptible(fd, wire.view_of(), opts.head_timeout_ms, stop_flag) {
+            std.sys.Net.close_quiet(move fd)
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+        let .Some(head) = recv_http_response_head_interruptible(fd, opts.head_timeout_ms, stop_flag) else {
+            std.sys.Net.close_quiet(move fd)
+            return if stop_flag.is_stopped() { .Stopped } else { .Retry }
+        }
+
+        if is_redirect_status(head.status) {
+            std.sys.Net.close_quiet(move fd)
+            let .Some(loc) = http.header_get(head.headers.view_of(), "location") else { return .PeerGone }
+            let .Some((next_ep, next_path)) = resolve_same_host_redirect(cur_ep, cur_path, loc) else { return .PeerGone }
+            cur_ep = move next_ep
+            cur_path = move next_path
+            continue
+        }
+
+        let final_url = endpoint_full_url(cur_ep, cur_path)
+        return .Opened { fd: move fd, head: move head, final_url: move final_url }
+    }
+    .PeerGone
+}
+
+priv fn full_pick_backoff_ms(breaks: u32, opts: FullPickOptions) -> u64 {
+    let shift: u32 = if breaks <= 1u32 { 0u32 } else if breaks - 1u32 > 8u32 { 8u32 } else { breaks - 1u32 }
+    std.num.min(opts.retry_base_ms.saturating_mul(1u64 << shift.to_u64()), opts.retry_max_ms)
+}
+
+/// Streams a full snapshot directly from `offer` completely in memory (ZERO `std.sys.Fs` effect —
+/// statically incapable of writing the 134 GB archive to disk!), enforcing `opts.rate_limit_bps`
+/// (`<= 64 MB/s`), resuming mid-stream TCP breaks via `Range: bytes=<compressed_bytes>-` while
+/// keeping the EXACT SAME live zstd/bzip2 + tar + AppendVec picker state, and refreshing the
+/// `wanted` doubt set via `check_wanted` so concurrent live layers shrink or abort streaming early.
+pub fn stream_pick_full_snapshot_from_peer(
+    offer: ProbedFullOffer,
+    expected_slot: u64,
+    wanted: [codec.Key],
+    opts: FullPickOptions,
+    stop_flag: evloop.StopFlag,
+    check_wanted: (mut snapshot.StreamingFullSnapshotPicker) -> bool,
+) -> FullPickPeerOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop_flag.is_stopped() {
+        return FullPickPeerOutcome.Stopped
+    }
+    if wanted.is_empty() {
+        return FullPickPeerOutcome.AbortedNoLongerNeeded {
+            compressed_bytes: 0u64,
+            uncompressed_bytes: 0u64,
+            resumes_used: 0u64,
+        }
+    }
+
+    let picker = snapshot.StreamingFullSnapshotPicker.new(expected_slot, wanted)
+    let pacer = DownloadPacer.new(opts.rate_limit_bps, now_monotonic_ns())
+    let recv_buf = std.bytes.Bytes.with_capacity(FULL_PICK_CHUNK_BYTES)
+
+    let target_url: str = offer.url.clone()
+    let expected_total: u64 = offer.total_bytes
+    let expected_etag: Option<str> = match offer.etag {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    let resumes_used: u64 = 0u64
+    let consecutive_breaks: u32 = 0u32
+    let next_refresh_unpacked: u64 = opts.refresh_every_bytes
+
+    while !stop_flag.is_stopped() {
+        if !check_wanted(mut picker) || picker.is_wanted_empty() {
+            return FullPickPeerOutcome.AbortedNoLongerNeeded {
+                compressed_bytes: picker.compressed_bytes_fed(),
+                uncompressed_bytes: picker.uncompressed_bytes_decoded(),
+                resumes_used,
+            }
+        }
+
+        let offset = picker.compressed_bytes_fed()
+        let etag_arg: Option<str> = match expected_etag {
+            .Some(e) => .Some(e.clone()),
+            .None => .None,
+        }
+        let opened = open_full_get_following_redirects(offer, offset, etag_arg, opts, stop_flag)
+        let (sock_fd, resp, final_url) = match move opened {
+            .Opened { fd, head, final_url } => (move fd, move head, move final_url),
+            .Stopped => return FullPickPeerOutcome.Stopped,
+            .PeerGone => return FullPickPeerOutcome.SwitchPeer { reason: "redirect/peer unavailable", resumes_used },
+            .Retry => {
+                consecutive_breaks += 1u32
+                if consecutive_breaks >= opts.max_consecutive_breaks {
+                    return FullPickPeerOutcome.SwitchPeer { reason: "connect/header retries exhausted", resumes_used }
+                }
+                heal_sleep_ms_interruptible(full_pick_backoff_ms(consecutive_breaks, opts), stop_flag)
+                continue
+            },
+        }
+
+        // Verify target URL stability across Range resumes so a peer redirecting to a different snapshot fails over.
+        if !target_url.is_empty() && final_url != target_url {
+            std.sys.Net.close_quiet(move sock_fd)
+            return FullPickPeerOutcome.SwitchPeer { reason: "peer redirect target changed mid-stream", resumes_used }
+        }
+        if target_url.is_empty() {
+            target_url = final_url.clone()
+        }
+
+        // Reject chunked or duplicate transfer encoding on snapshot archive streams so byte offsets stay exact.
+        if has_any_transfer_encoding(resp.headers.view_of()) {
+            std.sys.Net.close_quiet(move sock_fd)
+            return FullPickPeerOutcome.SwitchPeer { reason: "unsupported transfer-encoding", resumes_used }
+        }
+
+        let cl_opt: Option<u64> = match parse_full_content_length_strict(resp.headers.view_of()) {
+            .Ok(v) => v,
+            .Err(emsg) => {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer { reason: move emsg, resumes_used }
+            },
+        }
+        let resp_etag: Option<str> = match parse_full_etag_strict(resp.headers.view_of()) {
+            .Ok(v) => move v,
+            .Err(emsg) => {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer { reason: move emsg, resumes_used }
+            },
+        }
+
+        if offset > 0u64 {
+            // If `expected_total == 0` and tar already hit EOF before TCP dropped, HTTP 416 proves
+            // `offset` was truly EOF on the peer — verify outer frame & finish cleanly now!
+            if resp.status == 416u16 && expected_total == 0u64 && picker.tar_reached_eof() {
+                std.sys.Net.close_quiet(move sock_fd)
+                match try picker.finish() {
+                    .Ok(result) => return FullPickPeerOutcome.Picked {
+                        result: move result,
+                        resumes_used,
+                        peer_label: offer.peer_label.clone(),
+                    },
+                    .Err(err) => return FullPickPeerOutcome.CorruptArchive {
+                        reason: snapshot_err_msg(err),
+                        resumes_used,
+                    },
+                }
+            }
+            // Resuming live decoder state strictly requires HTTP 206 Partial Content with exact matching Content-Range!
+            if resp.status == 200u16 || resp.status == 416u16 || resp.status == 404u16 || resp.status == 410u16 {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer {
+                    reason: "peer refused Range resume (HTTP ${resp.status})",
+                    resumes_used,
+                }
+            }
+            if resp.status != 206u16 {
+                std.sys.Net.close_quiet(move sock_fd)
+                consecutive_breaks += 1u32
+                if consecutive_breaks >= opts.max_consecutive_breaks {
+                    return FullPickPeerOutcome.SwitchPeer {
+                        reason: "unexpected HTTP ${resp.status} during Range resume",
+                        resumes_used,
+                    }
+                }
+                heal_sleep_ms_interruptible(full_pick_backoff_ms(consecutive_breaks, opts), stop_flag)
+                continue
+            }
+            let (cr_start, cr_end, cr_total) = match parse_full_content_range_strict(resp.headers.view_of()) {
+                .Ok(triple) => triple,
+                .Err(emsg) => {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.SwitchPeer { reason: move emsg, resumes_used }
+                },
+            }
+            if cr_start != offset || cr_total == 0u64 || cr_end != cr_total - 1u64 || cr_total > FULL_PICK_MAX_ARCHIVE_BYTES {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer { reason: "Content-Range start/end/total mismatch", resumes_used }
+            }
+            if expected_total > 0u64 && cr_total != expected_total {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer { reason: "snapshot Content-Range total changed mid-stream", resumes_used }
+            }
+            expected_total = cr_total
+            let expected_range_len = (cr_end - cr_start) + 1u64
+            if cl_opt is .Some(cl) {
+                if cl != expected_range_len {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.SwitchPeer { reason: "Content-Length disagrees with Content-Range", resumes_used }
+                }
+            }
+            if expected_etag is .Some(prev_et) {
+                match resp_etag {
+                    .Some(now_et) => {
+                        if prev_et != now_et {
+                            std.sys.Net.close_quiet(move sock_fd)
+                            return FullPickPeerOutcome.SwitchPeer { reason: "peer ETag changed mid-stream", resumes_used }
+                        }
+                    },
+                    .None => {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.SwitchPeer { reason: "peer dropped ETag on Range resume", resumes_used }
+                    },
+                }
+            }
+            resumes_used += 1u64
+        } else {
+            // Initial connection from byte 0.
+            if resp.status == 404u16 || resp.status == 410u16 || resp.status == 416u16 {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.SwitchPeer { reason: "peer returned HTTP ${resp.status}", resumes_used }
+            }
+            if resp.status != 200u16 {
+                std.sys.Net.close_quiet(move sock_fd)
+                consecutive_breaks += 1u32
+                if consecutive_breaks >= opts.max_consecutive_breaks {
+                    return FullPickPeerOutcome.SwitchPeer { reason: "peer returned HTTP ${resp.status}", resumes_used }
+                }
+                heal_sleep_ms_interruptible(full_pick_backoff_ms(consecutive_breaks, opts), stop_flag)
+                continue
+            }
+            if cl_opt is .Some(cl) {
+                if cl == 0u64 {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.CorruptArchive { reason: "empty Content-Length", resumes_used }
+                }
+                if expected_total > 0u64 && cl != expected_total {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.SwitchPeer { reason: "GET Content-Length disagrees with HEAD", resumes_used }
+                }
+                expected_total = cl
+            }
+            if expected_etag is .Some(prev_et) {
+                match resp_etag {
+                    .Some(now_et) => {
+                        if prev_et != now_et {
+                            std.sys.Net.close_quiet(move sock_fd)
+                            return FullPickPeerOutcome.SwitchPeer { reason: "GET ETag disagrees with HEAD", resumes_used }
+                        }
+                    },
+                    .None => {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.SwitchPeer { reason: "GET dropped ETag advertised by HEAD", resumes_used }
+                    },
+                }
+            } else if resp_etag is .Some(now_et) {
+                expected_etag = .Some(now_et.clone())
+            }
+        }
+
+        // Stream compressed chunks from socket directly into LIVE `picker` (reusing fixed 64 KiB `recv_buf`).
+        let bytes_gained: u64 = 0u64
+        let conn_broken = false
+        recv_buf.clear()
+        if !resp.initial_body.is_empty() {
+            recv_buf.push_bytes(resp.initial_body.view_of())
+        }
+
+        loop {
+            if stop_flag.is_stopped() {
+                std.sys.Net.close_quiet(move sock_fd)
+                return FullPickPeerOutcome.Stopped
+            }
+
+            if !recv_buf.is_empty() {
+                let chunk = recv_buf.view_of()
+                let clen = chunk.len()
+                if expected_total > 0u64 && clen > expected_total.saturating_sub(picker.compressed_bytes_fed()) {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.CorruptArchive {
+                        reason: "peer sent more bytes than declared Content-Length",
+                        resumes_used,
+                    }
+                }
+
+                // Rate-limit wire consumption to <= 64 MB/s (`opts.rate_limit_bps`).
+                if opts.rate_limit_bps > 0u64 {
+                    pacer.pace(clen, stop_flag)
+                    if stop_flag.is_stopped() {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.Stopped
+                    }
+                }
+
+                // Feed compressed bytes straight into the LIVE zstd + tar + AppendVec picker,
+                // checking `stop_flag` on every decompression step so shutdown never stalls!
+                let push_res = try picker.push_compressed_interruptible(chunk, { => stop_flag.is_stopped() })
+                recv_buf.clear()
+                match push_res {
+                    .Ok(true) => {}
+                    .Ok(false) => {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.Stopped
+                    },
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.CorruptArchive {
+                            reason: snapshot_err_msg(err),
+                            resumes_used,
+                        }
+                    },
+                }
+                bytes_gained = bytes_gained.saturating_add(clen)
+
+                // Periodically refresh live `wanted` set against concurrent incremental layers!
+                if opts.refresh_every_bytes > 0u64 && picker.uncompressed_bytes_decoded() >= next_refresh_unpacked {
+                    next_refresh_unpacked = picker.uncompressed_bytes_decoded().saturating_add(opts.refresh_every_bytes)
+                    if !check_wanted(mut picker) || picker.is_wanted_empty() {
+                        std.sys.Net.close_quiet(move sock_fd)
+                        return FullPickPeerOutcome.AbortedNoLongerNeeded {
+                            compressed_bytes: picker.compressed_bytes_fed(),
+                            uncompressed_bytes: picker.uncompressed_bytes_decoded(),
+                            resumes_used,
+                        }
+                    }
+                }
+            }
+
+            if expected_total > 0u64 && picker.compressed_bytes_fed() >= expected_total {
+                std.sys.Net.close_quiet(move sock_fd)
+                match try picker.finish() {
+                    .Ok(result) => return FullPickPeerOutcome.Picked {
+                        result: move result,
+                        resumes_used,
+                        peer_label: offer.peer_label.clone(),
+                    },
+                    .Err(err) => return FullPickPeerOutcome.CorruptArchive {
+                        reason: snapshot_err_msg(err),
+                        resumes_used,
+                    },
+                }
+            }
+
+            let want = if expected_total > 0u64 {
+                std.num.min(FULL_PICK_CHUNK_BYTES, expected_total - picker.compressed_bytes_fed())
+            } else {
+                FULL_PICK_CHUNK_BYTES
+            }
+            match recv_some_interruptible(sock_fd, mut recv_buf, want, opts.stall_timeout_ms, stop_flag) {
+                .Bytes(_) => {},
+                .Eof => {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    if expected_total > 0u64 && picker.compressed_bytes_fed() == expected_total {
+                        match try picker.finish() {
+                            .Ok(result) => return FullPickPeerOutcome.Picked {
+                                result: move result,
+                                resumes_used,
+                                peer_label: offer.peer_label.clone(),
+                            },
+                            .Err(err) => return FullPickPeerOutcome.CorruptArchive {
+                                reason: snapshot_err_msg(err),
+                                resumes_used,
+                            },
+                        }
+                    }
+                    if expected_total == 0u64 && picker.outer_stream_at_clean_end() {
+                        match try picker.finish() {
+                            .Ok(result) => return FullPickPeerOutcome.Picked {
+                                result: move result,
+                                resumes_used,
+                                peer_label: offer.peer_label.clone(),
+                            },
+                            .Err(err) => return FullPickPeerOutcome.CorruptArchive {
+                                reason: snapshot_err_msg(err),
+                                resumes_used,
+                            },
+                        }
+                    }
+                    conn_broken = true
+                    break
+                },
+                .TimedOut | .Error => {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    conn_broken = true
+                    break
+                },
+                .Stopped => {
+                    std.sys.Net.close_quiet(move sock_fd)
+                    return FullPickPeerOutcome.Stopped
+                },
+            }
+        }
+
+        if conn_broken {
+            if bytes_gained >= opts.progress_reset_bytes {
+                consecutive_breaks = 0u32
+            }
+            consecutive_breaks += 1u32
+            if consecutive_breaks >= opts.max_consecutive_breaks {
+                return FullPickPeerOutcome.SwitchPeer {
+                    reason: "mid-stream disconnects exceeded retry budget",
+                    resumes_used,
+                }
+            }
+            heal_sleep_ms_interruptible(full_pick_backoff_ms(consecutive_breaks, opts), stop_flag)
+        }
+    }
+
+    FullPickPeerOutcome.Stopped
+}
+
+// ============================================================================
+// 4. Multi-Peer Failover + Lying-Peer Penalty + LtHash Verification Loop
+// ============================================================================
+
+/// Streams the full snapshot of `expected_slot` across candidate `offers` (skipping penalized peers),
+/// keeping live decoder state across `Range` resumes on each peer, failing over cleanly from byte 0
+/// on non-Range / corrupt / lying peers, and calling `try_apply` to enforce full-store LtHash verification.
+pub fn stream_pick_and_settle_across_peers(
+    offers: [ProbedFullOffer],
+    expected_slot: u64,
+    wanted: [codec.Key],
+    opts: FullPickOptions,
+    mut penalized_peers: Map<str, u64>,
+    stop_flag: evloop.StopFlag,
+    check_wanted: (mut snapshot.StreamingFullSnapshotPicker) -> bool,
+    try_apply: (move snapshot.StreamingPickResult, str) -> FullPickApplyResult,
+) -> FullPickRunReport needs { std.sys.Fs, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    stream_pick_and_settle_across_peers_dynamic(
+        offers,
+        expected_slot,
+        opts,
+        mut penalized_peers,
+        stop_flag,
+        { => wanted.to_vec() },
+        check_wanted,
+        try_apply,
+    )
+}
+
+/// Same as `stream_pick_and_settle_across_peers`, refreshing the live `wanted` in-doubt set via
+/// `refresh_wanted()` before EVERY peer attempt and retrying cleanly without penalizing an honest
+/// peer when a concurrent layer added new doubts mid-stream (`.IncompleteDoubts`).
+pub fn stream_pick_and_settle_across_peers_dynamic(
+    offers: [ProbedFullOffer],
+    expected_slot: u64,
+    opts: FullPickOptions,
+    mut penalized_peers: Map<str, u64>,
+    stop_flag: evloop.StopFlag,
+    refresh_wanted: () -> Vec<codec.Key>,
+    check_wanted: (mut snapshot.StreamingFullSnapshotPicker) -> bool,
+    try_apply: (move snapshot.StreamingPickResult, str) -> FullPickApplyResult,
+) -> FullPickRunReport needs { std.sys.Fs, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let report = FullPickRunReport {
+        settled: false,
+        aborted_unneeded: false,
+        stopped: false,
+        settled_count: 0u64,
+        winning_peer: "",
+        resumes_used: 0u64,
+        peers_tried: 0u64,
+        rejected_peers: [],
+        compressed_bytes: 0u64,
+        uncompressed_bytes: 0u64,
+        accounts_scanned: 0u64,
+    }
+
+    let now_ms = now_monotonic_ms()
+    for i in 0u64..offers.len() {
+        if stop_flag.is_stopped() {
+            report.stopped = true
+            return report
+        }
+        let offer = offers[i]
+        if penalized_peers.get_cloned(offer.peer_label) is .Some(until_ms) {
+            if now_ms < until_ms {
+                continue
+            }
+        }
+
+        // Allow at most 1 clean retry on the SAME honest peer if a concurrent layer added new doubts
+        // mid-stream (`.IncompleteDoubts`), refreshing `wanted` before every attempt!
+        let peer_retries: u32 = 0u32
+        loop {
+            if stop_flag.is_stopped() {
+                report.stopped = true
+                return report
+            }
+            let cur_wanted = refresh_wanted()
+            if cur_wanted.is_empty() {
+                report.aborted_unneeded = true
+                return report
+            }
+            report.peers_tried += 1u64
+            match stream_pick_full_snapshot_from_peer(offer, expected_slot, cur_wanted.view_of(), opts, stop_flag, check_wanted) {
+                .Picked { result, resumes_used, peer_label } => {
+                    let comp = result.compressed_bytes
+                    let uncomp = result.uncompressed_bytes
+                    let scanned = result.accounts_scanned
+                    match try_apply(move result, peer_label.clone()) {
+                        .Applied { settled_count } => {
+                            report.settled = true
+                            report.settled_count = settled_count
+                            report.winning_peer = move peer_label
+                            report.resumes_used = resumes_used
+                            report.compressed_bytes = comp
+                            report.uncompressed_bytes = uncomp
+                            report.accounts_scanned = scanned
+                            return report
+                        },
+                        .NoLongerNeeded => {
+                            report.aborted_unneeded = true
+                            report.resumes_used = resumes_used
+                            report.compressed_bytes = comp
+                            report.uncompressed_bytes = uncomp
+                            report.accounts_scanned = scanned
+                            return report
+                        },
+                        .IncompleteDoubts { msg: _ } => {
+                            // Do NOT penalize an honest peer when a concurrent layer introduced new doubts!
+                            if peer_retries < 1u32 {
+                                peer_retries += 1u32
+                                continue
+                            }
+                            return report
+                        },
+                        .LtHashRejected { msg: _ } => {
+                            penalized_peers.insert(peer_label.clone(), now_monotonic_ms().saturating_add(opts.peer_penalty_ms))
+                            report.rejected_peers.push(move peer_label)
+                            break
+                        },
+                    }
+                },
+                .SwitchPeer { reason: _, resumes_used: _ } | .CorruptArchive { reason: _, resumes_used: _ } => {
+                    penalized_peers.insert(offer.peer_label.clone(), now_monotonic_ms().saturating_add(opts.peer_penalty_ms))
+                    report.rejected_peers.push(offer.peer_label.clone())
+                    break
+                },
+                .AbortedNoLongerNeeded { compressed_bytes, uncompressed_bytes, resumes_used } => {
+                    report.aborted_unneeded = true
+                    report.compressed_bytes = compressed_bytes
+                    report.uncompressed_bytes = uncompressed_bytes
+                    report.resumes_used = resumes_used
+                    return report
+                },
+                .Stopped => {
+                    report.stopped = true
+                    return report
+                },
+            }
+        }
+    }
+    report
+}
+
+// ============================================================================
+// 5. Linux `/proc/self/status` `VmRSS` Reader (Flat-Memory Proof Helper)
+// ============================================================================
+
+/// Reads current process resident memory (`VmRSS`, in KiB) from `/proc/self/status`.
+pub fn read_proc_self_vm_rss_kib() -> Option<u64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return .None }
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bytes[end] != '\n' { end += 1u64 }
+        let line = text[pos..end]
+        if line.starts_with("VmRSS:") {
+            let p: u64 = 6u64
+            while p < line.len() && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1u64 }
+            let val: u64 = 0u64
+            let saw = false
+            while p < line.len() && line.byte(p) >= '0' && line.byte(p) <= '9' {
+                saw = true
+                val = val.saturating_mul(10u64).saturating_add((line.byte(p) - '0').to_u64())
+                p += 1u64
+            }
+            if saw { return .Some(val) }
+            return .None
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+// ============================================================================
+// 6. Background `"full-snap-pick"` Worker Thread Spawned from `live_heal.blood`
+// ============================================================================
+
+priv linear struct FullPickBgArg {
+    peers: Vec<PeerEndpoint>
+    target_slot: u64
+    wanted: Vec<codec.Key>
+    opts: FullPickOptions
+    penalized: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
+    settle_tx: std.sync.Sink<FullSnapshotSettleJob>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    done_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_full_pick_bg_arg(move arg: FullPickBgArg) {
+    let FullPickBgArg {
+        peers: _,
+        target_slot: _,
+        wanted: _,
+        opts: _,
+        penalized,
+        settle_tx,
+        meta_cell,
+        done_flag,
+        stop_flag,
+    } = move arg
+    std.sync.Shared.release_mutex(move penalized)
+    settle_tx.release()
+    meta_cell.release()
+    std.sync.Shared.release_atomic(move done_flag)
+    stop_flag.release()
+}
+
+priv fn clone_penalty_map(m: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.with_capacity(m.len())
+    let ks = m.keys_view()
+    let vs = m.values_view()
+    for i in 0u64..ks.len() {
+        out.insert(ks[i].clone(), vs[i])
+    }
+    out
+}
+
+priv fn send_settle_job_interruptible(
+    settle_tx: std.sync.Sink<FullSnapshotSettleJob>,
+    move first_job: FullSnapshotSettleJob,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Clock } {
+    let cur = move first_job
+    for _ in 0u64..40u64 {
+        if stop_flag.is_stopped() {
+            release_full_snapshot_settle_job(move cur)
+            return false
+        }
+        match settle_tx.try_send(move cur) {
+            .Ok(_) => return true,
+            .Err(.Closed(ret_job)) => {
+                release_full_snapshot_settle_job(move ret_job)
+                return false
+            },
+            .Err(.Full(ret_job)) => {
+                cur = move ret_job
+                heal_sleep_ms_interruptible(25u64, stop_flag)
+            },
+        }
+    }
+    release_full_snapshot_settle_job(move cur)
+    false
+}
+
+priv fn full_pick_bg_entry(
+    move arg: FullPickBgArg,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let FullPickBgArg {
+        peers,
+        target_slot,
+        wanted,
+        opts,
+        penalized,
+        settle_tx,
+        meta_cell,
+        done_flag,
+        stop_flag,
+    } = move arg
+    defer {
+        done_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        std.sync.Shared.release_mutex(move penalized)
+        settle_tx.release()
+        meta_cell.release()
+        std.sync.Shared.release_atomic(move done_flag)
+        stop_flag.release()
+    }
+
+    if stop_flag.is_stopped() || peers.is_empty() || target_slot == 0u64 || wanted.is_empty() {
+        return 0u64
+    }
+
+    let offers = probe_full_snapshot_peers_for_slot(peers.view_of(), target_slot, opts, stop_flag)
+    if offers.is_empty() || stop_flag.is_stopped() {
+        return 0u64
+    }
+
+    let local_penalties = penalized.with_mutex { m => clone_penalty_map(m) }
+    let report = stream_pick_and_settle_across_peers_dynamic(
+        offers.view_of(),
+        target_slot,
+        opts,
+        mut local_penalties,
+        stop_flag,
+        { =>
+            // Refresh the live `wanted` doubt set before every peer attempt so any doubts added by
+            // concurrent layers are picked up without penalizing honest peers!
+            let mv_ref = meta_cell.load()
+            let cur_keys: Vec<codec.Key> = mv_ref.with { mv =>
+                if mv.base_slot > 0u64 && mv.base_slot != target_slot && mv.exact_slot != target_slot {
+                    return []
+                }
+                let pairs = mv.exact.copy_lost_entries()
+                let ks: Vec<codec.Key> = Vec.with_capacity(pairs.len())
+                for i in 0u64..pairs.len() { ks.push(pairs[i].0) }
+                move ks
+            }
+            std.sync.Shared.release(move mv_ref)
+            move cur_keys
+        },
+        { mut picker =>
+            // Live lock-free refresh against `meta_cell`: any account written by a newer layer leaves
+            // `wanted` immediately, and if `wanted` drains to empty or `base_slot` moves on, abort!
+            let mv_ref = meta_cell.load()
+            let keep_going = mv_ref.with { mv =>
+                if mv.base_slot > 0u64 && mv.base_slot != target_slot && mv.exact_slot != target_slot {
+                    return false
+                }
+                if mv.lost_count == 0u64 {
+                    return false
+                }
+                let rem = picker.retain_wanted { k => mv.exact.is_in_doubt(k) }
+                rem > 0u64
+            }
+            std.sync.Shared.release(move mv_ref)
+            keep_going
+        },
+        { move picked, peer_label =>
+            if stop_flag.is_stopped() {
+                return FullPickApplyResult.NoLongerNeeded
+            }
+            let reply_ch = std.sync.Channel.new<FullSettleReply>(1u64)
+            defer reply_ch.release()
+            let job = FullSnapshotSettleJob {
+                snapshot_slot: target_slot,
+                peer_label: peer_label.clone(),
+                changes: move picked.changes,
+                reply_tx: reply_ch.sink(),
+            }
+            if !send_settle_job_interruptible(settle_tx, move job, stop_flag) {
+                return FullPickApplyResult.NoLongerNeeded
+            }
+            // Wait interruptibly for `layer-worker` to LtHash-verify and commit (or reject!).
+            loop {
+                if stop_flag.is_stopped() {
+                    return FullPickApplyResult.NoLongerNeeded
+                }
+                match reply_ch.recv_timeout(50_000_000u64) {
+                    .Ok(.Applied { settled_count }) => return FullPickApplyResult.Applied { settled_count },
+                    .Ok(.NoLongerNeeded) => return FullPickApplyResult.NoLongerNeeded,
+                    .Ok(.IncompleteDoubts { msg }) => {
+                        std.sys.Stdio.eprintln("full-snap-pick: concurrent layer added doubts during stream from ${peer_label} for slot ${target_slot}: ${msg}")
+                        return FullPickApplyResult.IncompleteDoubts { msg: msg.clone() }
+                    },
+                    .Ok(.LtHashRejected { msg }) => {
+                        std.sys.Stdio.eprintln("full-snap-pick: peer ${peer_label} rejected for slot ${target_slot}: ${msg}")
+                        return FullPickApplyResult.LtHashRejected { msg: msg.clone() }
+                    },
+                    .Err(.Timeout) => {},
+                    .Err(.Closed) => return FullPickApplyResult.NoLongerNeeded,
+                }
+            }
+        },
+    )
+
+    // Persist any newly penalized peers back to the shared coordinator penalty map.
+    penalized.with_mutex { mut shared_m =>
+        let ks = local_penalties.keys_view()
+        let vs = local_penalties.values_view()
+        for i in 0u64..ks.len() {
+            shared_m.insert(ks[i].clone(), vs[i])
+        }
+    }
+
+    if report.settled {
+        std.sys.Stdio.eprintln("full-snap-pick: settled ${report.settled_count} accounts at slot ${target_slot} from ${report.winning_peer} (compressed=${report.compressed_bytes}B uncompressed=${report.uncompressed_bytes}B resumes=${report.resumes_used})")
+        return report.settled_count
+    }
+    0u64
+}
+
+priv linear struct ActiveFullPick {
+    target_slot: u64
+    done_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<u64>
+}
+
+priv fn spawn_full_snapshot_pick_worker(
+    peers: [PeerEndpoint],
+    target_slot: u64,
+    move wanted: Vec<codec.Key>,
+    opts: FullPickOptions,
+    penalized: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    settle_tx: std.sync.Sink<FullSnapshotSettleJob>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<ActiveFullPick> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    if peers.is_empty() || target_slot == 0u64 || wanted.is_empty() || stop_flag.is_stopped() {
+        return .None
+    }
+    let peers_copy: Vec<PeerEndpoint> = Vec.with_capacity(peers.len())
+    for i in 0u64..peers.len() {
+        peers_copy.push(clone_peer_endpoint(peers[i]))
+    }
+    let done_flag = std.sync.Shared.new_atomic(0u64)
+    let arg = FullPickBgArg {
+        peers: move peers_copy,
+        target_slot,
+        wanted: move wanted,
+        opts,
+        penalized: penalized.share(),
+        settle_tx: settle_tx.share(),
+        meta_cell: meta_cell.share(),
+        done_flag: done_flag.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("full-snap-pick"), stack_bytes: .None },
+        full_pick_bg_entry,
+    ) {
+        .Ok(t) => .Some(ActiveFullPick {
+            target_slot,
+            done_flag: move done_flag,
+            thread: move t,
+        }),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_full_pick_bg_arg(move ret)
+            std.sync.Shared.release_atomic(move done_flag)
+            .None
+        },
+    }
+}

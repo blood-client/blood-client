@@ -53,7 +53,7 @@ pub struct StateServer {
     pub rpc_ctx: streams.WsRpcContext
     pub fee_oracle: rpc_chain.FeeOracle
     pub zk: compressed.ZkState
-    pub proof_signer: proof.ProofSigner
+    pub proof_signer: Option<proof.ProofSigner>
     pub proof_store: proof.ShredProofStore
     pub hub: streams.SubscriptionHub
     pub shredstream: streams.ShredstreamHub
@@ -111,6 +111,7 @@ pub fn StateServer.open(cfg: ServerConfig) -> StateServer needs { std.sys.Fs } f
     } catch {
         _ => fail AppError.History { msg: "failed opening HistoryStore in $hist_dir" },
     }
+    hist.set_summary_most_gb(cfg.summary_most_gb)
     // The file with everything grows by 2 KB a block, so it is written twice an hour and not every two minutes.
     hist.set_chain_delta_compact_interval(CHAIN_DELTA_RECORDS)
 
@@ -162,80 +163,20 @@ pub fn StateServer.open(cfg: ServerConfig) -> StateServer needs { std.sys.Fs } f
         idx.set_total_supply(restored_bank.capitalization)
     }
 
-    let exact = restore_exact_and_prints(cfg.state_dir, accts_dir, mut store, exact_slot, base_slot, restored_full_slot)
+    let (exact, restored_exact_ok) = finish_restore_exact_and_prints(
+        tap.load_exact_meta(cfg.state_dir),
+        accts_dir,
+        mut store,
+        exact_slot,
+        base_slot,
+        restored_full_slot,
+    )
     let fee_oracle = rpc_chain.FeeOracle.new()
 
-    // Replay recent canonical history blocks into `FeeOracle`, and replay canonical blocks strictly
-    // above `exact_slot` into `ExactState` so `contiguous_slot`, `tip_slot`, and `touched` survive restart!
+    // Restore recent canonical history blocks into `FeeOracle` and post-`exact_slot` `ExactState`
+    // from `boot_checkpoint.bin` (+ incremental tail catch-up) or the fast cached-ALT fallback.
+    let _ = boot_replay_history_fast(cfg.state_dir, exact_slot, store, hist, mut exact, mut fee_oracle)
     let htip = hist.tip_slot()
-    let hfirst = hist.first_available_slot()
-    if htip > 0u64 && hfirst > 0u64 && hfirst <= htip {
-        let fee_floor = if htip > 150u64 { std.num.max(hfirst, htip - 150u64) } else { hfirst }
-        let replay_start = if exact_slot > 0u64 {
-            std.num.min(fee_floor, std.num.max(hfirst, exact_slot + 1u64))
-        } else {
-            fee_floor
-        }
-        // An hour of blocks at most. Without the way back to X no layer on another base can follow, so this must not be tight: a full snapshot
-        // takes the peers minutes, and a database that was stopped meanwhile would stand still.
-        let bounded_start = if htip > BOOT_BLOCKS_BACK { std.num.max(replay_start, htip - BOOT_BLOCKS_BACK) } else { replay_start }
-        let cur = bounded_start
-        while cur <= htip {
-            if hist.blockhash_at(cur) is .Some(_) {
-                if (try hist.get_block(cur)) is .Ok(.Some(blk)) {
-                    let fee_samples: Vec<rpc_chain.FeeTxSample> = []
-                    let written_keys: Vec<codec.Key> = []
-                    let all_read = true
-                    let open: Vec<tap.OpenLookup> = []
-                    let appended: Vec<(codec.Key, Vec<codec.Key>)> = []
-                    for ti in 0u64..blk.txs.len() {
-                        match try codec.parse_transaction(blk.txs[ti].raw_tx.view_of()) {
-                            .Ok(ptx) => {
-                                let wkeys = collect_tx_writable_keys(ptx, store, hist, exact, mut open)
-                                for t in move tap.appended_tables_of(ptx) { appended.push(move t) }
-                                for wi in 0u64..wkeys.len() {
-                                    written_keys.push(wkeys[wi])
-                                }
-                                let cu_price = rpc_chain.tx_cu_price_micro_lamports(ptx)
-                                fee_samples.push(rpc_chain.FeeTxSample {
-                                    micro_lamports_per_cu: cu_price,
-                                    writable_accounts: move wkeys,
-                                })
-                            },
-                            .Err(_) => {
-                                all_read = false
-                            },
-                        }
-                    }
-                    if cur >= fee_floor {
-                        let bt_ms: Option<u64> = match blk.block_time {
-                            .Some(bt) => if bt > 0i64 { .Some(bt.to_u64().saturating_mul(1000u64)) } else { .None },
-                            .None => .None,
-                        }
-                        fee_oracle.record_block(cur, bt_ms, blk.total_tx_count.to_u64(), move fee_samples)
-                    }
-                    if exact_slot > 0u64 && cur > exact_slot {
-                        let is_complete = all_read && open.is_empty()
-                        exact.record_block(cur, blk.parent_slot, blk.blockhash, written_keys.view_of(), is_complete)
-                        if all_read && !is_complete {
-                            exact.keep_open_block(tap.OpenBlock {
-                                slot: cur,
-                                parent_slot: blk.parent_slot,
-                                blockhash: blk.blockhash,
-                                lookups: move open,
-                                keys: [],
-                            })
-                        }
-                        for i in 0u64..appended.len() {
-                            exact.record_table_append(cur, appended[i].0, appended[i].1.view_of())
-                        }
-                    }
-                }
-            }
-            if cur == std.u64.MAX { break }
-            cur += 1u64
-        }
-    }
 
     if htip > exact.tip_slot {
         exact.tip_slot = htip
@@ -269,6 +210,7 @@ pub fn StateServer.open(cfg: ServerConfig) -> StateServer needs { std.sys.Fs } f
     let shredstream = streams.ShredstreamHub.new(cfg.shredstream_max_subs, cfg.grpc_x_token)
 
     let started_ns: u64 = std.sync.wait_clock_ns()
+    let has_runtime_already = restored_exact_ok && !exact.runtime_written_keys().is_empty()
     let server = StateServer {
         config: cfg.duplicate(),
         rpc_ctx: streams.WsRpcContext {
@@ -305,7 +247,9 @@ pub fn StateServer.open(cfg: ServerConfig) -> StateServer needs { std.sys.Fs } f
         last_window: tap.LastWindow.empty(started_ns),
     }
     let _ = server.refresh_schedule_from_bank()
-    server.load_runtime_written_votes()
+    if !has_runtime_already {
+        server.load_runtime_written_votes()
+    }
     let boot_head = server.head_slot()
     if boot_head > 0u64 {
         server.proof_store.set_indexed_slot(boot_head)
@@ -412,10 +356,14 @@ pub fn StateServer.light_chain_context(s: StateServer, now_ms: u64) -> rpc_chain
     } else {
         .None
     }
+    let id_opt: Option<str> = match s.proof_signer {
+        .Some(ps) => .Some(ps.pubkey_base58()),
+        .None => .None,
+    }
     rpc_chain.ChainContext {
         votor_finalized_slot: 0u64,
         now_unix_secs: now_secs,
-        identity_pubkey: .Some(s.proof_signer.pubkey_base58()),
+        identity_pubkey: move id_opt,
         proof_signer: s.proof_signer,
         proof_store: .None,
         fee_oracle: rpc_chain.FeeOracle.new(),
@@ -443,10 +391,14 @@ pub fn StateServer.chain_context(s: StateServer, now_ms: u64) -> rpc_chain.Chain
     } else {
         .None
     }
+    let id_opt: Option<str> = match s.proof_signer {
+        .Some(ps) => .Some(ps.pubkey_base58()),
+        .None => .None,
+    }
     rpc_chain.ChainContext {
         votor_finalized_slot: 0u64,
         now_unix_secs: now_secs,
-        identity_pubkey: .Some(s.proof_signer.pubkey_base58()),
+        identity_pubkey: move id_opt,
         proof_signer: s.proof_signer,
         proof_store: clone_proof_store_window(s.proof_store, s.head_slot()),
         fee_oracle: rpc_chain.FeeOracle { blocks: move cloned_blocks },
@@ -671,6 +623,8 @@ pub fn StateServer.load_snapshot_file_with_opts(
     s.snapshot_accounts_loaded = report.accounts_loaded
     s.snapshot_bytes_loaded = byte_len
     s.sync_local_chain()
+    let _ = try std.sys.Fs.remove(std.path.join(s.config.state_dir, JUDGE_PREV_FILE))
+    let _ = try std.sys.Fs.remove(std.path.join(s.config.state_dir, BOOT_CHECKPOINT_FILE))
     s.save_state_meta()?
     report
 }
@@ -779,6 +733,12 @@ pub fn StateServer.apply_layer_file(
     for i in 0u64..effective_keys.len() {
         if !gone.contains(effective_keys[i]) { changed_keys.push(effective_keys[i]) }
     }
+    let prev_layer_slot = s.rpc_ctx.exact.exact_slot
+    let prev_layer_base = s.rpc_ctx.exact.base_slot
+    let prev_layer_full = s.rpc_ctx.exact.full_slot_value()
+    let prev_layer_covers_all = s.rpc_ctx.exact.covers_all()
+    let prev_layer_lost = s.rpc_ctx.exact.copy_lost_entries()
+
     let judgment = match try s.rpc_ctx.exact.step_layer_with_view(
         base_slot,
         manifest.slot,
@@ -822,6 +782,27 @@ pub fn StateServer.apply_layer_file(
         }
     }
 
+    // Persist compact previous-layer undo diff for zero-loss post-restart engine judging.
+    if prev_layer_slot > 0u64 && manifest.slot > prev_layer_slot {
+        let prev_rent_opt: Option<codec.Rent> = match try prev_view.get(codec.SYSVAR_RENT_ID) {
+            .Ok(.Some(acc)) => codec.parse_rent_sysvar(acc.data.view_of()),
+            _ => .None,
+        }
+        let pdiff = build_prev_layer_diff_from_old_rows(
+            prev_layer_slot,
+            manifest.slot,
+            prev_layer_base,
+            prev_layer_full,
+            prev_layer_covers_all,
+            prev_layer_lost.view_of(),
+            old_rows.view_of(),
+            prev_rent_opt,
+        )
+        let pstore = load_prev_layer_diffs_file(s.config.state_dir)
+        pstore.push_diff(move pdiff)
+        let _ = try save_prev_layer_diffs_file(s.config.state_dir, pstore)
+    }
+
     try {
         s.rpc_ctx.idx.apply_changes(manifest.slot, old_rows, new_rows)?
     } catch {
@@ -857,6 +838,9 @@ pub fn StateServer.apply_layer_file(
     }
     s.hub.publish_layer(s.rpc_ctx.store, s.rpc_ctx.exact, all_changed_keys.view_of())
     s.sync_local_chain()
+    // Remove stale boot checkpoint from the prior exact_slot so an abrupt crash before
+    // `flush_all` never leaves an obsolete checkpoint on disk.
+    let _ = try std.sys.Fs.remove(std.path.join(s.config.state_dir, BOOT_CHECKPOINT_FILE))
     s.save_state_meta()?
     report
 }
@@ -1142,11 +1126,13 @@ pub fn StateServer.ingest_btap_frame(
     }
 }
 
-/// Flushes durable metadata for history, index deltas, and `state_meta.bin` / `bank.bbls` before shutdown.
+/// Flushes durable metadata for history, index deltas, `state_meta.bin` / `bank.bbls`,
+/// and the optional fast-boot checkpoint (`boot_checkpoint.bin`) before shutdown.
 pub fn StateServer.flush_all(mut s: StateServer) needs { std.sys.Fs } {
     let _ = try s.rpc_ctx.hist.flush()
     let _ = try s.rpc_ctx.idx.flush_deltas()
     let _ = try s.save_state_meta()
+    let _ = try save_boot_checkpoint_file(s.config.state_dir, s.rpc_ctx.exact, s.fee_oracle, s.rpc_ctx.hist)
 }
 
 // ---------------------------------------------------------------------------

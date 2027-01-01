@@ -21,7 +21,7 @@ pub const IDX_LOG_VERSION: u32 = 1u32
 pub const IDX_LOG_HEADER_LEN: u64 = 36u64
 pub const IDX_LOG_TRAILER_LEN: u64 = 4u64
 pub const IDX_LOG_MIN_FRAME_LEN: u64 = 40u64
-pub const IDX_LOG_SEGMENT_CAP: u64 = 268_435_456u64 // rotate at 256 MiB
+pub const IDX_LOG_SEGMENT_CAP: u64 = 67_108_864u64 // rotate at 64 MiB for smooth incremental retirement
 /// Maximum delta ops packed into a single `BSIL` v1 frame (~15 MiB raw, safely below 256/512 MiB decode caps).
 pub const IDX_LOG_MAX_OPS_PER_FRAME: u64 = 262_144u64
 
@@ -314,8 +314,9 @@ pub fn cleanup_orphan_idx_logs(dir: str, min_orphan_seg: u64) needs { std.sys.Fs
 
 /// Replays `[0 .. valid_len]` of `idx_log_<segment:08>.bin`, skipping any op already folded into
 /// its target `(family, shard)`'s `BSIX` v2 compaction watermark (`frame_seq <= shard_compacted_seq`).
-/// Returns `(max_frame_seq, max_slot, last_total_supply)`.
-pub fn replay_idx_log_segment(
+/// Returns `(max_frame_seq, max_slot, last_total_supply, segment_meta)` where `segment_meta` records
+/// the highest `frame_seq` per `(family, shard)` present in this segment for incremental log retirement.
+pub fn replay_idx_log_segment_with_meta(
     dir: str,
     segment: u64,
     valid_len: u64,
@@ -325,9 +326,39 @@ pub fn replay_idx_log_segment(
     mut delta_program: Map<codec.Key, Map<u64, i64>>,
     mut delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
     mut delta_fields: Map<codec.Key, Map<u64, i64>>,
-) -> (u32, u64, u64) needs { std.sys.Fs } fails { IndexError } {
+) -> (u32, u64, u64, IdxLogSegmentMeta) needs { std.sys.Fs } fails { IndexError } {
+    let seen_frames: Map<u32, (u64, u32)> = Map.new()
+    replay_idx_log_segment_tracking_with_meta(
+        dir,
+        segment,
+        valid_len,
+        shard_compacted_seq,
+        mut seen_frames,
+        mut delta_owner,
+        mut delta_delegate,
+        mut delta_program,
+        mut delta_mint,
+        mut delta_fields,
+    )?
+}
+
+/// Same as `replay_idx_log_segment_with_meta`, additionally recording every replayed `frame_seq -> (slot, frame_crc32c)`
+/// into `seen_frames` so `IndexStore.open` can strictly bind optional companion `idx_olog_<seg>.bin` frames.
+pub fn replay_idx_log_segment_tracking_with_meta(
+    dir: str,
+    segment: u64,
+    valid_len: u64,
+    shard_compacted_seq: [Vec<u32>],
+    mut seen_frames: Map<u32, (u64, u32)>,
+    mut delta_owner: Map<codec.Key, Map<u64, i64>>,
+    mut delta_delegate: Map<codec.Key, Map<u64, i64>>,
+    mut delta_program: Map<codec.Key, Map<u64, i64>>,
+    mut delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mut delta_fields: Map<codec.Key, Map<u64, i64>>,
+) -> (u32, u64, u64, IdxLogSegmentMeta) needs { std.sys.Fs } fails { IndexError } {
+    let seg_meta = IdxLogSegmentMeta.empty(segment)
     if valid_len == 0u64 {
-        return (0u32, 0u64, 0u64)
+        return (0u32, 0u64, 0u64, move seg_meta)
     }
     let path: str = std.path.join(dir, idx_log_filename(segment))
     let fd: std.os.Fd = try {
@@ -382,6 +413,9 @@ pub fn replay_idx_log_segment(
             e => fail io_to_index_err("read idx_log frame", e),
         }
         let (fseq, fslot, fsupply, ops) = decode_delta_frame(raw_frame.view_of())?
+        let frame_crc: u32 = std.bytes.load_u32_le(raw_frame.view_of(), frame_len - 4u64)
+        seen_frames.insert(fseq, (fslot, frame_crc))
+        seg_meta.record_frame(fseq, ops.view_of())
         if fseq > max_seq {
             max_seq = fseq
         }
@@ -411,5 +445,33 @@ pub fn replay_idx_log_segment(
         pos += frame_len
     }
 
-    (max_seq, last_slot, last_supply)
+    (max_seq, last_slot, last_supply, move seg_meta)
+}
+
+/// Replays `[0 .. valid_len]` of `idx_log_<segment:08>.bin`, skipping any op already folded into
+/// its target `(family, shard)`'s `BSIX` v2 compaction watermark (`frame_seq <= shard_compacted_seq`).
+/// Returns `(max_frame_seq, max_slot, last_total_supply)`.
+pub fn replay_idx_log_segment(
+    dir: str,
+    segment: u64,
+    valid_len: u64,
+    shard_compacted_seq: [Vec<u32>],
+    mut delta_owner: Map<codec.Key, Map<u64, i64>>,
+    mut delta_delegate: Map<codec.Key, Map<u64, i64>>,
+    mut delta_program: Map<codec.Key, Map<u64, i64>>,
+    mut delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    mut delta_fields: Map<codec.Key, Map<u64, i64>>,
+) -> (u32, u64, u64) needs { std.sys.Fs } fails { IndexError } {
+    let (mseq, lslot, lsup, _) = replay_idx_log_segment_with_meta(
+        dir,
+        segment,
+        valid_len,
+        shard_compacted_seq,
+        mut delta_owner,
+        mut delta_delegate,
+        mut delta_program,
+        mut delta_mint,
+        mut delta_fields,
+    )?
+    (mseq, lslot, lsup)
 }

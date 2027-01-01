@@ -211,20 +211,33 @@ priv fn warm_block(hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStor
     }
 }
 
-/// `GET /state/tx/<signature>`. `.None` if it is not in this history.
+/// `GET /state/tx/<signature>`. Answers identically while the full block exists; afterwards
+/// falls back 100% off `hist_lock` to persisted compact summary rows (`"summary"`).
+/// `.None` if it is neither in full history nor in local summary rows.
 priv fn tx_told(
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
     sig: codec.Signature,
     req_headers: [(str, str)],
 ) -> Option<http.HttpResponse> needs { std.sys.Fs } {
     match try resolve_sig_offlock(hist_lock, sig, true) {
-        .Ok(.Some((slot, _, _, _, _))) => warm_block(hist_lock, slot),
-        .Ok(.None) => return .None,
+        .Ok(.Some((slot, _, _, _, _))) => {
+            warm_block(hist_lock, slot)
+            let told = hist_lock.with_mutex { mut hist => rpc_chain.format_rest_state_tx(codec.sig_to_base58(sig), mut hist) }
+            if told.status != 404u16 {
+                return .Some(rest_json_response(told.status, told.body, "no-store", req_headers))
+            }
+        },
+        .Ok(.None) => {},
         .Err(_) => return .Some(rest_error(500u16, "history read error", req_headers)),
     }
-    let told = hist_lock.with_mutex { mut hist => rpc_chain.format_rest_state_tx(codec.sig_to_base58(sig), mut hist) }
-    if told.status == 404u16 { return .None }
-    .Some(rest_json_response(told.status, told.body, "no-store", req_headers))
+    match try find_tx_summary_via_lock_offlock(hist_lock, sig) {
+        .Ok(.Some(row)) => {
+            let told = rpc_chain.format_rest_state_tx_from_summary(row)
+            .Some(rest_json_response(told.status, told.body, "no-store", req_headers))
+        },
+        .Ok(.None) => .None,
+        .Err(_) => .Some(rest_error(500u16, "history read error", req_headers)),
+    }
 }
 
 /// `GET /state/block/<slot>`: its signatures, and of each transaction how it ended as soon as that is certain. `.None` if the block is not in

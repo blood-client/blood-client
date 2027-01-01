@@ -1,0 +1,187 @@
+/// TDD tests for same-slot LtHash-verified doubt settlement in `accounts`:
+/// - `prepare_settle_doubts_against_view_parallel` + `AccountStore.commit_prepared_settlement`
+/// - Accepts valid settlement batch ONLY when full-store SIMD-0215 LtHash matches expected chain LtHash
+/// - Rejects 1-lamport or 1-byte tamper with `LtHashMismatch` (zero state mutation)
+/// - Rejects settlement missing `expected_lthash`
+/// - Rejects stale settlement when a concurrent layer advanced `exact_slot` (view-binding guard)
+namespace accounts
+
+test "settle doubts at same exact_slot verifies LtHash, commits durably, and survives reopen" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-settle-ok-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k1 = make_key_prefix(10u64, 1u64, 1u64)
+        let k2 = make_key_prefix(10u64, 2u64, 2u64)
+        let k3 = make_key_prefix(20u64, 3u64, 3u64)
+        let k4 = make_key_prefix(30u64, 4u64, 4u64)
+
+        let a1 = make_account(1_000u64, 1u8, false, 0u64, b"a1-base".to_vec())
+        let a2 = make_account(2_000u64, 2u8, false, 0u64, b"a2-base".to_vec())
+        let a3 = make_account(3_000u64, 3u8, false, 0u64, b"a3-base".to_vec())
+
+        let base_lt = hash.LtHash.identity()
+        base_lt.add_account(k1.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+        base_lt.add_account(k2.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+        base_lt.add_account(k3.bytes, a3.owner.bytes, a3.lamports, a3.executable, a3.data.view_of())
+
+        store.write_base_shard(10u64, [(k1, clone_stored_account(a1)), (k2, clone_stored_account(a2))])?
+        store.write_base_shard(20u64, [(k3, clone_stored_account(a3))])?
+        store.commit_full_base(100u64, base_lt)?
+
+        // Simulate unbridged layer (200 -> 250) applied without expected_lthash:
+        // k1 was listed in (200, 250]; k2 (updated at 200), k3 (closed at 200), k4 (created at 200) are in doubt!
+        let a1_250 = make_account(1_500u64, 1u8, false, 0u64, b"a1-250".to_vec())
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 200u64,
+            slot: 250u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1_250)) }],
+            expected_lthash: .None,
+        })?
+        assert store.exact_slot() == 250u64
+
+        // True chain state at slot 250: k1=a1_250, k2=a2_200, k3=closed, k4=a4_200.
+        let a2_200 = make_account(2_750u64, 2u8, false, 0u64, b"a2-at-200".to_vec())
+        let a4_200 = make_account(4_444u64, 4u8, true, 0u64, b"a4-new".to_vec())
+        let chain_lt = hash.LtHash.identity()
+        chain_lt.add_account(k1.bytes, a1_250.owner.bytes, a1_250.lamports, a1_250.executable, a1_250.data.view_of())
+        chain_lt.add_account(k2.bytes, a2_200.owner.bytes, a2_200.lamports, a2_200.executable, a2_200.data.view_of())
+        chain_lt.add_account(k4.bytes, a4_200.owner.bytes, a4_200.lamports, a4_200.executable, a4_200.data.view_of())
+
+        // 1. Missing expected_lthash MUST fail closed.
+        let v0 = store.view()
+        let no_lt_res = try prepare_settle_doubts_against_view_parallel(
+            v0,
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 200u64,
+                slot: 250u64,
+                changes: [
+                    AccountChange { key: k2, account: .Some(clone_stored_account(a2_200)) },
+                    AccountChange { key: k3, account: .None },
+                    AccountChange { key: k4, account: .Some(clone_stored_account(a4_200)) },
+                ],
+                expected_lthash: .None,
+            },
+            2u64,
+        )
+        assert no_lt_res is .Err(.Corrupt { .. })
+
+        // 2. Lying validator tampers 1 lamport on k2 -> MUST fail with LtHashMismatch and mutate NOTHING!
+        let lying_a2 = make_account(2_751u64, 2u8, false, 0u64, b"a2-at-200".to_vec())
+        let bad_res = try prepare_settle_doubts_against_view_parallel(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 200u64,
+                slot: 250u64,
+                changes: [
+                    AccountChange { key: k2, account: .Some(move lying_a2) },
+                    AccountChange { key: k3, account: .None },
+                    AccountChange { key: k4, account: .Some(clone_stored_account(a4_200)) },
+                ],
+                expected_lthash: .Some(clone_lthash(chain_lt)),
+            },
+            2u64,
+        )
+        assert bad_res is .Err(.LtHashMismatch { .. })
+        // Store must remain completely unchanged.
+        let k2_still = store.get(k2)?
+        assert k2_still is .Some(a) && a.lamports == 2_000u64
+        let k3_still = store.get(k3)?
+        assert k3_still is .Some(a) && a.lamports == 3_000u64
+        let k4_still = store.get(k4)?
+        assert k4_still is .None
+
+        // 3. Honest peer settlement matches chain_lt -> commits cleanly at SAME exact_slot = 250!
+        let prep_ok = prepare_settle_doubts_against_view_parallel(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 200u64,
+                slot: 250u64,
+                changes: [
+                    AccountChange { key: k2, account: .Some(clone_stored_account(a2_200)) },
+                    AccountChange { key: k3, account: .None },
+                    AccountChange { key: k4, account: .Some(clone_stored_account(a4_200)) },
+                ],
+                expected_lthash: .Some(clone_lthash(chain_lt)),
+            },
+            2u64,
+        )?
+        let rep = store.commit_prepared_settlement(move prep_ok)?
+        assert rep.slot == 250u64
+        assert store.exact_slot() == 250u64
+        assert store.lthash() == chain_lt
+        assert store.verify_full_lthash()? == chain_lt
+
+        // Reopen from disk and verify full durability + LtHash consistency!
+        let reopened = AccountStore.open(tmp.path())?
+        assert reopened.exact_slot() == 250u64
+        assert reopened.lthash() == chain_lt
+        assert reopened.verify_full_lthash()? == chain_lt
+        let r2 = reopened.get(k2)?
+        assert r2 is .Some(a) && a.lamports == 2_750u64 && std.bytes.eq(a.data.view_of(), b"a2-at-200")
+        let r3 = reopened.get(k3)?
+        assert r3 is .None
+        let r4 = reopened.get(k4)?
+        assert r4 is .Some(a) && a.lamports == 4_444u64 && a.executable
+    }
+}
+
+test "commit_prepared_settlement rejects stale preparation when concurrent layer advanced exact_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-settle-stale-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let k1 = make_key_prefix(1u64, 1u64, 1u64)
+        let k2 = make_key_prefix(1u64, 2u64, 2u64)
+        let a1 = make_account(100u64, 1u8, false, 0u64, b"x".to_vec())
+        let a2 = make_account(200u64, 1u8, false, 0u64, b"y".to_vec())
+        let lt0 = hash.LtHash.identity()
+        lt0.add_account(k1.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+        lt0.add_account(k2.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+        store.write_base_shard(1u64, [(k1, clone_stored_account(a1)), (k2, clone_stored_account(a2))])?
+        store.commit_full_base(100u64, lt0)?
+
+        // Prepare settlement at slot 100 changing k2 -> 250.
+        let a2_new = make_account(250u64, 1u8, false, 0u64, b"y2".to_vec())
+        let lt_settled = clone_lthash(lt0)
+        lt_settled.sub_account(k2.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+        lt_settled.add_account(k2.bytes, a2_new.owner.bytes, a2_new.lamports, a2_new.executable, a2_new.data.view_of())
+        let prep = prepare_settle_doubts_against_view_parallel(
+            store.view(),
+            store.fingerprint_seed(),
+            store.fingerprint_slot(),
+            store.fingerprint_entries_clone(),
+            LayerBatch {
+                base_slot: 100u64,
+                slot: 100u64,
+                changes: [AccountChange { key: k2, account: .Some(clone_stored_account(a2_new)) }],
+                expected_lthash: .Some(clone_lthash(lt_settled)),
+            },
+            2u64,
+        )?
+
+        // Concurrent layer advances store to slot 120 BEFORE settlement commits.
+        let a1_120 = make_account(150u64, 1u8, false, 0u64, b"x120".to_vec())
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 120u64,
+            changes: [AccountChange { key: k1, account: .Some(move a1_120) }],
+            expected_lthash: .None,
+        })?
+
+        // Committing the stale slot-100 settlement MUST fail with StaleLayer!
+        let res = try store.commit_prepared_settlement(move prep)
+        assert res is .Err(.StaleLayer { .. })
+    }
+}

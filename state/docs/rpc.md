@@ -69,7 +69,7 @@ This is where people lose money: a client that believes that its transaction has
 ## 4. Blocks and transactions
 
 - `meta` is `null` until the result is known. Then it has `err`, `status` and `fee`.
-- Balances, token balances, logs, inner instructions, units and return data come from the engine, and only if everything between two exact slots fits the chain. Until then the four lists of balances are `[]` and the others `null`. **Never `null` for the balances:** web3.js breaks on it.
+- Balances, token balances, logs, inner instructions, units and return data come from the engine, and only if everything between two exact slots fits the chain. Until then `preBalances` and `postBalances` are `[]` (web3.js breaks on `null` for SOL balances), and `preTokenBalances`, `postTokenBalances`, `innerInstructions` and `logMessages` are `null` where nobody knows them.
 - A block that is not here and a slot that the chain passed over are two things: `-32004` and `-32007`. Skipped is only a slot that the next recorded block has passed over. Older than the first recorded block is `-32001`.
 - `getBlocks`, `getBlocksWithLimit` and the performance samples are refused if a block may be missing in the range.
 - `rewards` are not recorded, so the field is left out.
@@ -80,6 +80,16 @@ This is where people lose money: a client that believes that its transaction has
 - Bytes of a kind that we cannot read are given as base64, so that the rest of the block can still be told.
 - Encodings: `json`, `jsonParsed`, `base64`, `base58` (up to 128 bytes, more is `-32602`), and for accounts `base64+zstd`. `transactionDetails`: `full`, `accounts`, `signatures`, `none`.
 - An answer may be cached for good only if its slot is final and nothing in it can still become known.
+
+### Compact summary rows after full blocks drop
+
+Once a full history volume is dropped, compact summary rows (`BSUM` v1) keep answering the state doors while Solana's full-data RPC methods stay unchanged:
+
+- `GET /state/tx/<signature>`: answers identically while the full block exists. Once the full block volume is dropped, answers `200 OK` with `"summary": { signature, slot, place, blockTime, payer, other, lamports, mint, amount, kind, fee, err }`. Unknown balance fields (`other`, `lamports`, `mint`, `amount`) and unknown `blockTime`/`fee` are explicitly `null` (never `0` or a guess). When execution outcome is unknown (`execVerified: false`), `fee` is `null` and `err` is omitted. When execution outcome is known, `err` preserves the exact JSON value that `getTransaction` returned.
+- Canonical `kind` strings: `sol_transfer`, `token_transfer`, `swap`, `token_mint`, `token_burn`, `account_open`, `account_close`, `stake`, `other`.
+- `getSignatureStatuses`: when `searchTransactionHistory: true`, may answer from a summary row because `slot` and `err` are exact (`confirmationStatus: "finalized"`, `confirmations: null`, `status` matching `err`, or `-32016` refusal for unverified rows unless `includeUnverified: true`). When `searchTransactionHistory` is false or omitted, summary rows are not consulted.
+- `GET /state/signatures/<address>` and `GET /state/address/<address>`: continue seamlessly newest-first from full history into summary rows (and `HISTORY_OLDER_URL`) with `"older": true` on each summary item and `"complete": false` on the response. Support `before`, `until`, and `limit` seamlessly across the boundary without duplicates.
+- `getTransaction` and `getSignaturesForAddress`: **unchanged** — they continue to serve full blocks and complete address lists only, and do not return summary rows.
 
 ## 5. Accounts in words
 
@@ -102,7 +112,7 @@ This is where people lose money: a client that believes that its transaction has
 
 ## 7. Simulate and send
 
-- `simulateTransaction` runs in the engine. It refuses when it is not sure. It never says `err: null` or an account as `null` on a guess.
+- `simulateTransaction` runs in the engine. It refuses when it is not sure. It never says `err: null` or an account as `null` on a guess. Malformed wire transaction bytes return Solana's `SanitizeFailure` simulation result rather than `-32602`.
 - `sigVerify: true` is really checked: a wrong one is `-32003`. Together with `replaceRecentBlockhash: true` it is `-32602`, as on Solana.
 - `simulateBundle`: up to 5 transactions, each one sees what the ones before did, and it stops at the first that fails. The signatures are checked unless `skipSigVerify: true`. `preExecutionAccountsConfigs` and `postExecutionAccountsConfigs` name up to 100 accounts. An account that cannot be told exactly makes its whole list `null`, with a note beside the result.
 - `sendTransaction` tries the transaction first and refuses what must fail (`-32002`, with logs), unless `skipPreflight: true`. Only what is certain counts: whatever may land goes out. The answer is the signature, and it does not say that it landed.
@@ -135,7 +145,7 @@ This is where people lose money: a client that believes that its transaction has
 ## 10. Proofs
 
 - `GET /v1/proof/block/<slot>` and `/v1/proof/tx/<signature>` show from the shreds that the leader signed that a transaction or a blockhash is in the block. They need the signed roots and all leaves of the block. If one of them is missing: `404`, never a proof with a hole. "Not yet" is `404` or `-32004`.
-- `GET /v1/proof/account/<address>` is no proof out of the chain but a signed receipt. **It signs exactly the slot and the value that it shows:** a touched account is signed at X, not at C. An account that is not known is `503`, never a signed "does not exist".
+- `GET /v1/proof/account/<address>` is no proof out of the chain but a signed receipt. **It signs exactly the slot and the value that it shows:** a touched account is signed at X, not at C. An account that is not known is `503`, never a signed "does not exist". Without an explicit signer key (`BLOOD_PROOF_SIGNER_KEY_FILE`, `BLOOD_PROOF_SIGNING_SEED`, or `<state_dir>/proof_signer.key`), Tier-2 signing is disabled: `/v1/proof/account/<address>` returns `503` and no Tier-2 proof is attached, while Tier-1 L1 block/transaction proofs continue unchanged.
 - An RPC answer carries a proof only if the request has the header `x-blood-proof`, and only beside the value that it proves. `x-blood-proof-tier` in the answer says which of the two kinds it is: `L1_CRYPTOGRAPHIC_PROOF` or `FRAUD_PROVABLE_ATTESTATION`.
 - Every proof has a version. If what it shows changes, the version changes, and caches in front of it have to be emptied.
 
@@ -154,7 +164,7 @@ This is where people lose money: a client that believes that its transaction has
 | `-32015` | the transaction version is newer than the caller reads |
 | `-32016` | not known exactly, or `minContextSlot` is ahead |
 
-`getInflationReward` and `getLargestAccounts` are refused with `-32601`: we do not have what they need. A batch holds 100 calls, each one counts against the limit of its caller, and one bad call does not spoil the others.
+`getLargestAccounts` is refused with `-32601`: we do not order accounts by their lamports. `getInflationReward` queries `REPLAY_URL` (`POST /replay/rewards/<epoch>` in batches of up to 1,000 addresses) and fails closed with `-32004` when `REPLAY_URL` is unset, unreachable, or has not completed the requested epoch. A batch holds 100 calls, each one counts against the limit of its caller, and one bad call does not spoil the others.
 
 Notes of our own never go into `result`. They stand in an object `blood` beside it, where no client stumbles over them.
 

@@ -1,0 +1,1637 @@
+/// Regression & end-to-end tests for Package 7 (Small ones):
+/// 7.1 No derived proof signer key without a key file (503 on `/v1/proof/account`, no Tier-2 proof, Tier-1 unaffected)
+namespace state_app
+
+priv fn pkg7_key(tag: u8, id: u64) -> codec.Key {
+    let raw: [u8; 32] = [0u8; 32]
+    raw[0] = tag
+    raw[1] = (id & 0xffu64).to_u8()
+    raw[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    raw[3] = ((id >> 16u64) & 0xffu64).to_u8()
+    raw[4] = ((id >> 24u64) & 0xffu64).to_u8()
+    raw[31] = 1u8
+    codec.Key { bytes: raw }
+}
+
+test "pkg7_1: no derived proof signer key without key file; 503 on account proof, no Tier-2 attachment, Tier-1 L1 still works" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-no-signer-")?
+        defer tmp.close_quiet()
+
+        let db_dir = std.path.join(tmp.path(), "db")
+        let snap_path = std.path.join(tmp.path(), "snap-1000.tar.zst")
+        let k_alice = pkg7_key(0x71u8, 1u64)
+        let alice_b58 = codec.key_to_base58(k_alice)
+        let bh_1000 = pkg7_key(0x72u8, 1000u64)
+
+        let snap_zst = build_real_full_snapshot_zst(
+            1000u64,
+            bh_1000,
+            [TestSnapAcct {
+                key: k_alice,
+                lamports: 4_000_000_000u64,
+                owner: codec.SYSTEM_PROGRAM_ID,
+                executable: false,
+                data: b"alice-pkg7".to_vec(),
+            }],
+        )?
+        std.sys.Fs.write(snap_path, snap_zst)?
+
+        // 1. Without BLOOD_PROOF_SIGNING_SEED, BLOOD_PROOF_SIGNER_KEY_FILE, or `<state_dir>/proof_signer.key`,
+        //    `build_proof_signer()` MUST return `.None` (NEVER derive a key from `state_dir`!).
+        let cfg = ServerConfig.default_with_dir(db_dir)
+        assert cfg.build_proof_signer() is .None
+
+        let s = StateServer.open(cfg)?
+        assert s.proof_signer is .None
+        let _ = s.load_snapshot_file(snap_path)?
+
+        // 2. `/v1/proof/account/:alice` and `/state/v1/proof/account/:alice` MUST return HTTP 503!
+        let r_acct = s.handle_http_request(make_req("GET", "/v1/proof/account/$alice_b58", "", [], []), false, 100u64, 5_000u64)
+        assert r_acct.status == 503u16
+        assert r_acct.header("x-blood-proof-tier") is .None
+        let r_acct2 = s.handle_http_request(make_req("GET", "/state/v1/proof/account/$alice_b58", "", [], []), false, 100u64, 5_000u64)
+        assert r_acct2.status == 503u16
+
+        // 3. RPC `getBalance` / `getAccountInfo` / `getMultipleAccounts` with `x-blood-proof: 1`
+        //    MUST succeed with 200 and attach NO `bloodProof` and NO `x-blood-proof-tier` header!
+        let bal_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getBalance\",\"params\":[\"$alice_b58\"]}"
+        let r_bal = s.handle_http_request(make_req("POST", "/", "", [("x-blood-proof", "1")], bal_body), false, 100u64, 5_000u64)
+        assert r_bal.status == 200u16
+        assert r_bal.header("x-blood-proof-tier") is .None
+        let j_bal = parse_json_body(r_bal)
+        assert json_field(j_bal, "bloodProof") is .None
+        if json_field(j_bal, "result") is .Some(rv) {
+            assert json_field(rv, "bloodProof") is .None
+            assert json_field(rv, "value") is .Some(v) && v.as_u64() == .Some(4_000_000_000u64)
+        } else {
+            assert false
+        }
+
+        let mult_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getMultipleAccounts\",\"params\":[[\"$alice_b58\"]]}"
+        let r_mult = s.handle_http_request(make_req("POST", "/", "", [("x-blood-proof", "true")], mult_body), false, 100u64, 5_000u64)
+        assert r_mult.status == 200u16
+        assert r_mult.header("x-blood-proof-tier") is .None
+        let j_mult = parse_json_body(r_mult)
+        if json_field(j_mult, "result") is .Some(rv) {
+            assert json_field(rv, "bloodProof") is .None
+        } else {
+            assert false
+        }
+
+        // 4. `blood_getProof` for `"account"` MUST fail (never sign with a derived key), while
+        //    `/v1/alpenglow` and `/v1/proof/epoch` MUST report `attestationPubkey: null`!
+        let bp_body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"blood_getProof\",\"params\":[\"$alice_b58\"]}"
+        let r_bp = s.handle_http_request(make_req("POST", "/", "", [], bp_body), false, 100u64, 5_000u64)
+        assert r_bp.status == 200u16
+        let j_bp = parse_json_body(r_bp)
+        assert json_field(j_bp, "error") is .Some(_)
+
+        let r_alp = s.handle_http_request(make_req("GET", "/v1/alpenglow", "", [], []), false, 100u64, 5_000u64)
+        assert r_alp.status == 200u16
+        assert json_field(parse_json_body(r_alp), "attestationPubkey") is .Some(.Null)
+
+        let r_ep = s.handle_http_request(make_req("GET", "/v1/proof/epoch", "", [], []), false, 100u64, 5_000u64)
+        assert r_ep.status == 200u16
+        assert json_field(parse_json_body(r_ep), "attestationPubkey") is .Some(.Null)
+
+        // 5. Tier-1 L1 block proof (`GET /v1/proof/block/1000` and `getSlot` with `x-blood-proof: 1`)
+        //    MUST STILL WORK 100% independently of Tier-2 `proof_signer`!
+        let (parent_bp, rec_bp, leaves_bp, _sig_bp, _raw_bp) = np_build_verifiable_block_proof(1000u64, [0x71u8; 32], [0x72u8; 32])
+        let _ = s.proof_store.put_block_proof(parent_bp)
+        let _ = s.proof_store.put_block_proof(rec_bp)
+        let _ = s.proof_store.put_shred_leaves_bytes(1000u64, proof.encode_shred_leaf_set_payload(leaves_bp).view_of())
+        let r_blk_proof = s.handle_http_request(make_req("GET", "/v1/proof/block/1000", "", [], []), false, 100u64, 5_000u64)
+        assert r_blk_proof.status == 200u16
+        assert r_blk_proof.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_L1)
+        let r_slot_proof = s.handle_http_request(
+            make_req("POST", "/", "", [("x-blood-proof", "1")], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getSlot\",\"params\":[]}"),
+            false,
+            100u64,
+            5_000u64,
+        )
+        assert r_slot_proof.status == 200u16
+        assert r_slot_proof.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_L1)
+        assert json_field(parse_json_body(r_slot_proof), "bloodProof") is .Some(_)
+
+        // 6. Now write `<state_dir>/proof_signer.key` -> `build_proof_signer()` returns `.Some(signer)`
+        //    and `/v1/proof/account/:alice` returns HTTP 200 with a cryptographically valid receipt!
+        let seed_hex = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+        std.sys.Fs.write(std.path.join(db_dir, "proof_signer.key"), std.bytes.of_str(seed_hex))?
+        let cfg2 = ServerConfig.default_with_dir(db_dir)
+        let .Some(loaded_signer) = cfg2.build_proof_signer() else { assert false; return }
+        let s2 = StateServer.open(cfg2)?
+        let r_ok = s2.handle_http_request(make_req("GET", "/v1/proof/account/$alice_b58", "", [], []), false, 100u64, 5_000u64)
+        assert r_ok.status == 200u16
+        assert r_ok.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
+        let vr = proof.verify_tier2_account_proof_json(
+            parse_json_body(r_ok),
+            .Some(k_alice),
+            .Some([codec.Key { bytes: loaded_signer.keypair.pubkey }]),
+            .None,
+            false,
+        )
+        assert vr.valid
+    }
+}
+
+priv fn pkg7_shutdown_mock_older(move h: AppMockOlderHandle) {
+    let AppMockOlderHandle { url: _, stop, req_count, thread } = move h
+    stop.with { a => a.store(true, std.sync.Ordering.Release) }
+    let _ = thread.join()
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release(move req_count)
+}
+
+test "pkg7_2: /state/address/<address> stitches older history identically to /state/signatures/<address>" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-addr-parity-")?
+        defer tmp.close_quiet()
+
+        let payer = pkg7_key(0x81u8, 1u64)
+        let recip = pkg7_key(0x82u8, 2u64)
+        let payer_b58 = codec.key_to_base58(payer)
+
+        let sig_old = test_sig(100u64, 0u64)
+        let sig_old_b58 = codec.sig_to_base58(sig_old)
+        let sig_new = test_sig(200u64, 0u64)
+        let sig_new_b58 = codec.sig_to_base58(sig_new)
+
+        let older_mock = start_app_mock_older(
+            false,
+            100u64,
+            [AppMockSig { sig: sig_old_b58.clone(), slot: 100u64, block_time: 1_700_000_100i64 }],
+        )?
+        defer pkg7_shutdown_mock_older(move older_mock)
+
+        let cfg = ServerConfig.default_with_dir(std.path.join(tmp.path(), "db"))
+        cfg.history_older_url = older_mock.url.clone()
+        let s = StateServer.open(cfg)?
+
+        // Record one newer local block at slot 200.
+        let bh_200 = pkg7_key(0x83u8, 200u64)
+        let bh_199 = pkg7_key(0x83u8, 199u64)
+        let raw_tx = rev_legacy_tx(sig_new, payer, recip, bh_199)
+        s.rpc_ctx.hist.put_block(history.StoredBlockRecord {
+            slot: 200u64,
+            parent_slot: 199u64,
+            blockhash: bh_200,
+            parent_blockhash: bh_199,
+            block_time: .Some(1_700_000_200i64),
+            block_height: 200u64,
+            total_tx_count: 1u32,
+            generation: 1u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig_new, raw_tx: move raw_tx, has_memo: false }],
+        }, [(payer, [0u32]), (recip, [0u32])])?
+
+        // Query BOTH `/state/signatures/<payer>` and `/state/address/<payer>`!
+        let r_sigs = s.handle_http_request(make_req("GET", "/state/signatures/$payer_b58", "limit=10", [], []), false, 100u64, 5_000u64)
+        let r_addr = s.handle_http_request(make_req("GET", "/state/address/$payer_b58", "limit=10", [], []), false, 100u64, 5_000u64)
+        assert r_sigs.status == 200u16
+        assert r_addr.status == 200u16
+
+        let j_sigs = parse_json_body(r_sigs)
+        let j_addr = parse_json_body(r_addr)
+        let s_arr = json_field(j_sigs, "signatures") ?? .Null
+        let a_arr = json_field(j_addr, "signatures") ?? .Null
+        assert s_arr == a_arr
+        assert json_field(j_addr, "indexedSince") == json_field(j_sigs, "indexedSince")
+        assert json_field(j_addr, "indexedSince") == .Some(.Uint(100u64))
+        assert json_field(j_addr, "complete") == json_field(j_sigs, "complete")
+
+        // Verify BOTH local slot 200 AND older slot 100 signatures are present in `/state/address`!
+        let .Array(items) = a_arr else { assert false; return }
+        assert items.len() == 2u64
+        assert json_field(items[0], "signature") == .Some(.Str(sig_new_b58))
+        assert json_field(items[1], "signature") == .Some(.Str(sig_old_b58))
+    }
+}
+
+priv fn pkg7_clock_data(epoch: u64, unix_ts: i64) -> Vec<u8> {
+    let raw = Vec.filled<u8>(40u64, 0u8)
+    raw.put_u64_le(16u64, epoch)
+    raw.put_u64_le(32u64, unix_ts.cast_unsigned())
+    move raw
+}
+
+priv fn pkg7_locked_stake_data(lockup_ts: i64, lockup_epoch: u64) -> Vec<u8> {
+    // StakeStateV2::Initialized = 1u32, rent_exempt_reserve u64 at 4, staker/withdrawer 64B at 12..76,
+    // Lockup { unix_timestamp i64 at 76, epoch u64 at 84, custodian 32B at 92 }.
+    let raw = Vec.filled<u8>(200u64, 0u8)
+    raw.put_u32_le(0u64, 1u32)
+    raw.put_u64_le(76u64, lockup_ts.cast_unsigned())
+    raw.put_u64_le(84u64, lockup_epoch)
+    move raw
+}
+
+test "pkg7_3: fast first getSupply persists CRC-checked supply_cache.bin, answers instantly on restart with exact cached slot, and starts background counter immediately" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-fast-supply-")?
+        defer tmp.close_quiet()
+
+        let state_dir = tmp.path()
+        let accts_dir = std.path.join(state_dir, "accounts")
+        let idx_dir = std.path.join(state_dir, "indexes")
+
+        // 1. Unit check: `supply_cache.bin` round-trip + corruption rejection!
+        let k_locked = pkg7_key(0x91u8, 1u64)
+        let k_locked_b58 = codec.key_to_base58(k_locked)
+        let saved_cs = CachedSupply {
+            slot: 20_000u64,
+            total: 500_000_000_000u64,
+            non_circulating: 7_500_000_000u64,
+            non_circulating_accounts: [k_locked_b58.clone()],
+        }
+        save_supply_cache(state_dir, saved_cs)
+        let .Some(loaded_cs) = load_supply_cache(state_dir) else { assert false; return }
+        assert loaded_cs.slot == 20_000u64
+        assert loaded_cs.total == 500_000_000_000u64
+        assert loaded_cs.non_circulating == 7_500_000_000u64
+        assert loaded_cs.non_circulating_accounts.len() == 1u64 && loaded_cs.non_circulating_accounts[0] == k_locked_b58
+
+        // Corrupt 1 byte -> `load_supply_cache` MUST return `.None` cleanly (never trust corrupt cache!).
+        let cache_path = std.path.join(state_dir, SUPPLY_CACHE_FILE)
+        let raw_cache = std.sys.Fs.read_regular_bounded(cache_path, 65_536u64)?
+        raw_cache.set(10u64, raw_cache.byte(10u64) ^ 0xffu8)
+        std.sys.Fs.write(cache_path, raw_cache.view_of().to_vec())?
+        assert load_supply_cache(state_dir) is .None
+        let _ = try std.sys.Fs.remove(cache_path)
+
+        // 2. Build a real AccountStore + IndexStore with SysvarClock + 24 locked stake accounts!
+        let store = accounts.AccountStore.open(accts_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let acct_changes: Vec<accounts.AccountChange> = []
+        let old_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let clock_acct = codec.StoredAccount {
+            lamports: 1_000_000u64,
+            owner: codec.Key.zero(),
+            executable: false,
+            rent_epoch: 0u64,
+            data: pkg7_clock_data(500u64, 1_700_000_000i64),
+        }
+        acct_changes.push(accounts.AccountChange { key: codec.SYSVAR_CLOCK_ID, account: .Some(index.clone_account(clock_acct)) })
+        old_rows.push((codec.SYSVAR_CLOCK_ID, .None))
+        new_rows.push((codec.SYSVAR_CLOCK_ID, .Some(move clock_acct)))
+        for i in 0u64..24u64 {
+            let sk = pkg7_key(0x92u8, i + 1u64)
+            let sa = codec.StoredAccount {
+                lamports: 1_000_000_000u64,
+                owner: codec.STAKE_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0u64,
+                data: pkg7_locked_stake_data(1_900_000_000i64, 600u64),
+            }
+            acct_changes.push(accounts.AccountChange { key: sk, account: .Some(index.clone_account(sa)) })
+            old_rows.push((sk, .None))
+            new_rows.push((sk, .Some(move sa)))
+        }
+        let total_cap: u64 = 100_000_000_000u64
+        store.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: 20_100u64,
+            changes: move acct_changes,
+            expected_lthash: .None,
+        })?
+        idx.apply_changes(20_100u64, old_rows, new_rows)?
+        idx.set_total_supply(total_cap)
+        idx.flush_deltas()?
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+
+        // 3. Seed persisted `supply_cache.bin` at slot 20_050 (50 slots behind exact_slot 20_100 -> within lag!).
+        save_supply_cache(state_dir, CachedSupply {
+            slot: 20_050u64,
+            total: 99_000_000_000u64,
+            non_circulating: 20_000_000_000u64,
+            non_circulating_accounts: [k_locked_b58.clone()],
+        })
+
+        let cm = sooner_make_chain_meta(state_dir, 20_100u64, 20_100u64)
+        cm.bank_state.capitalization = total_cap
+        cm.cached_supply = load_supply_cache(state_dir)
+        assert cm.cached_supply is .Some(_)
+        let init_mv = snapshot_chain_meta_view(mut cm)
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // First `getSupply` right after restart MUST answer immediately at exact cached `context.slot == 20_050`!
+        let t0 = std.sys.Clock.now()
+        let (r_warm, _) = eval_get_supply_cached_worker(.Int(1i64), .Array([]), state_dir, 0u64, stores_cell, meta_cell, chain_lock)
+        let warm_ms = millis_since(t0)
+        assert warm_ms < 50u64
+        let res_w = json_field(r_warm, "result") ?? .Null
+        assert json_field(json_field(res_w, "context") ?? .Null, "slot") == .Some(.Uint(20_050u64))
+        assert json_field(json_field(res_w, "value") ?? .Null, "nonCirculating") == .Some(.Uint(20_000_000_000u64))
+
+        // Rule 3: `minContextSlot: 20_051` MUST refuse with -32016 (`contextSlot: 20_050`), NEVER lie!
+        let (r_mcs, _) = eval_get_supply_cached_worker(
+            .Int(2i64),
+            .Array([.Object([("minContextSlot", .Uint(20_051u64))])]),
+            state_dir,
+            0u64,
+            stores_cell,
+            meta_cell,
+            chain_lock,
+        )
+        assert json_field(json_field(r_mcs, "error") ?? .Null, "code") == .Some(.Int(-32016i64))
+        assert json_field(json_field(json_field(r_mcs, "error") ?? .Null, "data") ?? .Null, "contextSlot") == .Some(.Uint(20_050u64))
+
+        // 4. Cold start (no `supply_cache.bin`): background `supply-counter` starts IMMEDIATELY (0ms startup sleep!)
+        //    and computes exact 24 locked stakes = 24_000_000_000 at slot 20_100 AND persists `supply_cache.bin`!
+        chain_lock.with_mutex { mut c => c.cached_supply = .None }
+        let _ = try std.sys.Fs.remove(cache_path)
+        let stop_flag = evloop.StopFlag.new()
+        let bg_began = std.sys.Clock.now()
+        let sup_thread_opt = start_supply_counter(state_dir, stores_cell, meta_cell, chain_lock, stop_flag)
+        let bg_ready_ms: u64 = 0u64
+        while bg_ready_ms < 1_500u64 {
+            let ready = chain_lock.with_mutex { c => c.cached_supply is .Some(_) }
+            if ready { break }
+            own_sleep_ms(10u64)
+            bg_ready_ms = millis_since(bg_began)
+        }
+        stop_flag.trigger()
+        if move sup_thread_opt is .Some(t) { let _ = t.join() }
+        stop_flag.release()
+
+        // Must complete WELL under the old 2,000 ms startup delay!
+        assert bg_ready_ms < 1_500u64
+        let .Some(reloaded) = load_supply_cache(state_dir) else { assert false; return }
+        assert reloaded.slot == 20_100u64
+        assert reloaded.total == total_cap
+        assert reloaded.non_circulating == 24_000_000_000u64
+        assert reloaded.non_circulating_accounts.len() == index.NON_CIRCULATING_ACCOUNT_COUNT + 24u64
+
+        // 5. Cold cache-miss on `eval_get_supply_cached_worker` ALSO runs parallel and persists `supply_cache.bin`!
+        chain_lock.with_mutex { mut c => c.cached_supply = .None }
+        let _ = try std.sys.Fs.remove(cache_path)
+        let t_cold = std.sys.Clock.now()
+        let (r_cold, _) = eval_get_supply_cached_worker(.Int(3i64), .Array([]), state_dir, 0u64, stores_cell, meta_cell, chain_lock)
+        let cold_worker_ms = millis_since(t_cold)
+        let res_c = json_field(r_cold, "result") ?? .Null
+        assert json_field(json_field(res_c, "context") ?? .Null, "slot") == .Some(.Uint(20_100u64))
+        assert json_field(json_field(res_c, "value") ?? .Null, "nonCirculating") == .Some(.Uint(24_000_000_000u64))
+        assert load_supply_cache(state_dir) is .Some(cs_after) && cs_after.slot == 20_100u64
+        let _ = try std.sys.Stdio.write_out(
+            "[pkg7_3 getSupply] warm_restart_ms=${warm_ms} cold_bg_ready_ms=${bg_ready_ms} cold_worker_ms=${cold_worker_ms} locked=${reloaded.non_circulating}\n",
+        )
+    }
+}
+
+test "pkg7_4: preTokenBalances and postTokenBalances are null when unknown and []/entries when known" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-token-bal-null-")?
+        defer tmp.close_quiet()
+
+        let cfg = ServerConfig.default_with_dir(std.path.join(tmp.path(), "db"))
+        let s = StateServer.open(cfg)?
+
+        let payer = pkg7_key(0x95u8, 1u64)
+        let recip = pkg7_key(0x96u8, 2u64)
+        let bh_300 = pkg7_key(0x97u8, 300u64)
+        let bh_299 = pkg7_key(0x97u8, 299u64)
+        let sig_no_eff = test_sig(300u64, 0u64)
+        let sig_unk_tok = test_sig(300u64, 1u64)
+        let sig_known_empty = test_sig(300u64, 2u64)
+        let raw0 = rev_legacy_tx(sig_no_eff, payer, recip, bh_299)
+        let raw1 = rev_legacy_tx(sig_unk_tok, payer, recip, bh_299)
+        let raw2 = rev_legacy_tx(sig_known_empty, payer, recip, bh_299)
+
+        s.rpc_ctx.hist.put_block(history.StoredBlockRecord {
+            slot: 300u64,
+            parent_slot: 299u64,
+            blockhash: bh_300,
+            parent_blockhash: bh_299,
+            block_time: .Some(1_700_000_300i64),
+            block_height: 300u64,
+            total_tx_count: 3u32,
+            generation: 1u32,
+            txs: [
+                history.StoredTxRecord { rank: 0u32, signature: sig_no_eff, raw_tx: move raw0, has_memo: false },
+                history.StoredTxRecord { rank: 1u32, signature: sig_unk_tok, raw_tx: move raw1, has_memo: false },
+                history.StoredTxRecord { rank: 2u32, signature: sig_known_empty, raw_tx: move raw2, has_memo: false },
+            ],
+        }, [(payer, [0u32, 1u32, 2u32]), (recip, [0u32, 1u32, 2u32])])?
+
+        // Settle all 3 txs via 2-peer quorum.
+        let told: Vec<history.ToldEnding> = []
+        let all_sigs: [codec.Signature; 3] = [sig_no_eff, sig_unk_tok, sig_known_empty]
+        for i in 0u64..3u64 {
+            let pfx: [u8; 20] = [0u8; 20]
+            for k in 0u64..20u64 { pfx[k] = all_sigs[i].bytes[k] }
+            told.push(history.ToldEnding { rank: i.to_u32(), sig_prefix: pfx, err_json: .None })
+        }
+        let _ = s.rpc_ctx.hist.record_peer_block("peer-a", 300u64, bh_300, told.view_of())
+        let _ = s.rpc_ctx.hist.record_peer_block("peer-b", 300u64, bh_300, told.view_of())
+        s.rpc_ctx.hist.refresh_settled()
+
+        // Rank 1: filled effect from upstream whose `preTokenBalances`/`postTokenBalances` were `null`!
+        let filled_meta: codec.JsonValue = .Object([
+            ("fee", .Uint(5_000u64)),
+            ("preBalances", .Array([.Uint(10_000u64), .Uint(0u64)])),
+            ("postBalances", .Array([.Uint(5_000u64), .Uint(0u64)])),
+            ("preTokenBalances", .Null),
+            ("postTokenBalances", .Null),
+        ])
+        let .Some(filled_eff) = fill_effect_of(filled_meta, .None) else { assert false; return }
+        assert filled_eff.pre_token_balances_json == ""
+        assert filled_eff.post_token_balances_json == ""
+        s.rpc_ctx.hist.put_effects(300u64, 1u32, filled_eff)?
+
+        // Rank 2: verified effect where token balances ARE known to be empty (`[]`)!
+        s.rpc_ctx.hist.put_effects(300u64, 2u32, history.TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [10_000u64, 0u64],
+            post_balances: [5_000u64, 0u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .Some(["ok"]),
+            inner_instructions_json: .Some("[]"),
+            compute_units: .Some(100u64),
+            return_data_json: .None,
+            verified: true,
+        })?
+
+        // A. No effects -> `preBalances: []`, `postBalances: []`, `preTokenBalances: null`, `postTokenBalances: null`!
+        let s0_b58 = codec.sig_to_base58(sig_no_eff)
+        let r0 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getTransaction\",\"params\":[\"$s0_b58\",{\"encoding\":\"json\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let m0 = json_field(json_field(r0, "result") ?? .Null, "meta") ?? .Null
+        assert json_field(m0, "preBalances") == .Some(.Array([]))
+        assert json_field(m0, "postBalances") == .Some(.Array([]))
+        assert json_field(m0, "preTokenBalances") == .Some(.Null)
+        assert json_field(m0, "postTokenBalances") == .Some(.Null)
+
+        // B. Filled effect with unknown token balances -> STILL `null` (never fabricated `[]`!)!
+        let s1_b58 = codec.sig_to_base58(sig_unk_tok)
+        let r1 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getTransaction\",\"params\":[\"$s1_b58\",{\"encoding\":\"json\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let m1 = json_field(json_field(r1, "result") ?? .Null, "meta") ?? .Null
+        assert json_field(m1, "preTokenBalances") == .Some(.Null)
+        assert json_field(m1, "postTokenBalances") == .Some(.Null)
+
+        // C. Verified effect with known-empty token balances -> `[]`!
+        let s2_b58 = codec.sig_to_base58(sig_known_empty)
+        let r2 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getTransaction\",\"params\":[\"$s2_b58\",{\"encoding\":\"json\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let m2 = json_field(json_field(r2, "result") ?? .Null, "meta") ?? .Null
+        assert json_field(m2, "preTokenBalances") == .Some(.Array([]))
+        assert json_field(m2, "postTokenBalances") == .Some(.Array([]))
+    }
+}
+
+// ============================================================================
+// Item 7.5a: `-32016` unverified refusals always carry `data.unverifiedSignatures`
+//            and `HISTORY_OLDER_URL` preserves `unverifiedSignatures` on error & blood
+// ============================================================================
+
+priv linear struct Pkg7MockOlderArg {
+    listener_fd: i32
+    unver_sig: str
+    older_ver_sig: str
+    older_before_sig: str
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    calls: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn pkg7_mock_older_entry(move arg: Pkg7MockOlderArg) -> u64 needs { std.sys.Net } {
+    let Pkg7MockOlderArg { listener_fd, unver_sig, older_ver_sig, older_before_sig, stop, calls } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move calls)
+
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let served: u64 = 0u64
+
+    loop {
+        if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                calls.with { c => let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                served += 1u64
+                let _ = try std.sys.Net.set_nonblocking(cli, false)
+                let inbox = std.bytes.Bytes.with_capacity(4096u64)
+                if (try http.read_http_request_fd(cli, mut inbox, "127.0.0.1", 1_048_576u64)) is .Ok(.Some(req)) {
+                    let body_v = try codec.json_parse(req.body.view_of())
+                    let resp: http.HttpResponse = if body_v is .Ok(v) {
+                        let method = match json_field(v, "method") {
+                            .Some(.Str(m)) => move m,
+                            _ => "",
+                        }
+                        if method == "getSignaturesForAddress" {
+                            let params_v = json_field(v, "params") ?? .Null
+                            let cfg_v = json_index(params_v, 1u64) ?? .Null
+                            let has_until = match json_field(cfg_v, "until") {
+                                .Some(.Str(_)) => true,
+                                _ => false,
+                            }
+                            let before_s = match json_field(cfg_v, "before") {
+                                .Some(.Str(s)) => move s,
+                                _ => "",
+                            }
+                            if has_until {
+                                let err_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32016,\"message\":\"The transaction is in a block, but it is not known yet how it ended. With includeUnverified it is shown without that\",\"data\":{\"unverifiedSignatures\":[{\"signature\":\"$unver_sig\",\"slot\":150}]}}}"
+                                http.HttpResponse.json(200u16, std.bytes.of_str(err_json))
+                            } else if before_s == older_before_sig || before_s.is_empty() {
+                                let ok_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"signature\":\"$older_ver_sig\",\"slot\":140,\"err\":null,\"memo\":null,\"blockTime\":1800000140,\"confirmationStatus\":\"finalized\"}],\"blood\":{\"unverifiedSignatures\":[{\"signature\":\"$unver_sig\",\"slot\":150}]}}"
+                                http.HttpResponse.json(200u16, std.bytes.of_str(ok_json))
+                            } else {
+                                let bad_cur = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"The transaction of before is not recorded here\"}}"
+                                http.HttpResponse.json(200u16, std.bytes.of_str(bad_cur))
+                            }
+                        } else {
+                            http.HttpResponse.json(200u16, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"))
+                        }
+                    } else {
+                        http.HttpResponse.json(400u16, std.bytes.of_str("{\"error\":\"bad\"}"))
+                    }
+                    let wire = http.encode_http_response(resp, false)
+                    let _ = try http.write_all_fd(cli, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move cli)
+            },
+            .Err(_) => own_sleep_ms(2u64),
+        }
+    }
+    served
+}
+
+priv linear struct Pkg7MockSimArg {
+    listener_fd: i32
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    calls: std.sync.Shared<std.sync.Atomic<u64>>
+    last_body: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
+}
+
+priv fn pkg7_mock_sim_entry(move arg: Pkg7MockSimArg) -> u64 needs { std.sys.Net } {
+    let Pkg7MockSimArg { listener_fd, stop, calls, last_body } = move arg
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move calls)
+    defer std.sync.Shared.release_mutex(move last_body)
+
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    let served: u64 = 0u64
+
+    loop {
+        if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cli) => {
+                calls.with { c => let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                served += 1u64
+                let _ = try std.sys.Net.set_nonblocking(cli, false)
+                let inbox = std.bytes.Bytes.with_capacity(4096u64)
+                if (try http.read_http_request_fd(cli, mut inbox, "127.0.0.1", 1_048_576u64)) is .Ok(.Some(req)) {
+                    last_body.with_mutex { mut b => b = req.body.view_of().to_vec() }
+                    let resp_json = "{\"slot\":420000111,\"sure\":true,\"doubt\":false,\"err\":\"SanitizeFailure\",\"logs\":[],\"unitsConsumed\":0,\"loadedAccountsDataSize\":0,\"returnData\":null,\"missing\":[],\"stale\":[]}"
+                    let wire = http.encode_http_response(http.HttpResponse.json(200u16, std.bytes.of_str(resp_json)), false)
+                    let _ = try http.write_all_fd(cli, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move cli)
+            },
+            .Err(_) => own_sleep_ms(2u64),
+        }
+    }
+    served
+}
+
+priv fn pkg7_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let pfx: [u8; 20] = [0u8; 20]
+    for k in 0u64..20u64 { pfx[k] = sig.bytes[k] }
+    pfx
+}
+
+test "pkg7_5a: -32016 unverified refusals always carry data.unverifiedSignatures across sync, first_words, and older stitch" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-5a-")?
+        defer tmp.close_quiet()
+
+        let payer = pkg7_key(0x51u8, 1u64)
+        let only_unver_addr = pkg7_key(0x52u8, 2u64)
+        let dest = pkg7_key(0x53u8, 3u64)
+        let bh_299 = pkg7_key(0x10u8, 299u64)
+        let bh_300 = pkg7_key(0x11u8, 300u64)
+        let bh_301 = pkg7_key(0x12u8, 301u64)
+        let bh_1800 = pkg7_key(0x13u8, 1_800u64)
+
+        let sig_local_ver = test_sig(300u64, 1u64)
+        let sig_local_unver = test_sig(301u64, 2u64)
+        let sig_older_unver = test_sig(150u64, 3u64)
+        let sig_older_ver = test_sig(140u64, 4u64)
+        let sig_older_before = test_sig(160u64, 5u64)
+
+        let raw_ver = rev_legacy_tx(sig_local_ver, payer, dest, bh_299)
+        let raw_unver = rev_legacy_tx(sig_local_unver, only_unver_addr, dest, bh_300)
+
+        let s = StateServer.open(ServerConfig.default_with_dir(std.path.join(tmp.path(), "db")))?
+        let _ = s.rpc_ctx.hist.put_block(history.StoredBlockRecord {
+            slot: 300u64,
+            parent_slot: 299u64,
+            blockhash: bh_300,
+            parent_blockhash: bh_299,
+            block_time: .Some(1_800_000_300i64),
+            block_height: 300u64,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig_local_ver, raw_tx: move raw_ver, has_memo: false }],
+        }, [(payer, [0u32])])?
+        s.rpc_ctx.hist.record_peer_result("p1", 300u64, bh_300, pkg7_sig_prefix20(sig_local_ver), .None)
+        s.rpc_ctx.hist.record_peer_result("p2", 300u64, bh_300, pkg7_sig_prefix20(sig_local_ver), .None)
+
+        let _ = s.rpc_ctx.hist.put_block(history.StoredBlockRecord {
+            slot: 301u64,
+            parent_slot: 300u64,
+            blockhash: bh_301,
+            parent_blockhash: bh_300,
+            block_time: .Some(1_800_000_301i64),
+            block_height: 301u64,
+            total_tx_count: 1u32,
+            generation: 0u32,
+            txs: [history.StoredTxRecord { rank: 0u32, signature: sig_local_unver, raw_tx: move raw_unver, has_memo: false }],
+        }, [(only_unver_addr, [0u32])])?
+
+        // Advance tip > 700 slots so `settled_slot` passes slot 301 while 301 remains unverified.
+        let _ = s.rpc_ctx.hist.put_block(history.StoredBlockRecord {
+            slot: 1_800u64,
+            parent_slot: 301u64,
+            blockhash: bh_1800,
+            parent_blockhash: bh_301,
+            block_time: .Some(1_800_001_800i64),
+            block_height: 1_800u64,
+            total_tx_count: 0u32,
+            generation: 0u32,
+            txs: [],
+        }, [])?
+        assert s.rpc_ctx.hist.settled_slot() >= 301u64
+
+        // 1. Even if a stale unverified engine first word remained for slot 301 (<= settled),
+        //    `getSignatureStatuses` MUST refuse -32016 with `data.unverifiedSignatures`!
+        let fw = tap.FirstWordStore.new()
+        let raw_unver_copy = rev_legacy_tx(sig_local_unver, only_unver_addr, dest, bh_300)
+        let parsed_unver = codec.parse_transaction(raw_unver_copy.view_of())?
+        let stale_ran = tap.RanTx {
+            rank: 0u32,
+            signature: sig_local_unver,
+            raw_tx: move raw_unver_copy,
+            parsed: move parsed_unver,
+            all_keys: [only_unver_addr, dest, codec.SYSTEM_PROGRAM_ID],
+            loaded_writable: [],
+            loaded_readonly: [],
+            effect: tap.BresEffect {
+                place: 0u32,
+                err: .None,
+                units: 150u64,
+                fee: 5_000u64,
+                before: [1_000_000u64, 0u64, 1u64],
+                after: [(0u8, 995_000u64)],
+                purses: [],
+                calls: .None,
+                returned: .None,
+                log: .None,
+            },
+        }
+        fw.put_block_words(301u64, bh_301, [move stale_ran])?
+        let ctx_fw = rpc_chain.ChainContext.default_ctx()
+        ctx_fw.first_words = .Some(move fw)
+
+        let sig_unver_b58 = codec.sig_to_base58(sig_local_unver)
+        let st_res = try rpc_chain.rpc_get_signature_statuses(
+            .Array([.Array([.Str(sig_unver_b58.clone())])]),
+            mut s.rpc_ctx.hist,
+            s.rpc_ctx.exact,
+            s.rpc_ctx.bank_state,
+            ctx_fw,
+        )
+        let .Err(st_err) = move st_res else {
+            assert false
+            return
+        }
+        assert st_err.code == -32016i64
+        let .Some(st_data) = st_err.data else {
+            assert false
+            return
+        }
+        assert json_field(st_data, "unverifiedSignatures") == .Some(.Array([
+            .Object([("signature", .Str(sig_unver_b58.clone())), ("slot", .Uint(301u64))]),
+        ]))
+
+        // 2. Sync HTTP `getSignaturesForAddress` for `only_unver_addr` returns -32016 WITH `error.data.unverifiedSignatures`!
+        let only_b58 = codec.key_to_base58(only_unver_addr)
+        let r_unver = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSignaturesForAddress\",\"params\":[\"$only_b58\",{\"limit\":5}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let err_obj = json_field(r_unver, "error") ?? .Null
+        assert json_field(err_obj, "code") == .Some(.Int(-32016i64))
+        assert json_field(json_field(err_obj, "data") ?? .Null, "unverifiedSignatures") == .Some(.Array([
+            .Object([("signature", .Str(sig_unver_b58.clone())), ("slot", .Uint(301u64))]),
+        ]))
+
+        // 3. `older_stitch_signatures_for_address` preserves `blood.unverifiedSignatures` from older in BOTH Branch A & Branch B,
+        //    and propagates `-32016` with `data.unverifiedSignatures` immediately without clobbering!
+        let older_unver_b58 = codec.sig_to_base58(sig_older_unver)
+        let older_ver_b58 = codec.sig_to_base58(sig_older_ver)
+        let older_before_b58 = codec.sig_to_base58(sig_older_before)
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+        let mock_port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let mock_stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let mock_calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let mock_thr = match std.sys.Thread.spawn(
+            Pkg7MockOlderArg {
+                listener_fd: std.os.into_raw(move listener),
+                unver_sig: older_unver_b58.clone(),
+                older_ver_sig: older_ver_b58.clone(),
+                older_before_sig: older_before_b58.clone(),
+                stop: mock_stop.share(),
+                calls: mock_calls.share(),
+            },
+            std.sys.Thread.Options { name: .Some("pkg7-mock-older"), stack_bytes: .None },
+            pkg7_mock_older_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let Pkg7MockOlderArg { listener_fd, stop: s2, calls: c2, .. } = move ret
+                let lf = std.os.from_raw(listener_fd)
+                std.sys.Net.close_quiet(move lf)
+                std.sync.Shared.release(move s2)
+                std.sync.Shared.release(move c2)
+                std.sync.Shared.release(move mock_stop)
+                std.sync.Shared.release(move mock_calls)
+                assert false
+                return
+            },
+        }
+        defer {
+            mock_stop.with { a => a.store(true, std.sync.Ordering.Release) }
+            let _ = mock_thr.join()
+            std.sync.Shared.release(move mock_stop)
+            std.sync.Shared.release(move mock_calls)
+        }
+
+        let older_client = rpc_chain.HistoryOlderClient.from_url("http://127.0.0.1:${mock_port}")
+        let payer_b58 = codec.key_to_base58(payer)
+
+        // 3a. Branch B (local + older stitch): older's `blood.unverifiedSignatures` MUST NOT be dropped!
+        let stitch_b = rpc_chain.older_stitch_signatures_for_address(
+            payer,
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(10u64))])]),
+            [.Object([("signature", .Str(codec.sig_to_base58(sig_local_ver))), ("slot", .Uint(300u64))])],
+            .None,
+            true,
+            300u64,
+            .None,
+            .None,
+            false,
+            .None,
+            false,
+            10u64,
+            older_client,
+        )?
+        let .Some(b_blood) = stitch_b.blood else {
+            assert false
+            return
+        }
+        assert json_field(b_blood, "unverifiedSignatures") == .Some(.Array([
+            .Object([("signature", .Str(older_unver_b58.clone())), ("slot", .Uint(150u64))]),
+        ]))
+
+        // 3b. Branch A (`before` in older): older's `blood.unverifiedSignatures` MUST NOT be dropped!
+        let stitch_a = rpc_chain.older_stitch_signatures_for_address(
+            payer,
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(10u64)), ("before", .Str(older_before_b58.clone()))])]),
+            [],
+            .None,
+            true,
+            300u64,
+            .None,
+            .Some(sig_older_before),
+            false,
+            .None,
+            false,
+            10u64,
+            older_client,
+        )?
+        let .Some(a_blood) = stitch_a.blood else {
+            assert false
+            return
+        }
+        assert json_field(a_blood, "unverifiedSignatures") == .Some(.Array([
+            .Object([("signature", .Str(older_unver_b58.clone())), ("slot", .Uint(150u64))]),
+        ]))
+
+        // 3c. Branch B with `until` where older refuses `-32016` with `data.unverifiedSignatures`:
+        //     must NOT retry seeded_local_cursor on -32016 and must preserve `data.unverifiedSignatures`!
+        let calls_before = mock_calls.with { c => c.load(std.sync.Ordering.Acquire) }
+        let stitch_err = try rpc_chain.older_stitch_signatures_for_address(
+            payer,
+            .Array([.Str(payer_b58.clone()), .Object([("limit", .Uint(10u64)), ("until", .Str(older_ver_b58.clone()))])]),
+            [.Object([("signature", .Str(codec.sig_to_base58(sig_local_ver))), ("slot", .Uint(300u64))])],
+            .None,
+            true,
+            300u64,
+            .None,
+            .None,
+            false,
+            .Some(sig_older_ver),
+            false,
+            10u64,
+            older_client,
+        )
+        let .Err(se) = move stitch_err else {
+            assert false
+            return
+        }
+        assert se.code == -32016i64
+        assert json_field(se.data ?? .Null, "unverifiedSignatures") == .Some(.Array([
+            .Object([("signature", .Str(older_unver_b58)), ("slot", .Uint(150u64))]),
+        ]))
+        assert mock_calls.with { c => c.load(std.sync.Ordering.Acquire) } == calls_before + 1u64
+    }
+}
+
+test "pkg7_5b: simulateTransaction with rubbish wire bytes returns SanitizeFailure instead of -32602" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+        let port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let sim_calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let last_body = std.sync.Shared.new(std.sync.Mutex.new(Vec.new<u8>()))
+        let sim_thr = match std.sys.Thread.spawn(
+            Pkg7MockSimArg {
+                listener_fd: std.os.into_raw(move listener),
+                stop: stop.share(),
+                calls: sim_calls.share(),
+                last_body: last_body.share(),
+            },
+            std.sys.Thread.Options { name: .Some("pkg7-mock-sim"), stack_bytes: .None },
+            pkg7_mock_sim_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let Pkg7MockSimArg { listener_fd, stop: s2, calls: c2, last_body: b2 } = move ret
+                let lf = std.os.from_raw(listener_fd)
+                std.sys.Net.close_quiet(move lf)
+                std.sync.Shared.release(move s2)
+                std.sync.Shared.release(move c2)
+                std.sync.Shared.release_mutex(move b2)
+                std.sync.Shared.release(move stop)
+                std.sync.Shared.release(move sim_calls)
+                std.sync.Shared.release_mutex(move last_body)
+                assert false
+                return
+            },
+        }
+        defer {
+            stop.with { a => a.store(true, std.sync.Ordering.Release) }
+            let _ = sim_thr.join()
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release(move sim_calls)
+            std.sync.Shared.release_mutex(move last_body)
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-5b-")?
+        defer tmp.close_quiet()
+        let cfg = ServerConfig.default_with_dir(std.path.join(tmp.path(), "db"))
+        cfg.node_url = "http://127.0.0.1:${port}"
+        let s = StateServer.open(cfg)?
+        s.rpc_ctx.exact = tap.ExactState.new(420_000_111u64, 420_000_111u64)
+
+        // 1. Explicit base64 rubbish ("AAAA" -> [0, 0, 0]) -> result.value.err == "SanitizeFailure" (NOT -32602!)
+        let r1 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"simulateTransaction\",\"params\":[\"AAAA\",{\"encoding\":\"base64\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r1, "error") is .None
+        let v1 = json_field(json_field(r1, "result") ?? .Null, "value") ?? .Null
+        assert json_field(v1, "err") == .Some(.Str("SanitizeFailure"))
+        assert json_field(v1, "unitsConsumed") == .Some(.Uint(0u64))
+        assert last_body.with_mutex { b => b.len() == 3u64 && b[0] == 0u8 && b[1] == 0u8 && b[2] == 0u8 }
+
+        // 2. Auto-detect encoding rubbish ("AAAA", no config) -> ALSO returns SanitizeFailure (NOT -32602!)
+        let r2 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"simulateTransaction\",\"params\":[\"AAAA\"]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r2, "error") is .None
+        assert json_field(json_field(json_field(r2, "result") ?? .Null, "value") ?? .Null, "err") == .Some(.Str("SanitizeFailure"))
+
+        // 3. Explicit base58 rubbish ("1111" -> [0, 0, 0, 0]) with accounts requested -> err: "SanitizeFailure", accounts: [null]
+        let pk_b58 = codec.key_to_base58(pkg7_key(0x99u8, 1u64))
+        let r3 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"simulateTransaction\",\"params\":[\"1111\",{\"encoding\":\"base58\",\"accounts\":{\"addresses\":[\"$pk_b58\"]}}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r3, "error") is .None
+        let v3 = json_field(json_field(r3, "result") ?? .Null, "value") ?? .Null
+        assert json_field(v3, "err") == .Some(.Str("SanitizeFailure"))
+        assert json_field(v3, "accounts") == .Some(.Array([.Null]))
+        assert sim_calls.with { c => c.load(std.sync.Ordering.Acquire) } == 3u64
+
+        // 4. Truly invalid non-base64/non-base58 characters MUST still fail -32602 (0 simulator calls)!
+        let r4 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"simulateTransaction\",\"params\":[\"!!!not-base64-or-base58!!!\"]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(json_field(r4, "error") ?? .Null, "code") == .Some(.Int(-32602i64))
+        assert sim_calls.with { c => c.load(std.sync.Ordering.Acquire) } == 3u64
+
+        // 5. Without simulator configured, unparseable wire bytes with known exact slot STILL return SanitizeFailure!
+        let tmp2 = std.r#test.TempDir.with_prefix("pkg7-5b-nosim-")?
+        defer tmp2.close_quiet()
+        let s_nosim = StateServer.open(ServerConfig.default_with_dir(std.path.join(tmp2.path(), "db")))?
+        s_nosim.rpc_ctx.exact = tap.ExactState.new(500_000u64, 500_000u64)
+        let r5 = parse_json_body(s_nosim.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"simulateTransaction\",\"params\":[\"AAAA\",{\"encoding\":\"base64\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r5, "error") is .None
+        assert json_field(json_field(json_field(r5, "result") ?? .Null, "context") ?? .Null, "slot") == .Some(.Uint(500_000u64))
+        assert json_field(json_field(json_field(r5, "result") ?? .Null, "value") ?? .Null, "err") == .Some(.Str("SanitizeFailure"))
+    }
+}
+
+priv fn pkg7_key_in_shard(shard: u64, seq: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((shard >> 2u64) & 0xffu64).to_u8()
+    b[1] = (((shard & 3u64) << 6u64) | ((seq >> 8u64) & 0x3fu64)).to_u8()
+    b[2] = (seq & 0xffu64).to_u8()
+    b[31] = ((seq ^ 0x5au64) & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+test "pkg7_6a: changedSlot is populated for accounts in Base shards across base, compaction, reopen, sync & MT routes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-6a-")?
+        defer tmp.close_quiet()
+        let db_dir = std.path.join(tmp.path(), "db")
+        let sh: u64 = 5u64
+        let k_base_a = pkg7_key_in_shard(sh, 1u64)
+        let k_base_b = pkg7_key_in_shard(sh, 2u64)
+        let k_closed = pkg7_key_in_shard(sh, 3u64)
+        let k_layer_105 = pkg7_key_in_shard(sh, 4u64)
+        let k_layer_110 = pkg7_key_in_shard(sh, 5u64)
+        let k_none = pkg7_key_in_shard(sh, 6u64)
+
+        let a1 = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [1u8, 2u8] }
+        let a2 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [3u8, 4u8] }
+        let a3 = codec.StoredAccount { lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [5u8] }
+
+        {
+            let cfg = ServerConfig.default_with_dir(db_dir.clone())
+            let s = StateServer.open(cfg)?
+            let lth = hash.LtHash.identity()
+            lth.add_account(k_base_a.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+            lth.add_account(k_base_b.bytes, a2.owner.bytes, a2.lamports, a2.executable, a2.data.view_of())
+            lth.add_account(k_closed.bytes, a3.owner.bytes, a3.lamports, a3.executable, a3.data.view_of())
+            s.rpc_ctx.store.write_base_shard(sh, [
+                (k_base_a, accounts.clone_stored_account(a1)),
+                (k_base_b, accounts.clone_stored_account(a2)),
+                (k_closed, accounts.clone_stored_account(a3)),
+            ])?
+            s.rpc_ctx.store.commit_full_base(100u64, lth)?
+            s.rpc_ctx.exact = tap.ExactState.new(100u64, 100u64)
+
+            // 1. Before compaction: account in uncompacted shard MUST report `changedSlot: 100` (not null!).
+            let ka_b58 = codec.key_to_base58(k_base_a)
+            let kn_b58 = codec.key_to_base58(k_none)
+            let r_get_a = parse_json_body(s.handle_http_request(
+                make_req("GET", "/state/account/$ka_b58", "", [], ""),
+                false, 100u64, 5_000u64,
+            ))
+            assert json_field(r_get_a, "changedSlot") == .Some(.Uint(100u64))
+
+            let r_post_base = parse_json_body(s.handle_http_request(
+                make_req("POST", "/state/accounts", "", [], "$ka_b58\n$kn_b58"),
+                false, 100u64, 5_000u64,
+            ))
+            let .Some(.Array(base_items)) = json_field(r_post_base, "accounts") else { assert false; return }
+            assert base_items.len() == 2u64
+            assert json_field(base_items[0], "changedSlot") == .Some(.Uint(100u64))
+            assert json_field(base_items[1], "changedSlot") == .Some(.Null)
+
+            // 2. Apply layers 105 & 110, then compact shard 5 so ALL live keys move into shard 5 gen 2!
+            let _ = s.rpc_ctx.store.apply_layer(accounts.LayerBatch {
+                base_slot: 100u64,
+                slot: 105u64,
+                changes: [
+                    accounts.AccountChange {
+                        key: k_base_b,
+                        account: .Some(codec.StoredAccount { lamports: 2_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [9u8] }),
+                    },
+                    accounts.AccountChange {
+                        key: k_layer_105,
+                        account: .Some(codec.StoredAccount { lamports: 4_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [10u8] }),
+                    },
+                ],
+                expected_lthash: .None,
+            })?
+            let _ = s.rpc_ctx.store.apply_layer(accounts.LayerBatch {
+                base_slot: 100u64,
+                slot: 110u64,
+                changes: [
+                    accounts.AccountChange {
+                        key: k_layer_110,
+                        account: .Some(codec.StoredAccount { lamports: 5_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [11u8] }),
+                    },
+                    accounts.AccountChange {
+                        key: k_closed,
+                        account: .None,
+                    },
+                ],
+                expected_lthash: .None,
+            })?
+            s.rpc_ctx.store.compact_shard(sh)?
+            assert s.rpc_ctx.store.log_index_len() == 0u64
+            s.rpc_ctx.exact = tap.ExactState.new(110u64, 100u64)
+
+            // 3. After compaction (all keys live in shard 5 gen 2, log_index empty):
+            //    Every row MUST report its EXACT per-row `changedSlot` (100, 105, 105, 110, null, null)!
+            let batch_body = "${codec.key_to_base58(k_base_a)}\n${codec.key_to_base58(k_base_b)}\n${codec.key_to_base58(k_layer_105)}\n${codec.key_to_base58(k_layer_110)}\n${codec.key_to_base58(k_closed)}\n${codec.key_to_base58(k_none)}"
+            let r_post_comp = parse_json_body(s.handle_http_request(
+                make_req("POST", "/state/accounts", "", [], batch_body.clone()),
+                false, 100u64, 5_000u64,
+            ))
+            let .Some(.Array(comp_items)) = json_field(r_post_comp, "accounts") else { assert false; return }
+            assert comp_items.len() == 6u64
+            assert json_field(comp_items[0], "changedSlot") == .Some(.Uint(100u64))
+            assert json_field(comp_items[1], "changedSlot") == .Some(.Uint(105u64))
+            assert json_field(comp_items[2], "changedSlot") == .Some(.Uint(105u64))
+            assert json_field(comp_items[3], "changedSlot") == .Some(.Uint(110u64))
+            assert json_field(comp_items[4], "changedSlot") == .Some(.Null)
+            assert json_field(comp_items[5], "changedSlot") == .Some(.Null)
+
+            // 4. MT `handle_state_post_accounts_mt` and `answer_many_accounts` MUST match byte-for-byte
+            //    and report identical shard `changedSlot`s!
+            let stores_cell = evloop.PublishedCell.new(StoreViews {
+                acct_view: s.rpc_ctx.store.view(),
+                idx_view: s.rpc_ctx.idx.snapshot_view(),
+                lthash_hex: proof.encode_hex(s.rpc_ctx.store.lthash().checksum()),
+            })
+            defer stores_cell.release()
+            let meta_cell = evloop.PublishedCell.new(make_test_meta_view(tap.ExactState.new(110u64, 100u64), 110u64, 0u64))
+            defer meta_cell.release()
+            let corrected = evloop.AtomicCounter.new(0u64)
+            defer corrected.release()
+            let stop = evloop.StopFlag.new()
+            defer stop.release()
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+            let queues = start_account_readers(stop, mut threads)
+            let readers = share_account_queues(queues)
+
+            let mt_req = make_req("POST", "/state/accounts", "", [], batch_body)
+            let mt_plain = handle_state_post_accounts_mt(mt_req, true, stores_cell, meta_cell, corrected)
+            let mt_door = answer_many_accounts(mt_req, true, stores_cell, meta_cell, readers, corrected)
+            assert mt_plain.status == 200u16 && mt_door.status == 200u16
+            assert std.bytes.eq(mt_plain.body.view_of(), mt_door.body.view_of())
+            let mt_json = parse_json_body(mt_door)
+            let .Some(.Array(mt_items)) = json_field(mt_json, "accounts") else { assert false; return }
+            assert json_field(mt_items[0], "changedSlot") == .Some(.Uint(100u64))
+            assert json_field(mt_items[1], "changedSlot") == .Some(.Uint(105u64))
+            assert json_field(mt_items[2], "changedSlot") == .Some(.Uint(105u64))
+            assert json_field(mt_items[3], "changedSlot") == .Some(.Uint(110u64))
+            assert json_field(mt_items[4], "changedSlot") == .Some(.Null)
+            assert json_field(mt_items[5], "changedSlot") == .Some(.Null)
+
+            stop.trigger()
+            for qi in 0u64..queues.len() { queues[qi].close() }
+            threads.drain_with { move t => let _ = t.join() }
+            readers.drain_with { move r => r.release() }
+            finish_account_queues(move queues)
+        }
+
+        // 5. Reopen from disk: per-row shard `changedSlot` MUST survive restart!
+        {
+            let s2 = StateServer.open(ServerConfig.default_with_dir(db_dir.clone()))?
+            s2.rpc_ctx.exact = tap.ExactState.new(110u64, 100u64)
+            let r_re_a = parse_json_body(s2.handle_http_request(
+                make_req("GET", "/state/account/${codec.key_to_base58(k_base_a)}", "", [], ""),
+                false, 100u64, 5_000u64,
+            ))
+            let r_re_b = parse_json_body(s2.handle_http_request(
+                make_req("GET", "/state/account/${codec.key_to_base58(k_base_b)}", "", [], ""),
+                false, 100u64, 5_000u64,
+            ))
+            let r_re_110 = parse_json_body(s2.handle_http_request(
+                make_req("GET", "/state/account/${codec.key_to_base58(k_layer_110)}", "", [], ""),
+                false, 100u64, 5_000u64,
+            ))
+            assert json_field(r_re_a, "changedSlot") == .Some(.Uint(100u64))
+            assert json_field(r_re_b, "changedSlot") == .Some(.Uint(105u64))
+            assert json_field(r_re_110, "changedSlot") == .Some(.Uint(110u64))
+            // `rpc_accounts.format_rest_account` also reports shard changedSlot!
+            let rest_a = rpc_accounts.format_rest_account(k_base_b, s2.rpc_ctx.store, s2.rpc_ctx.exact)?
+            assert json_field(rest_a, "changedSlot") == .Some(.Uint(105u64))
+        }
+
+        // 6. Rule 1 & Rule 3: deleting the optional `.bssl` sidecar of a compacted shard still opens
+        //    cleanly and reports `changedSlot: null` (never guesses `compacted_slot`!).
+        let sidecar_path = std.path.join(std.path.join(db_dir, "accounts"), "base_0005_g00000002.bssl")
+        assert std.sys.Fs.exists(sidecar_path)?
+        std.sys.Fs.remove(sidecar_path)?
+        let s3 = StateServer.open(ServerConfig.default_with_dir(db_dir))?
+        s3.rpc_ctx.exact = tap.ExactState.new(110u64, 100u64)
+        let r_noside = parse_json_body(s3.handle_http_request(
+            make_req("GET", "/state/account/${codec.key_to_base58(k_base_a)}", "", [], ""),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_noside, "changedSlot") == .Some(.Null)
+        assert json_field(r_noside, "account") is .Some(.Object(_))
+    }
+}
+
+priv linear struct Pkg7MockReplayArg {
+    listener_fd: i32
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    calls: std.sync.Shared<std.sync.Atomic<u64>>
+    max_chunk_seen: std.sync.Shared<std.sync.Atomic<u64>>
+    vote_b58: str
+    stake_b58: str
+    complete_epoch: u64
+    explicit_epoch: u64
+    incomplete_epoch: u64
+    bad_len_epoch: u64
+    zero_slot_epoch: u64
+}
+
+priv fn pkg7_mock_replay_entry(move arg: Pkg7MockReplayArg) -> u64 needs { std.sys.Net } {
+    let Pkg7MockReplayArg {
+        listener_fd,
+        stop,
+        calls,
+        max_chunk_seen,
+        vote_b58,
+        stake_b58,
+        complete_epoch,
+        explicit_epoch,
+        incomplete_epoch,
+        bad_len_epoch,
+        zero_slot_epoch,
+    } = move arg
+    let listener = std.os.from_raw(listener_fd)
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release(move stop)
+    defer std.sync.Shared.release(move calls)
+    defer std.sync.Shared.release(move max_chunk_seen)
+
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+
+    while !(stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => {
+                let _ = try std.sys.Net.set_nonblocking(conn, false)
+                let inbox = std.bytes.Bytes.with_capacity(65_536u64)
+                if (try http.read_http_request_fd(conn, mut inbox, "127.0.0.1", 4_194_304u64)) is .Ok(.Some(req)) {
+                    let _ = calls.with { c => c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+                    let target = req.path
+                    let resp = if target.starts_with("/replay/rewards/") {
+                        let ep_str = target[16u64..target.len()].clone()
+                        let ep_opt: Option<u64> = try std.num.parse_u64(ep_str)
+                        match ep_opt {
+                            .Some(ep) => {
+                                let lines: Vec<str> = []
+                                let body_str = std.text.from_utf8_lossy(req.body.view_of())
+                                let bbytes: [u8] = body_str
+                                let pos: u64 = 0u64
+                                while pos < bbytes.len() {
+                                    let nl = std.bytes.find_byte(bbytes, pos, bbytes.len(), '\n')
+                                    let tok = body_str[pos..nl].trim()
+                                    if !tok.is_empty() { lines.push(tok.clone()) }
+                                    pos = if nl < bbytes.len() { nl + 1u64 } else { bbytes.len() }
+                                }
+                                let n_lines = lines.len()
+                                let prev_max = max_chunk_seen.with { m => m.load(std.sync.Ordering.Acquire) }
+                                if n_lines > prev_max {
+                                    max_chunk_seen.with { m => m.store(n_lines, std.sync.Ordering.Release) }
+                                }
+                                if n_lines > 1_000u64 {
+                                    http.HttpResponse.json(400u16, b"{\"error\":\"too many addresses\"}".to_vec())
+                                } else if ep == incomplete_epoch {
+                                    let out = "{\"epoch\":${ep},\"effectiveSlot\":0,\"complete\":false,\"rewards\":["
+                                    let buf = std.bytes.Bytes.new()
+                                    buf.push_str(out)
+                                    for i in 0u64..n_lines {
+                                        if i > 0u64 { buf.push_byte(',') }
+                                        buf.push_str("null")
+                                    }
+                                    buf.push_str("]}")
+                                    http.HttpResponse.json(200u16, buf.into_vec())
+                                } else if ep == zero_slot_epoch {
+                                    let buf = std.bytes.Bytes.new()
+                                    buf.push_str("{\"epoch\":${ep},\"effectiveSlot\":0,\"complete\":true,\"rewards\":[")
+                                    for i in 0u64..n_lines {
+                                        if i > 0u64 { buf.push_byte(',') }
+                                        buf.push_str("null")
+                                    }
+                                    buf.push_str("]}")
+                                    http.HttpResponse.json(200u16, buf.into_vec())
+                                } else if ep == bad_len_epoch {
+                                    http.HttpResponse.json(200u16, std.bytes.of_str("{\"epoch\":${ep},\"effectiveSlot\":432000,\"complete\":true,\"rewards\":[]}"))
+                                } else if ep == complete_epoch || ep == explicit_epoch {
+                                    let eff_slot: u64 = if ep == complete_epoch { 4_320_000u64 } else { 3_888_000u64 }
+                                    let buf = std.bytes.Bytes.with_capacity(n_lines * 112u64 + 64u64)
+                                    buf.push_str("{\"epoch\":${ep},\"effectiveSlot\":${eff_slot},\"complete\":true,\"rewards\":[")
+                                    for i in 0u64..n_lines {
+                                        if i > 0u64 { buf.push_byte(',') }
+                                        if lines[i] == vote_b58 {
+                                            buf.push_str("{\"amount\":\"500000000\",\"postBalance\":\"2500000000\",\"effectiveSlot\":${eff_slot},\"commission\":5}")
+                                        } else if lines[i] == stake_b58 {
+                                            let amt: u64 = if ep == complete_epoch { 350_000u64 } else { 123_456u64 }
+                                            buf.push_str("{\"amount\":\"${amt}\",\"postBalance\":\"1350000\",\"effectiveSlot\":${eff_slot},\"commission\":null}")
+                                        } else {
+                                            buf.push_str("null")
+                                        }
+                                    }
+                                    buf.push_str("]}")
+                                    http.HttpResponse.json(200u16, buf.into_vec())
+                                } else {
+                                    http.HttpResponse.json(500u16, b"{\"error\":\"boom\"}".to_vec())
+                                }
+                            },
+                            .None => http.HttpResponse.json(400u16, b"{\"error\":\"bad epoch\"}".to_vec()),
+                        }
+                    } else {
+                        http.HttpResponse.json(404u16, b"{\"error\":\"not found\"}".to_vec())
+                    }
+                    let wire = http.encode_http_response(resp, false)
+                    let _ = try http.write_all_fd(conn, wire.view_of())
+                }
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {
+                let _ = wf.wait_timeout(2_000_000u64)
+            },
+        }
+    }
+    0u64
+}
+
+test "pkg7_7: getInflationReward queries REPLAY_URL POST /replay/rewards/<epoch>, batches >1000, and fails closed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let vote_k = pkg7_key(0xa1u8, 1u64)
+        let stake_k = pkg7_key(0xa2u8, 2u64)
+        let none_k = pkg7_key(0xa3u8, 3u64)
+        let vote_b58 = codec.key_to_base58(vote_k)
+        let stake_b58 = codec.key_to_base58(stake_k)
+        let none_b58 = codec.key_to_base58(none_k)
+
+        // Default mainnet EpochSchedule has 432,000 slots/epoch.
+        // At slot 4,320,100 -> current_epoch == 10, so default epoch == 9!
+        let cur_slot: u64 = 4_320_100u64
+        let default_ep: u64 = 9u64
+        let explicit_ep: u64 = 8u64
+        let incomplete_ep: u64 = 7u64
+        let bad_len_ep: u64 = 6u64
+        let zero_slot_ep: u64 = 5u64
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+        let mock_port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let calls = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let max_chunk = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let mock_thr = match std.sys.Thread.spawn(
+            Pkg7MockReplayArg {
+                listener_fd: std.os.into_raw(move listener),
+                stop: stop.share(),
+                calls: calls.share(),
+                max_chunk_seen: max_chunk.share(),
+                vote_b58: vote_b58.clone(),
+                stake_b58: stake_b58.clone(),
+                complete_epoch: default_ep,
+                explicit_epoch: explicit_ep,
+                incomplete_epoch: incomplete_ep,
+                bad_len_epoch: bad_len_ep,
+                zero_slot_epoch: zero_slot_ep,
+            },
+            std.sys.Thread.Options { name: .Some("pkg7-mock-replay"), stack_bytes: .None },
+            pkg7_mock_replay_entry,
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let Pkg7MockReplayArg { listener_fd, stop: s2, calls: c2, max_chunk_seen: m2, .. } = move ret
+                let lf = std.os.from_raw(listener_fd)
+                std.sys.Net.close_quiet(move lf)
+                std.sync.Shared.release(move s2)
+                std.sync.Shared.release(move c2)
+                std.sync.Shared.release(move m2)
+                std.sync.Shared.release(move stop)
+                std.sync.Shared.release(move calls)
+                std.sync.Shared.release(move max_chunk)
+                assert false
+                return
+            },
+        }
+        defer {
+            stop.with { a => a.store(true, std.sync.Ordering.Release) }
+            let _ = mock_thr.join()
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release(move calls)
+            std.sync.Shared.release(move max_chunk)
+        }
+
+        // 0. Classification: `getInflationReward` is now `.Chain` (NOT `.ExplicitlyRefused`),
+        //    and routes off-loop to `.LongQuery`!
+        assert classify_rpc_method("getInflationReward") == .Chain
+        assert classify_rpc_exec_lane("getInflationReward", false, false) == .LongQuery
+
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-7-")?
+        defer tmp.close_quiet()
+        let cfg = ServerConfig.default_with_dir(std.path.join(tmp.path(), "db"))
+        cfg.replay_url = "http://127.0.0.1:${mock_port}"
+        let s = StateServer.open(cfg)?
+        s.rpc_ctx.exact = tap.ExactState.new(cur_slot, cur_slot)
+
+        // 1. Default epoch (`current_epoch - 1 == 9`): exact Solana schema with JSON integer amount/postBalance!
+        let r1 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\",\"$stake_b58\",\"$none_b58\"]]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r1, "error") is .None
+        let .Some(.Array(res1)) = json_field(r1, "result") else { assert false; return }
+        assert res1.len() == 3u64
+        assert json_field(res1[0], "epoch") == .Some(.Uint(default_ep))
+        assert json_field(res1[0], "effectiveSlot") == .Some(.Uint(4_320_000u64))
+        assert json_field(res1[0], "amount") == .Some(.Uint(500_000_000u64))
+        assert json_field(res1[0], "postBalance") == .Some(.Uint(2_500_000_000u64))
+        assert json_field(res1[0], "commission") == .Some(.Uint(5u64))
+        assert json_field(res1[1], "epoch") == .Some(.Uint(default_ep))
+        assert json_field(res1[1], "amount") == .Some(.Uint(350_000u64))
+        assert json_field(res1[1], "postBalance") == .Some(.Uint(1_350_000u64))
+        assert json_field(res1[1], "commission") == .Some(.Null)
+        assert res1[2] is .Null
+
+        // 2. Explicit `epoch: 8` + `commitment: "finalized"`
+        let r2 = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"getInflationReward\",\"params\":[[\"$stake_b58\"],{\"epoch\":8,\"commitment\":\"finalized\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let .Some(.Array(res2)) = json_field(r2, "result") else { assert false; return }
+        assert res2.len() == 1u64
+        assert json_field(res2[0], "epoch") == .Some(.Uint(8u64))
+        assert json_field(res2[0], "effectiveSlot") == .Some(.Uint(3_888_000u64))
+        assert json_field(res2[0], "amount") == .Some(.Uint(123_456u64))
+
+        // 3. `minContextSlot` > answer_slot -> `-32016` with `data.contextSlot`, 0 replay calls!
+        let calls_before_mcs = calls.with { c => c.load(std.sync.Ordering.Acquire) }
+        let r_mcs = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"],{\"minContextSlot\":5000000}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        let err_mcs = json_field(r_mcs, "error") ?? .Null
+        assert json_field(err_mcs, "code") == .Some(.Int(-32016i64))
+        assert json_field(json_field(err_mcs, "data") ?? .Null, "contextSlot") == .Some(.Uint(cur_slot))
+        assert calls.with { c => c.load(std.sync.Ordering.Acquire) } == calls_before_mcs
+
+        // 4. Invalid params -> `-32602`
+        let r_badpk = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getInflationReward\",\"params\":[[\"not-a-pubkey\"]]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(json_field(r_badpk, "error") ?? .Null, "code") == .Some(.Int(-32602i64))
+
+        // 5. Batching > 1,000 addresses (1,005 addresses across 2 POSTs, each <= 1,000)!
+        let big_buf = std.bytes.Bytes.with_capacity(50_000u64)
+        big_buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getInflationReward\",\"params\":[[")
+        for bi in 0u64..1_005u64 {
+            if bi > 0u64 { big_buf.push_byte(',') }
+            big_buf.push_byte('"')
+            if bi == 0u64 {
+                big_buf.push_str(vote_b58)
+            } else if bi == 1_004u64 {
+                big_buf.push_str(stake_b58)
+            } else {
+                big_buf.push_str(none_b58)
+            }
+            big_buf.push_byte('"')
+        }
+        big_buf.push_str("]]}")
+        let calls_before_batch = calls.with { c => c.load(std.sync.Ordering.Acquire) }
+        let r_batch = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], big_buf.into_vec()),
+            false, 100u64, 5_000u64,
+        ))
+        let .Some(.Array(res_b)) = json_field(r_batch, "result") else { assert false; return }
+        assert res_b.len() == 1_005u64
+        assert json_field(res_b[0], "amount") == .Some(.Uint(500_000_000u64))
+        assert res_b[500] is .Null
+        assert json_field(res_b[1_004], "amount") == .Some(.Uint(350_000u64))
+        assert calls.with { c => c.load(std.sync.Ordering.Acquire) } == calls_before_batch + 2u64
+        assert max_chunk.with { m => m.load(std.sync.Ordering.Acquire) } == 1_000u64
+
+        // 6. Strict FAIL-CLOSED checks (NEVER return fake `null`s!):
+        // 6a. `complete: false` -> error `-32004`
+        let r_inc = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"],{\"epoch\":7}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_inc, "result") is .None
+        assert json_field(json_field(r_inc, "error") ?? .Null, "code") == .Some(.Int(-32004i64))
+
+        // 6b. `effectiveSlot: 0` -> error `-32004`
+        let r_zs = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"],{\"epoch\":5}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_zs, "result") is .None
+        assert json_field(json_field(r_zs, "error") ?? .Null, "code") == .Some(.Int(-32004i64))
+
+        // 6c. Length mismatch -> error (not partial/null!)
+        let r_bl = parse_json_body(s.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"],{\"epoch\":6}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_bl, "result") is .None
+        assert json_field(r_bl, "error") is .Some(_)
+
+        // 6d. `REPLAY_URL` unset -> error `-32004` (NEVER fake nulls!)
+        let tmp_nr = std.r#test.TempDir.with_prefix("pkg7-7-noreplay-")?
+        defer tmp_nr.close_quiet()
+        let s_nr = StateServer.open(ServerConfig.default_with_dir(std.path.join(tmp_nr.path(), "db")))?
+        s_nr.rpc_ctx.exact = tap.ExactState.new(cur_slot, cur_slot)
+        let r_nr = parse_json_body(s_nr.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"]]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_nr, "result") is .None
+        assert json_field(json_field(r_nr, "error") ?? .Null, "code") == .Some(.Int(-32004i64))
+
+        // 6e. Unreachable `REPLAY_URL` -> error `-32004`
+        let tmp_down = std.r#test.TempDir.with_prefix("pkg7-7-down-")?
+        defer tmp_down.close_quiet()
+        let cfg_down = ServerConfig.default_with_dir(std.path.join(tmp_down.path(), "db"))
+        cfg_down.replay_url = "http://127.0.0.1:1"
+        let s_down = StateServer.open(cfg_down)?
+        s_down.rpc_ctx.exact = tap.ExactState.new(cur_slot, cur_slot)
+        let r_down = parse_json_body(s_down.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"getInflationReward\",\"params\":[[\"$vote_b58\"]]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_down, "result") is .None
+        assert json_field(json_field(r_down, "error") ?? .Null, "code") == .Some(.Int(-32004i64))
+
+        // 7. Multithreaded polled worker path (`rpc_get_inflation_reward_polled`, zero locks held during I/O!)
+        let polled_res = rpc_chain.rpc_get_inflation_reward_polled(
+            .Array([.Array([.Str(vote_b58.clone()), .Str(stake_b58.clone()), .Str(none_b58.clone())])]),
+            cur_slot,
+            bank.BankManifest.empty(),
+            0u64,
+            "http://127.0.0.1:${mock_port}",
+        )?
+        let .Array(pres) = polled_res else { assert false; return }
+        assert pres.len() == 3u64
+        assert json_field(pres[0], "epoch") == .Some(.Uint(default_ep))
+        assert json_field(pres[0], "amount") == .Some(.Uint(500_000_000u64))
+        assert json_field(pres[1], "commission") == .Some(.Null)
+        assert pres[2] is .Null
+    }
+}
+
+test "pkg7_breaker_p7_1: supply_cache rejects non_circulating > total and future cs.slot > tip (triggers recount), plus offline-sim SanitizeFailure fallback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // 1. `decode_supply_cache` rejects valid-CRC `non_circulating > total`!
+        let bad_cs = CachedSupply {
+            slot: 20_000u64,
+            total: 100u64,
+            non_circulating: 999_999u64,
+            non_circulating_accounts: [],
+        }
+        let bad_raw = encode_supply_cache(bad_cs)
+        assert decode_supply_cache(bad_raw.view_of()) is .None
+
+        // 2. `eval_get_supply_cached_worker` MUST reject future `cs.slot > slot`, recount at real `slot`,
+        //    AND `supply_entry` MUST recount when `slot < last_slot` instead of freezing!
+        let tmp = std.r#test.TempDir.with_prefix("pkg7-p7-1-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.path()
+        let store = accounts.AccountStore.open(std.path.join(state_dir, "accounts"))?
+        let idx = index.IndexStore.open(std.path.join(state_dir, "indexes"))?
+        let clock_acct = codec.StoredAccount {
+            lamports: 1_000_000u64,
+            owner: codec.Key.zero(),
+            executable: false,
+            rent_epoch: 0u64,
+            data: pkg7_clock_data(500u64, 1_700_000_000i64),
+        }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 0u64,
+            slot: 20_100u64,
+            changes: [accounts.AccountChange { key: codec.SYSVAR_CLOCK_ID, account: .Some(index.clone_account(clock_acct)) }],
+            expected_lthash: .None,
+        })?
+        idx.apply_changes(20_100u64, [(codec.SYSVAR_CLOCK_ID, .None)], [(codec.SYSVAR_CLOCK_ID, .Some(move clock_acct))])?
+        idx.set_total_supply(100_000_000_000u64)
+        idx.flush_deltas()?
+
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: "",
+        })
+        defer stores_cell.release()
+
+        let cm = sooner_make_chain_meta(state_dir, 20_100u64, 20_100u64)
+        cm.bank_state.capitalization = 100_000_000_000u64
+        cm.bank_state.slot = 20_100u64
+        cm.cached_supply = .Some(CachedSupply {
+            slot: 999_999u64,
+            total: 777_000_000_000u64,
+            non_circulating: 555_000_000_000u64,
+            non_circulating_accounts: [],
+        })
+        let init_mv = snapshot_chain_meta_view(mut cm)
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        let (resp, _) = eval_get_supply_cached_worker(
+            .Uint(1u64),
+            .Array([]),
+            state_dir,
+            0u64,
+            stores_cell,
+            meta_cell,
+            chain_lock,
+        )
+        let ctx_slot = json_field(json_field(json_field(resp, "result") ?? .Null, "context") ?? .Null, "slot")
+        let val_total = json_field(json_field(json_field(resp, "result") ?? .Null, "value") ?? .Null, "total")
+        assert ctx_slot == .Some(.Uint(20_100u64))
+        assert val_total == .Some(.Uint(100_000_000_000u64))
+
+        // 2b. Verify `supply_entry` background worker recounts immediately when `last_slot > slot`!
+        chain_lock.with_mutex { mut c =>
+            c.cached_supply = .Some(CachedSupply {
+                slot: 999_999u64,
+                total: 777_000_000_000u64,
+                non_circulating: 555_000_000_000u64,
+                non_circulating_accounts: [],
+            })
+        }
+        let stop_bg = evloop.StopFlag.new()
+        defer stop_bg.release()
+        let .Some(bg_t) = start_supply_counter(state_dir, stores_cell, meta_cell, chain_lock, stop_bg) else {
+            assert false
+            return
+        }
+        let recounted = false
+        for _ in 0u64..100u64 {
+            let cur_cs = chain_lock.with_mutex { c =>
+                match c.cached_supply {
+                    .Some(cs) => cs.slot,
+                    .None => 0u64,
+                }
+            }
+            if cur_cs == 20_100u64 {
+                recounted = true
+                break
+            }
+            own_sleep_ms(10u64)
+        }
+        stop_bg.trigger()
+        let _ = bg_t.join()
+        assert recounted
+
+        // 3. Offline configured simulator (`node_url` unreachable) + unparseable rubbish wire
+        //    still returns Solana `SanitizeFailure` when `fallback_slot > 0`!
+        let tmp_s = std.r#test.TempDir.with_prefix("pkg7-p7-1-sim-")?
+        defer tmp_s.close_quiet()
+        let cfg_s = ServerConfig.default_with_dir(std.path.join(tmp_s.path(), "db"))
+        cfg_s.node_url = "http://127.0.0.1:1"
+        let s_down = StateServer.open(cfg_s)?
+        s_down.rpc_ctx.exact = tap.ExactState.new(500_000u64, 500_000u64)
+        let r_sim = parse_json_body(s_down.handle_http_request(
+            make_req("POST", "/", "", [], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"simulateTransaction\",\"params\":[\"AAAA\",{\"encoding\":\"base64\"}]}"),
+            false, 100u64, 5_000u64,
+        ))
+        assert json_field(r_sim, "error") is .None
+        assert json_field(json_field(json_field(r_sim, "result") ?? .Null, "value") ?? .Null, "err") == .Some(.Str("SanitizeFailure"))
+    }
+}

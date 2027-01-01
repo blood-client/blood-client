@@ -129,7 +129,8 @@ test "getTransaction and getBlock versions encodings ALT order closed ALT and me
     } catch { _ => .Null }
     assert json_at_cloned(json_field(v1_zstd, "transaction"), 1) == .Some(.Str("base64+zstd"))
 
-    // 5. After 2-peer quorum (WITHOUT verified effects yet): all four balance lists MUST be [] (NEVER null)!
+    // 5. After 2-peer quorum (WITHOUT verified effects yet): SOL balance lists are [], while
+    //    unknown token balance lists, innerInstructions, and logMessages MUST be null!
     confirm_tx_2_peers(mut hist, slot, sig_v0, .None)
     let v0_confirmed = try {
         dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig_v0)), .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1))])]), store, mut hist, exact, bmanifest, sched)?
@@ -140,8 +141,8 @@ test "getTransaction and getBlock versions encodings ALT order closed ALT and me
     assert json_field(m0, "fee") == .Uint(5_000)
     assert json_field(m0, "preBalances") == .Array([])
     assert json_field(m0, "postBalances") == .Array([])
-    assert json_field(m0, "preTokenBalances") == .Array([])
-    assert json_field(m0, "postTokenBalances") == .Array([])
+    assert json_field(m0, "preTokenBalances") == .Null
+    assert json_field(m0, "postTokenBalances") == .Null
     assert json_field(m0, "innerInstructions") == .Null
     assert json_field(m0, "logMessages") == .Null
     assert json_field(json_field(m0, "loadedAddresses"), "writable") == .Array([.Str(codec.key_to_base58(alt_w_key))])

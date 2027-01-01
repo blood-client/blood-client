@@ -124,8 +124,85 @@ pub fn format_rest_state_block(
 // `/state/tx/:sig`
 // ============================================================================
 
+priv fn opt_key_to_json(k: Option<codec.Key>) -> codec.JsonValue {
+    match k {
+        .Some(v) => .Str(codec.key_to_base58(v)),
+        .None => .Null,
+    }
+}
+
+priv fn opt_u64_to_json(v: Option<u64>) -> codec.JsonValue {
+    match v {
+        .Some(n) => .Uint(n),
+        .None => .Null,
+    }
+}
+
+priv fn opt_i64_to_json(v: Option<i64>) -> codec.JsonValue {
+    match v {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+/// Formats a compact `TxSummaryRow` into the canonical `"summary"` JSON object.
+/// Rule 3: unknown balance fields (`other`/`lamports`/`mint`/`amount`) and unknown `blockTime`/`fee`
+/// are always `null` (never `0` or a guess), and `"err"` is OMITTED whenever `!row.result_known`.
+pub fn format_summary_row_json(row: history.TxSummaryRow) -> codec.JsonValue {
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("signature", .Str(codec.sig_to_base58(row.signature))),
+        ("slot", .Uint(row.slot)),
+        ("place", .Uint(row.place.to_u64())),
+        ("blockTime", opt_i64_to_json(row.block_time)),
+        ("payer", opt_key_to_json(row.payer)),
+        ("other", opt_key_to_json(row.other)),
+        ("lamports", opt_u64_to_json(row.lamports)),
+        ("mint", opt_key_to_json(row.mint)),
+        ("amount", opt_u64_to_json(row.amount)),
+        ("kind", .Str(row.kind.as_str())),
+        ("fee", opt_u64_to_json(row.fee)),
+    ]
+    if row.result_known {
+        fields.push(("err", err_option_to_json(match row.err_json {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        })))
+    }
+    .Object(move fields)
+}
+
+/// Formats `GET /state/tx/:sig` from a persisted compact summary row after its full block
+/// volume has been dropped. NEVER emits `err: null` when `!row.result_known`.
+pub fn format_rest_state_tx_from_summary(row: history.TxSummaryRow) -> RestResponse {
+    let status_s = tx_exec_status_str(
+        row.result_known,
+        match row.err_json { .Some(s) => .Some(s.clone()), .None => .None },
+    )
+    let fields: Vec<(str, codec.JsonValue)> = [
+        ("found", .Bool(true)),
+        ("slot", .Uint(row.slot)),
+        ("blockTime", opt_i64_to_json(row.block_time)),
+        ("fee", opt_u64_to_json(row.fee)),
+        ("execVerified", .Bool(row.result_known)),
+        ("status", .Str(status_s)),
+    ]
+    if row.result_known {
+        fields.push(("err", err_option_to_json(match row.err_json {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        })))
+    }
+    fields.push(("summary", format_summary_row_json(row)))
+    RestResponse {
+        status: 200u16,
+        body: .Object(move fields),
+        is_lasting: false,
+    }
+}
+
 /// Formats `GET /state/tx/:sig` matching `state/src/http.rs::handle_get_tx`.
-/// NEVER emits `err: null` for unverified transactions.
+/// Answers identically while the full block exists; afterwards falls back to persisted
+/// compact summary rows (`"summary": { ... }`). NEVER emits `err: null` for unverified txs.
 pub fn format_rest_state_tx(
     sig_str: str,
     mut hist: history.HistoryStore,
@@ -134,15 +211,30 @@ pub fn format_rest_state_tx(
         return rest_error(400u16, "invalid transaction signature")
     }
     let tx_res = try hist.get_tx_by_sig(sig, true)
-    let (tx_slot, tx_rec) = match tx_res {
-        .Ok(.Some(pair)) => pair,
-        .Ok(.None) => return rest_error(404u16, "transaction not found"),
+    let full_pair: Option<(u64, history.StoredTxRecord)> = match tx_res {
+        .Ok(opt) => move opt,
         .Err(e) => return rest_error(500u16, "db error: ${e}"),
+    }
+    let (tx_slot, tx_rec) = match move full_pair {
+        .Some(pair) => move pair,
+        .None => {
+            return match try hist.get_tx_summary(sig) {
+                .Ok(.Some(row)) => format_rest_state_tx_from_summary(row),
+                .Ok(.None) => rest_error(404u16, "transaction not found"),
+                .Err(e) => rest_error(500u16, "db error: ${e}"),
+            }
+        },
     }
     let blk_res = try hist.get_block(tx_slot)
     let blk = match blk_res {
         .Ok(.Some(b)) => b,
-        .Ok(.None) => return rest_error(404u16, "transaction not found"),
+        .Ok(.None) => {
+            return match try hist.get_tx_summary(sig) {
+                .Ok(.Some(row)) => format_rest_state_tx_from_summary(row),
+                .Ok(.None) => rest_error(404u16, "transaction not found"),
+                .Err(e) => rest_error(500u16, "db error: ${e}"),
+            }
+        },
         .Err(e) => return rest_error(500u16, "db error: ${e}"),
     }
 
@@ -228,6 +320,163 @@ pub fn format_rest_state_tx(
 // `/state/signatures/:address` & `/state/address/:address`
 // ============================================================================
 
+/// Formats compact summary-row address entries for `GET /state/signatures/:address`
+/// with `"older": true` on every item and strict Rule 3 error/blockTime semantics.
+pub fn summary_addr_entries_to_state_json(entries: [history.SummaryAddrEntry]) -> Vec<codec.JsonValue> {
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let status_s = tx_exec_status_str(
+            e.result_known,
+            match e.err_json { .Some(s) => .Some(s.clone()), .None => .None },
+        )
+        let fields: Vec<(str, codec.JsonValue)> = [
+            ("signature", .Str(codec.sig_to_base58(e.signature))),
+            ("slot", .Uint(e.slot)),
+            ("execVerified", .Bool(e.result_known)),
+            ("status", .Str(status_s)),
+        ]
+        if e.result_known {
+            fields.push(("err", err_option_to_json(match e.err_json {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            })))
+        }
+        fields.push(("memo", .Null))
+        fields.push(("blockTime", opt_i64_to_json(e.block_time)))
+        fields.push(("confirmationStatus", .Str("finalized")))
+        fields.push(("older", .Bool(true)))
+        out.push(.Object(move fields))
+    }
+    out
+}
+
+/// Builds newest-first `/state/signatures/:address` items seamlessly spanning full history
+/// into local compact summary rows (marked `"older": true`) with zero duplicates across
+/// volumes that have both full blocks and a built `.bsum` on disk.
+pub fn build_state_signature_items_with_summaries(
+    addr: codec.Key,
+    before: Option<codec.Signature>,
+    until: Option<codec.Signature>,
+    limit: u64,
+    allow_unknown_before: bool,
+    mut hist: history.HistoryStore,
+) -> (Vec<codec.JsonValue>, bool, bool) needs { std.sys.Fs } fails { history.HistoryError } {
+    let has_local = history_has_local_blocks(hist)
+    let local_first = hist.first_available_slot()
+    let has_summaries = hist.summary_volume_count() > 0u64
+
+    let before_in_full = false
+    let before_in_summary = false
+    let before_pos: Option<(u64, u32)> = .None
+    if before is .Some(bsig) {
+        if has_local {
+            if hist.find_tx_slot_and_rank(bsig, true)? is .Some((bslot, _, brank)) {
+                if bslot >= local_first {
+                    before_in_full = true
+                    before_pos = .Some((bslot, brank))
+                }
+            }
+        }
+        if !before_in_full && has_summaries {
+            if hist.get_tx_summary(bsig)? is .Some(row) {
+                before_in_summary = true
+                before_pos = .Some((row.slot, row.place))
+            }
+        }
+        if !before_in_full && !before_in_summary {
+            if allow_unknown_before {
+                return ([], false, false)
+            }
+            fail history.HistoryError.InvalidCursor { msg: "before signature is not recorded" }
+        }
+    }
+
+    let until_in_full = false
+    let until_in_summary = false
+    let until_pos: Option<(u64, u32)> = .None
+    if until is .Some(usig) {
+        if has_local {
+            if hist.find_tx_slot_and_rank(usig, true)? is .Some((uslot, _, urank)) {
+                if uslot >= local_first {
+                    until_in_full = true
+                    until_pos = .Some((uslot, urank))
+                }
+            }
+        }
+        if !until_in_full && has_summaries {
+            if hist.get_tx_summary(usig)? is .Some(row) {
+                until_in_summary = true
+                until_pos = .Some((row.slot, row.place))
+            }
+        }
+    }
+
+    let before_is_local_any = before_in_full || before_in_summary
+    let until_is_local_any = until_in_full || until_in_summary
+
+    // Early-exit when `before <= until` (empty range).
+    if before_pos is .Some((bslot, bplace)) {
+        if until_pos is .Some((uslot, uplace)) {
+            if bslot < uslot || (bslot == uslot && bplace <= uplace) {
+                return ([], before_is_local_any, until_is_local_any)
+            }
+        }
+    }
+
+    if limit == 0u64 {
+        return ([], before_is_local_any, until_is_local_any)
+    }
+
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
+
+    // 1. Full history slice (only if `before` is not already inside older summary rows).
+    if has_local && !before_in_summary {
+        let full_until: Option<codec.Signature> = if until_in_full { until } else { .None }
+        let page = hist.signatures_for_address_include_unverified(addr, before, full_until, limit)?
+        for e in page.entries {
+            let status_s = tx_exec_status_str(
+                e.confirmed,
+                match e.err_json { .Some(s) => .Some(s.clone()), .None => .None },
+            )
+            let fields: Vec<(str, codec.JsonValue)> = [
+                ("signature", .Str(codec.sig_to_base58(e.signature))),
+                ("slot", .Uint(e.slot)),
+                ("execVerified", .Bool(e.confirmed)),
+                ("status", .Str(status_s)),
+            ]
+            if e.confirmed {
+                fields.push(("err", err_option_to_json(e.err_json)))
+            }
+            fields.push(("memo", json_opt_str(e.memo)))
+            fields.push(("blockTime", .Int(e.block_time ?? 0i64)))
+            fields.push(("confirmationStatus", .Str("confirmed")))
+            out.push(.Object(move fields))
+        }
+    }
+
+    // 2. Continue seamlessly into local summary rows (strictly `< local_first` when full blocks exist!).
+    if out.len() < limit && !until_in_full && has_summaries {
+        let rem = limit - out.len()
+        let max_slot_excl: Option<u64> = if has_local { .Some(local_first) } else { .None }
+        let sum_before: Option<(u64, u32)> = if before_in_summary { before_pos } else { .None }
+        let sum_until: Option<(u64, u32)> = if until_in_summary { until_pos } else { .None }
+        let sum_entries = hist.signatures_for_address_from_summaries(
+            addr,
+            max_slot_excl,
+            sum_before,
+            sum_until,
+            rem,
+        )?
+        let sum_json = summary_addr_entries_to_state_json(sum_entries.view_of())
+        for i in 0u64..sum_json.len() {
+            out.push(json_clone(sum_json[i]))
+        }
+    }
+
+    (move out, before_is_local_any, until_is_local_any)
+}
+
 priv fn build_state_signature_items(
     addr: codec.Key,
     before: Option<codec.Signature>,
@@ -235,28 +484,22 @@ priv fn build_state_signature_items(
     limit: u64,
     mut hist: history.HistoryStore,
 ) -> Vec<codec.JsonValue> needs { std.sys.Fs } fails { history.HistoryError } {
-    let page = hist.signatures_for_address_include_unverified(addr, before, until, limit)?
-    let out: Vec<codec.JsonValue> = Vec.with_capacity(page.entries.len())
-    for e in page.entries {
-        let status_s = tx_exec_status_str(
-            e.confirmed,
-            match e.err_json { .Some(s) => .Some(s.clone()), .None => .None },
-        )
-        let fields: Vec<(str, codec.JsonValue)> = [
-            ("signature", .Str(codec.sig_to_base58(e.signature))),
-            ("slot", .Uint(e.slot)),
-            ("execVerified", .Bool(e.confirmed)),
-            ("status", .Str(status_s)),
-        ]
-        if e.confirmed {
-            fields.push(("err", err_option_to_json(e.err_json)))
-        }
-        fields.push(("memo", json_opt_str(e.memo)))
-        fields.push(("blockTime", .Int(e.block_time ?? 0i64)))
-        fields.push(("confirmationStatus", .Str("confirmed")))
-        out.push(.Object(move fields))
+    let (items, _, _) = build_state_signature_items_with_summaries(addr, before, until, limit, false, mut hist)?
+    move items
+}
+
+priv fn rest_state_indexed_since(exact: tap.ExactState, hist: history.HistoryStore) -> codec.JsonValue {
+    let base: Option<u64> = if exact.exact_slot > 0u64 { .Some(exact.exact_slot) } else { .None }
+    let merged: Option<u64> = match (base, hist.oldest_summary_slot()) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
     }
-    out
+    match merged {
+        .Some(s) => .Uint(s),
+        .None => .Null,
+    }
 }
 
 /// Formats `GET /state/signatures/:address` matching `state/src/http.rs::handle_get_signatures`.
@@ -309,7 +552,7 @@ pub fn format_rest_state_signatures(
     }
 
     let head = std.num.max(hist.tip_slot(), exact.exact_slot)
-    let indexed_since: codec.JsonValue = if exact.exact_slot > 0 { .Uint(exact.exact_slot) } else { .Null }
+    let indexed_since = rest_state_indexed_since(exact, hist)
 
     RestResponse {
         status: 200u16,
@@ -375,7 +618,7 @@ pub fn format_rest_state_address(
     }
 
     let head = std.num.max(hist.tip_slot(), exact.exact_slot)
-    let indexed_since: codec.JsonValue = if exact.exact_slot > 0 { .Uint(exact.exact_slot) } else { .Null }
+    let indexed_since = rest_state_indexed_since(exact, hist)
 
     // Build account lookup summary without guessing unknown or stale state.
     let tip = std.num.max(hist.tip_slot(), exact.tip_slot)

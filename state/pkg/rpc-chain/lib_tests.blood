@@ -262,10 +262,10 @@ test "health version genesis identity epoch_schedule inflation_reward" {
     assert json_field(rate, "epoch") == .Uint(0)
     assert json_field(rate, "total") is .Float(_)
 
-    // getInflationReward MUST ALWAYS refuse with -32601
+    // getInflationReward fails closed (-32004) when REPLAY_URL is unavailable (never returns fake nulls)
     let rw = try dispatch_chain_method("getInflationReward", .Array([.Array([])]), store, mut hist, exact, bmanifest, sched)
     assert rw is .Err(_)
-    if rw is .Err(e) { assert e.code == -32601 }
+    if rw is .Err(e) { assert e.code == -32004 }
 
     // getHighestSnapshotSlot refuses -32008 when no snapshot
     let hs = try dispatch_chain_method("getHighestSnapshotSlot", .Array([]), store, mut hist, exact, bmanifest, sched)

@@ -83,14 +83,14 @@ priv fn read_account_part(
     let out = AccountPartTold { text: [], ends: Vec.with_capacity(keys.len()), data_bytes: 0u64, is_read: true }
     for i in 0u64..keys.len() {
         let (key, place) = keys[i]
-        let .Ok(account) = try view.get_recent(key, mut recent) else {
+        let .Ok((account, changed_slot)) = try view.get_recent_with_slot(key, mut recent) else {
             out.is_read = false
             return out
         }
         if account is .Some(a) { out.data_bytes = out.data_bytes.saturating_add(a.data.len()) }
         // The question is refused as a whole then, nobody needs the rest.
         if out.data_bytes > most_bytes { return out }
-        codec.json_write(view_account_lookup_json(key, account, exact, view.changed_by(key)), mut text)
+        codec.json_write(view_account_lookup_json(key, account, exact, changed_slot), mut text)
         out.ends.push((place, text.len()))
     }
     out.text = text.into_vec()

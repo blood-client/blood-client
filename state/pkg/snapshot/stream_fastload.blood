@@ -1493,28 +1493,33 @@ priv fn LocalIdxBatcher.push_prefix(
     }
 }
 
-/// Emits a 48-byte mint-holder index spill record: `mint[32] || amount_u64_le[8] || prefix8_u64_le[8]`.
+/// Emits an 80-byte mint-owner index spill record: `mint[32] || amount_u64_le[8] || prefix8_u64_le[8] || owner[32]`.
 @inline(always)
 priv fn LocalIdxBatcher.push_mint(
     mut lb: LocalIdxBatcher,
     mint: codec.Key,
     amount: u64,
     prefix8: u64,
+    owner: codec.Key,
     shared_buckets: [std.sync.Shared<std.sync.Mutex<IdxSpillBucket>>],
     cur_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
     peak_tmp: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Fs } fails { SnapshotError } {
     let bucket_id = index.INDEX_FAMILY_MINT.to_u64() * index.INDEX_SHARDS + (mint.bytes[0] >> 2u8).to_u64()
-    if !lb.bufs[bucket_id].is_empty() && lb.bufs[bucket_id].len() + 48u64 > IDX_LOCAL_BATCH_CAP {
+    if !lb.bufs[bucket_id].is_empty() && lb.bufs[bucket_id].len() + 80u64 > IDX_LOCAL_BATCH_CAP {
         lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
     }
-    let rec: [u8; 48] = [0u8; 48]
+    let rec: [u8; 80] = [0u8; 80]
     std.bytes.store_u64_le_slice(mut rec, 0u64, std.bytes.load_u64_le(mint.bytes, 0u64))
     std.bytes.store_u64_le_slice(mut rec, 8u64, std.bytes.load_u64_le(mint.bytes, 8u64))
     std.bytes.store_u64_le_slice(mut rec, 16u64, std.bytes.load_u64_le(mint.bytes, 16u64))
     std.bytes.store_u64_le_slice(mut rec, 24u64, std.bytes.load_u64_le(mint.bytes, 24u64))
     std.bytes.store_u64_le_slice(mut rec, 32u64, amount)
     std.bytes.store_u64_le_slice(mut rec, 40u64, prefix8)
+    std.bytes.store_u64_le_slice(mut rec, 48u64, std.bytes.load_u64_le(owner.bytes, 0u64))
+    std.bytes.store_u64_le_slice(mut rec, 56u64, std.bytes.load_u64_le(owner.bytes, 8u64))
+    std.bytes.store_u64_le_slice(mut rec, 64u64, std.bytes.load_u64_le(owner.bytes, 16u64))
+    std.bytes.store_u64_le_slice(mut rec, 72u64, std.bytes.load_u64_le(owner.bytes, 24u64))
     lb.bufs[bucket_id].push_bytes(rec)
     if lb.bufs[bucket_id].len() >= IDX_LOCAL_BATCH_CAP {
         lb.flush_bucket(bucket_id, shared_buckets, cur_tmp, peak_tmp)?
@@ -1544,7 +1549,7 @@ priv fn LocalIdxBatcher.emit_account(
     if owner == codec.SPL_TOKEN_PROGRAM_ID || owner == codec.TOKEN_2022_PROGRAM_ID {
         if codec.parse_token_account_meta(owner, data) is .Some(meta) {
             lb.push_prefix(index.INDEX_FAMILY_OWNER, meta.owner, p8, shared_buckets, cur_tmp, peak_tmp)?
-            lb.push_mint(meta.mint, meta.amount, p8, shared_buckets, cur_tmp, peak_tmp)?
+            lb.push_mint(meta.mint, meta.amount, p8, meta.owner, shared_buckets, cur_tmp, peak_tmp)?
             if meta.delegate is .Some(del) {
                 lb.push_prefix(index.INDEX_FAMILY_DELEGATE, del, p8, shared_buckets, cur_tmp, peak_tmp)?
             }
@@ -1981,16 +1986,28 @@ priv fn phase_d_worker(move arg: PhaseDWorkerArg) -> PhaseDWorkerOut needs { std
         let permits = phase_d_permits_for_spill(spill_raw_sizes[task], phase_d_run_cap_bytes, phase_d_budget_mib)
         mem_sem.with { s => s.acquire(permits) }
         let res = try {
-            index.build_index_shard_from_spill_bulk(
-                idx_dir,
-                family,
-                shard_id,
-                shard_gen,
-                manifest_slot,
-                sp,
-                worker_tmp_dir,
-                phase_d_run_cap_bytes,
-            )?
+            if family == index.INDEX_FAMILY_MINT {
+                index.build_mint_owner_shard_from_spill_bulk(
+                    idx_dir,
+                    shard_id,
+                    shard_gen,
+                    manifest_slot,
+                    sp,
+                    worker_tmp_dir,
+                    phase_d_run_cap_bytes,
+                )?
+            } else {
+                index.build_index_shard_from_spill_bulk(
+                    idx_dir,
+                    family,
+                    shard_id,
+                    shard_gen,
+                    manifest_slot,
+                    sp,
+                    worker_tmp_dir,
+                    phase_d_run_cap_bytes,
+                )?
+            }
         }
         mem_sem.with { s => s.release(permits) }
         if spill_raw_sizes[task] >= 16_777_216u64 {
@@ -2034,6 +2051,9 @@ priv fn cleanup_written_account_shards(store_dir: str, names: [str]) needs { std
 priv fn cleanup_written_index_shards(idx_dir: str, shards: [index.IndexShardMeta]) needs { std.sys.Fs } {
     for i in 0u64..shards.len() {
         remove_file_quiet(std.path.join(idx_dir, shards[i].file_name))
+        if shards[i].family == index.INDEX_FAMILY_MINT {
+            remove_file_quiet(std.path.join(idx_dir, index.mint_owner_shard_filename(shards[i].shard, shards[i].generation)))
+        }
     }
 }
 
@@ -2526,6 +2546,11 @@ priv fn compute_next_index_generations(
             if task < IDX_TOTAL_BUCKETS && gen > gens[task] {
                 gens[task] = gen
             }
+        } else if index.parse_mint_owner_shard_filename(dir_entries[i].name) is .Some((sh, gen)) {
+            let task = index.INDEX_FAMILY_MINT.to_u64() * index.INDEX_SHARDS + sh
+            if task < IDX_TOTAL_BUCKETS && gen > gens[task] {
+                gens[task] = gen
+            }
         }
     }
     for task in 0u64..IDX_TOTAL_BUCKETS {
@@ -2563,6 +2588,9 @@ pub fn fastload_file_streaming_impl(
         let written_idx_names: Vec<str> = Vec.with_capacity(built_idx_shards.len())
         for i in 0u64..built_idx_shards.len() {
             written_idx_names.push(built_idx_shards[i].file_name.clone())
+            if built_idx_shards[i].family == index.INDEX_FAMILY_MINT {
+                written_idx_names.push(index.mint_owner_shard_filename(built_idx_shards[i].shard, built_idx_shards[i].generation))
+            }
         }
         let install_idx_res = try {
             idx.install_prebuilt_shards(report.slot, total_supply, move built_idx_shards)?

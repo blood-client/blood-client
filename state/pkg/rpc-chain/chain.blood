@@ -603,10 +603,356 @@ pub fn rpc_get_inflation_rate_view(
     compute_inflation_rate_json(gov, es, epoch, activation_slot, move transitions)
 }
 
-/// `getInflationReward` ALWAYS refuses with `-32601` (`docs/rpc.md` Section 11).
-pub fn rpc_get_inflation_reward() -> codec.JsonValue fails { ChainRpcError } {
+pub const INFLATION_REWARD_BATCH_SIZE: u64 = 1_000u64
+pub const MAX_INFLATION_REWARD_ADDRESSES: u64 = 10_000u64
+pub const REPLAY_REWARDS_TIMEOUT_MS: u64 = 5_000u64
+
+priv struct InflationRewardReq {
+    addresses: Vec<str>
+    commitment: CommitmentLevel
+    min_context_slot: Option<u64>
+    epoch: Option<u64>
+}
+
+priv fn parse_inflation_reward_params(params: codec.JsonValue) -> InflationRewardReq fails { ChainRpcError } {
+    let param_len: u64 = match params {
+        .Array(xs) => xs.len(),
+        .Null => 0u64,
+        _ => fail ChainRpcError.params("Invalid params: expected array"),
+    }
+    if param_len > 2u64 {
+        fail ChainRpcError.params("getInflationReward accepts at most 2 parameters")
+    }
+
+    let addresses: Vec<str> = []
+    if param_len >= 1u64 {
+        match params.at_view(0u64) {
+            .None | .Some(.Null) => {},
+            .Some(.Array(addr_vals)) => {
+                if addr_vals.len() > MAX_INFLATION_REWARD_ADDRESSES {
+                    fail ChainRpcError.params("Too many addresses (max ${MAX_INFLATION_REWARD_ADDRESSES})")
+                }
+                for i in 0u64..addr_vals.len() {
+                    let .Some(raw_s) = addr_vals[i].as_str() else {
+                        fail ChainRpcError.params("Invalid pubkey at index ${i}: expected base58 string")
+                    }
+                    let trimmed = raw_s.trim()
+                    let parsed_key = try codec.key_from_base58(trimmed)
+                    let .Ok(k) = parsed_key else {
+                        fail ChainRpcError.params("Invalid base58 pubkey at index ${i}")
+                    }
+                    addresses.push(codec.key_to_base58(k))
+                }
+            },
+            _ => fail ChainRpcError.params("First parameter (addresses) must be an array of base58 pubkeys"),
+        }
+    }
+
+    let cfg_opt: Option<codec.JsonValue> = if param_len >= 2u64 {
+        json_at_cloned(params, 1u64)
+    } else {
+        .None
+    }
+    if cfg_opt is .Some(cv) {
+        if !(cv is .Null) && !(cv is .Object(_)) {
+            fail ChainRpcError.params("Optional config parameter must be an object")
+        }
+    }
+    let commitment = parse_commitment_from_value(match cfg_opt { .Some(c) => .Some(json_clone(c)), .None => .None })?
+    let min_context_slot = parse_min_context_slot_from_config(match cfg_opt { .Some(c) => .Some(json_clone(c)), .None => .None })?
+    let epoch: Option<u64> = match cfg_opt {
+        .Some(c) => match json_get_cloned(c, "epoch") {
+            .None | .Some(.Null) => .None,
+            .Some(ev) => match ev.as_u64() {
+                .Some(e) => .Some(e),
+                .None => fail ChainRpcError.params("epoch must be a non-negative integer"),
+            },
+        },
+        .None => .None,
+    }
+
+    InflationRewardReq {
+        addresses: move addresses,
+        commitment,
+        min_context_slot,
+        epoch,
+    }
+}
+
+priv fn resolve_inflation_reward_epoch(
+    req: InflationRewardReq,
+    tip: u64,
+    bank_state: bank.BankManifest,
+    votor_finalized_slot: u64,
+) -> u64 fails { ChainRpcError } {
+    let slot = if req.commitment == .Finalized {
+        resolve_finalized_slot_votor(tip, votor_finalized_slot)
+    } else {
+        tip
+    }
+    let a = AnswerSlot {
+        slot,
+        finalized: req.commitment == .Finalized,
+        min_context_slot: req.min_context_slot,
+    }
+    let _ = a.check()?
+
+    let es = effective_epoch_schedule(bank_state)
+    let cur_epoch = if slot > 0u64 { bank.epoch_of_slot(es, slot) } else { 0u64 }
+    match req.epoch {
+        .Some(ep) => {
+            if slot > 0u64 && ep >= cur_epoch {
+                fail ChainRpcError.new(
+                    ERR_BLOCK_NOT_AVAILABLE,
+                    "Inflation reward for epoch ${ep} is not available yet (current epoch is ${cur_epoch})",
+                )
+            }
+            ep
+        },
+        .None => {
+            if cur_epoch == 0u64 {
+                fail ChainRpcError.new(
+                    ERR_BLOCK_NOT_AVAILABLE,
+                    "Inflation reward is not available for epoch 0",
+                )
+            }
+            cur_epoch - 1u64
+        },
+    }
+}
+
+priv fn parse_replay_u64_field(obj: codec.JsonValue, field: str) -> Option<u64> {
+    let .Some(val) = obj.get_field_view(field) else { return .None }
+    match val {
+        .Uint(u) => .Some(u),
+        .Int(i) => if i >= 0i64 { .Some(i.to_u64()) } else { .None },
+        .Str(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_replay_rewards_chunk(
+    body: [u8],
+    expected_epoch: u64,
+    expected_len: u64,
+    mut out: Vec<codec.JsonValue>,
+) fails { ChainRpcError } {
+    let parsed = try codec.json_parse(body)
+    let .Ok(root) = move parsed else {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: malformed JSON from replay service")
+    }
+    if !(root is .Object(_)) {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: unexpected replay response shape")
+    }
+    let resp_epoch = parse_replay_u64_field(root, "epoch")
+    if resp_epoch != .Some(expected_epoch) {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: replay returned wrong epoch")
+    }
+    let is_complete = match root.get_field_view("complete") {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+    let top_eff_slot = parse_replay_u64_field(root, "effectiveSlot") ?? 0u64
+    if !is_complete || top_eff_slot == 0u64 {
+        fail ChainRpcError.new(
+            ERR_BLOCK_NOT_AVAILABLE,
+            "Inflation reward for epoch ${expected_epoch} is not available",
+        )
+    }
+    let .Some(.Array(rows)) = root.get_field_view("rewards") else {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: replay response missing rewards array")
+    }
+    if rows.len() != expected_len {
+        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: replay response length mismatch")
+    }
+    for i in 0u64..rows.len() {
+        let item = rows[i]
+        if item is .Null {
+            out.push(.Null)
+            continue
+        }
+        if !(item is .Object(_)) {
+            fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: malformed reward item from replay")
+        }
+        let .Some(amount) = parse_replay_u64_field(item, "amount") else {
+            fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: invalid amount from replay")
+        }
+        let .Some(post_balance) = parse_replay_u64_field(item, "postBalance") else {
+            fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: invalid postBalance from replay")
+        }
+        let row_eff_slot = parse_replay_u64_field(item, "effectiveSlot") ?? top_eff_slot
+        if row_eff_slot == 0u64 {
+            fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: invalid effectiveSlot from replay")
+        }
+        let comm_json: codec.JsonValue = match item.get_field_view("commission") {
+            .None | .Some(.Null) => .Null,
+            .Some(cv) => match cv.as_u64() {
+                .Some(c) => {
+                    if c > 100u64 {
+                        fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: invalid commission from replay")
+                    }
+                    .Uint(c)
+                },
+                .None => fail ChainRpcError.new(ERR_SERVER_ERROR, "getInflationReward: invalid commission from replay"),
+            },
+        }
+        out.push(.Object([
+            ("epoch", .Uint(expected_epoch)),
+            ("effectiveSlot", .Uint(row_eff_slot)),
+            ("amount", .Uint(amount)),
+            ("postBalance", .Uint(post_balance)),
+            ("commission", move comm_json),
+        ]))
+    }
+}
+
+priv fn encode_replay_rewards_chunk_body(addrs: [str]) -> Vec<u8> {
+    if addrs.is_empty() { return [] }
+    let buf = std.bytes.Bytes.with_capacity(addrs.len() * 45u64)
+    for i in 0u64..addrs.len() {
+        if i > 0u64 { buf.push_byte('\n') }
+        buf.push_str(addrs[i])
+    }
+    buf.into_vec()
+}
+
+/// Pure (no-network) `getInflationReward` entrypoint used by `dispatch_chain_method_*`:
+/// validates params, `minContextSlot`, and target epoch, then fails closed when no replay transport is provided.
+pub fn rpc_get_inflation_reward_no_net(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let req = parse_inflation_reward_params(params)?
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    let _epoch = resolve_inflation_reward_epoch(req, tip, bank_state, ctx.votor_finalized_slot)?
     fail ChainRpcError.new(
-        ERR_METHOD_NOT_FOUND,
-        "getInflationReward is not available on this node: rewards are not in the blocks that it records",
+        ERR_BLOCK_NOT_AVAILABLE,
+        "getInflationReward unavailable: REPLAY_URL is not configured",
     )
+}
+
+/// Executes Solana `getInflationReward(addresses?, config?)` against `REPLAY_URL`
+/// (`POST /replay/rewards/<epoch>`, batched in chunks of up to 1,000 addresses) using net-only bounded deadlines.
+pub fn rpc_get_inflation_reward_net(
+    params: codec.JsonValue,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+    replay_url: str,
+) -> codec.JsonValue needs { std.sys.Net } fails { ChainRpcError } {
+    let req = parse_inflation_reward_params(params)?
+    let tip = resolve_tip_slot(hist, exact, bank_state)
+    let target_epoch = resolve_inflation_reward_epoch(req, tip, bank_state, ctx.votor_finalized_slot)?
+    let client = HistoryOlderClient.with_timeout_ms(replay_url, REPLAY_REWARDS_TIMEOUT_MS)
+    if !client.is_enabled() {
+        fail ChainRpcError.new(
+            ERR_BLOCK_NOT_AVAILABLE,
+            "getInflationReward unavailable: REPLAY_URL is not configured",
+        )
+    }
+    if client.config_error is .Some(ce) {
+        fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay misconfigured: ${ce}")
+    }
+
+    let path = "/replay/rewards/${target_epoch}"
+    let hdrs: [(str, str); 1] = [("Content-Type", "text/plain")]
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(req.addresses.len())
+    if req.addresses.is_empty() {
+        let resp = try {
+            client.http_exchange_net("POST", path, [], hdrs, "getInflationReward")?
+        } catch {
+            fe => fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay unavailable: ${fe.message()}"),
+        }
+        if resp.status != 200u16 {
+            fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay returned HTTP ${resp.status}")
+        }
+        parse_replay_rewards_chunk(resp.body.view_of(), target_epoch, 0u64, mut out)?
+        return .Array(move out)
+    }
+
+    let pos: u64 = 0u64
+    let total: u64 = req.addresses.len()
+    while pos < total {
+        let end = std.num.min(pos + INFLATION_REWARD_BATCH_SIZE, total)
+        let chunk = req.addresses.view_of()[pos..end]
+        let body = encode_replay_rewards_chunk_body(chunk)
+        let resp = try {
+            client.http_exchange_net("POST", path, body.view_of(), hdrs, "getInflationReward")?
+        } catch {
+            fe => fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay unavailable: ${fe.message()}"),
+        }
+        if resp.status != 200u16 {
+            fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay returned HTTP ${resp.status}")
+        }
+        parse_replay_rewards_chunk(resp.body.view_of(), target_epoch, chunk.len(), mut out)?
+        pos = end
+    }
+    .Array(move out)
+}
+
+/// Polled worker-thread variant of `getInflationReward` (`needs { std.sys.Net, std.sys.Poll }`)
+/// holding ZERO store/history/meta locks across the HTTP POST calls to `REPLAY_URL`.
+pub fn rpc_get_inflation_reward_polled(
+    params: codec.JsonValue,
+    tip: u64,
+    bank_state: bank.BankManifest,
+    votor_finalized_slot: u64,
+    replay_url: str,
+) -> codec.JsonValue needs { std.sys.Net, std.sys.Poll } fails { ChainRpcError } {
+    let req = parse_inflation_reward_params(params)?
+    let target_epoch = resolve_inflation_reward_epoch(req, tip, bank_state, votor_finalized_slot)?
+    let client = HistoryOlderClient.with_timeout_ms(replay_url, REPLAY_REWARDS_TIMEOUT_MS)
+    if !client.is_enabled() {
+        fail ChainRpcError.new(
+            ERR_BLOCK_NOT_AVAILABLE,
+            "getInflationReward unavailable: REPLAY_URL is not configured",
+        )
+    }
+    if client.config_error is .Some(ce) {
+        fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay misconfigured: ${ce}")
+    }
+
+    let path = "/replay/rewards/${target_epoch}"
+    let hdrs: [(str, str); 1] = [("Content-Type", "text/plain")]
+    let out: Vec<codec.JsonValue> = Vec.with_capacity(req.addresses.len())
+    if req.addresses.is_empty() {
+        let resp = try {
+            client.http_exchange("POST", path, [], hdrs, "getInflationReward")?
+        } catch {
+            fe => fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay unavailable: ${fe.message()}"),
+        }
+        if resp.status != 200u16 {
+            fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay returned HTTP ${resp.status}")
+        }
+        parse_replay_rewards_chunk(resp.body.view_of(), target_epoch, 0u64, mut out)?
+        return .Array(move out)
+    }
+
+    let pos: u64 = 0u64
+    let total: u64 = req.addresses.len()
+    while pos < total {
+        let end = std.num.min(pos + INFLATION_REWARD_BATCH_SIZE, total)
+        let chunk = req.addresses.view_of()[pos..end]
+        let body = encode_replay_rewards_chunk_body(chunk)
+        let resp = try {
+            client.http_exchange("POST", path, body.view_of(), hdrs, "getInflationReward")?
+        } catch {
+            fe => fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay unavailable: ${fe.message()}"),
+        }
+        if resp.status != 200u16 {
+            fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "getInflationReward replay returned HTTP ${resp.status}")
+        }
+        parse_replay_rewards_chunk(resp.body.view_of(), target_epoch, chunk.len(), mut out)?
+        pos = end
+    }
+    .Array(move out)
 }

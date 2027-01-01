@@ -735,65 +735,28 @@ pub fn find_canonical_meta_at_or_below(
     .None
 }
 
+/// Returns the newest canonical slot at `slot` or below it using ONLY in-RAM `ChainState`
+/// metadata (zero `bodies.bin` / Zstd disk reads).
+pub fn find_canonical_slot_at_or_below(hist: history.HistoryStore, slot: u64) -> Option<u64> {
+    match find_canonical_meta_at_or_below(hist, slot) {
+        .Some((s, _, _, _)) => .Some(s),
+        .None => .None,
+    }
+}
+
 /// Returns the newest canonical block at `slot` or below it (scanning down to `first_available_slot`).
+/// Resolves the target slot purely in RAM first (zero intermediate `bodies.bin` / Zstd reads)
+/// and reads at most the single resolved block.
 pub fn find_canonical_block_at_or_below(
     mut hist: history.HistoryStore,
     slot: u64,
 ) -> Option<history.StoredBlockRecord> needs { std.sys.Fs } fails { ChainRpcError } {
-    let tip = hist.tip_slot()
-    if tip == 0 && (hist.blockhash_at(0) is .None) {
+    let .Some(target_slot) = find_canonical_slot_at_or_below(hist, slot) else {
         return .None
     }
-    let cur = std.num.min(slot, tip)
-    let floor = hist.first_available_slot()
-    if cur < floor {
-        return .None
+    try { hist.get_block(target_slot)? } catch {
+        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
     }
-    let scanned: u64 = 0
-    while cur >= floor && scanned < MAX_BACKSCAN_SLOTS {
-        if hist.blockhash_at(cur) is .Some(_) {
-            let blk = try { hist.get_block(cur)? } catch {
-                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
-            }
-            if blk is .Some(b) {
-                return .Some(b)
-            }
-        }
-        if cur == 0 || cur == floor {
-            break
-        }
-        cur -= 1
-        scanned += 1
-    }
-    // If a skipped gap wider than `MAX_BACKSCAN_SLOTS` separates `slot` from its ancestor,
-    // follow canonical `parent_slot` links backwards from `tip` to jump across the gap.
-    if slot < tip && hist.blockhash_at(tip) is .Some(_) {
-        let walk = tip
-        let hops: u64 = 0
-        while walk > slot && hops < MAX_BACKSCAN_SLOTS {
-            let blk_opt = try { hist.get_block(walk)? } catch {
-                e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
-            }
-            let .Some(b) = blk_opt else { break }
-            if b.parent_slot >= walk {
-                break
-            }
-            if b.parent_slot <= slot {
-                if hist.blockhash_at(b.parent_slot) is .Some(_) {
-                    let anc = try { hist.get_block(b.parent_slot)? } catch {
-                        e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
-                    }
-                    if anc is .Some(ab) {
-                        return .Some(ab)
-                    }
-                }
-                break
-            }
-            walk = b.parent_slot
-            hops += 1
-        }
-    }
-    .None
 }
 
 /// Returns the first canonical slot strictly above `slot`, or `.None`.

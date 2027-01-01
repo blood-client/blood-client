@@ -215,7 +215,7 @@ priv fn build_epoch_validators_for(
         .None => (0u64, .None),
     }
 
-    proof.build_epoch_validators_proof_json(
+    proof.build_epoch_validators_proof_json_opt(
         ctx.proof_signer,
         eff_epoch,
         known,
@@ -452,6 +452,7 @@ priv fn proof_err_to_rpc_err(e: proof.ProofError) -> ChainRpcError {
             message: "Account state is not known exactly",
             data: .Some(.Object([("pubkey", .Str(codec.key_to_base58(pubkey)))])),
         },
+        .SignerUnavailable => ChainRpcError.new(code, "proof signing key not configured"),
         .VerificationFailed { msg } => ChainRpcError.new(code, msg),
         .NotYet { what } => ChainRpcError.new(code, what),
     }
@@ -647,7 +648,10 @@ priv fn finish_account_proof_json(
     move raw_acc_opt: Option<codec.StoredAccount>,
     exact: tap.ExactState,
     ctx: ChainContext,
-) -> codec.JsonValue {
+) -> codec.JsonValue fails { ChainRpcError } {
+    let .Some(signer) = ctx.proof_signer else {
+        fail ChainRpcError.new(ERR_BLOCK_NOT_AVAILABLE, "proof signing key not configured")
+    }
     let acc_opt: Option<codec.StoredAccount> = match move raw_acc_opt {
         .Some(acc) => if acc.lamports > 0 { .Some(move acc) } else { .None },
         .None => .None,
@@ -657,7 +661,7 @@ priv fn finish_account_proof_json(
         .None => 0u64,
     }
     proof.build_tier2_account_proof_json(
-        ctx.proof_signer,
+        signer,
         key,
         acc_opt,
         read_slot,
@@ -753,7 +757,7 @@ pub fn rpc_blood_get_proof(
         let raw_acc_opt = try { store.get(key)? } catch {
             _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
         }
-        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)
+        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)?
     }
     dispatch_non_account_proof(p, mut hist, exact, bank_state, ctx)?
 }
@@ -772,7 +776,7 @@ pub fn rpc_blood_get_proof_view(
         let raw_acc_opt = try { acct_view.get(key)? } catch {
             _ => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "account store error"),
         }
-        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)
+        return finish_account_proof_json(key, read_slot, move raw_acc_opt, exact, ctx)?
     }
     dispatch_non_account_proof(p, mut hist, exact, bank_state, ctx)?
 }

@@ -1,0 +1,501 @@
+// TDD tests for Package 5 (Less written) in `pkg/index`:
+// - Incremental index delta log shortening under CONTINUOUS live-style writes (never hits all-zero deltas!)
+// - Exact crash/reopen parity after retiring old sealed `idx_log` segments
+// - Cross-segment +1/-1 cancellation safety (never retires pinned segment prematurely; advances watermark cleanly)
+// - Cost-aware most-changed-first selection protecting huge shards (modeling 7.2 GB Token Program shard)
+// - Persisted index compaction state (`compact_state.bin`, Rule 1 optional sidecar)
+// - Rule 1 (`f4ca2d8`) compatibility check on `index.desc`, `BSIX` v2, and `BSIL` v1
+// - SimDisk power-cut sweep during incremental sealed-log retirement in `finish_fold`
+namespace index
+
+test "less-written index: incremental delta log shortening under continuous live writes + reopen parity + Rule 1 check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-lw-shorten-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "idx")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let idx = IndexStore.open(dir)?
+        // Small segment cap so every 2-3 layers rotates into a new sealed `idx_log_<seg>.bin`.
+        idx.set_log_segment_cap(350u64)
+        let ref_idx = IndexStore.new_in_memory()
+
+        let held: Map<codec.Key, codec.StoredAccount> = Map.new()
+        let owner_hot = key_in_idx_shard(1u64, 1u64)
+        let owner_b = key_in_idx_shard(2u64, 1u64)
+        let mint_a = key_in_idx_shard(10u64, 1u64)
+        let prog_a = key_in_idx_shard(20u64, 1u64)
+
+        let policy = IndexFoldPolicy {
+            min_dirty_entries_small: 1u64,
+            bytes_per_required_entry: 16_384u64,
+            max_required_entries: 100_000u64,
+            giant_shard_bytes: 1_073_741_824u64,
+            max_healthy_sealed_bytes: 800u64,
+            max_healthy_sealed_segments: 2u64,
+        }
+
+        let retired_files_total: u64 = 0u64
+        let slot: u64 = 1_000u64
+
+        // Run 24 live rounds: NEW layer changes arrive on EVERY single round (so total dirty deltas
+        // across all 320 shards NEVER drops to 0!). Background folding runs between layers.
+        for round in 1u64..=24u64 {
+            slot += 1u64
+            let k1 = acct_key_spread(round * 3u64)
+            let k2 = acct_key_spread(round * 3u64 + 1u64)
+            let k3 = acct_key_spread(round * 3u64 + 2u64)
+
+            // Token account (touches OWNER sh 1, MINT sh 10, PROGRAM sh of SPL_TOKEN_PROGRAM_ID)
+            let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_a, owner_hot, 100u64 + round, .None)
+            // Token account for owner_b (touches OWNER sh 2, MINT sh 10, PROGRAM)
+            let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_a, owner_b, 200u64 + round, .None)
+            // Non-token program account (touches PROGRAM sh 20)
+            let a3 = codec.StoredAccount {
+                lamports: 5_000u64 + round,
+                owner: prog_a,
+                executable: false,
+                rent_epoch: 0u64,
+                data: [round.to_u8(); 16].to_vec(),
+            }
+
+            let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+                (k1, .Some(clone_account(a1))),
+                (k2, .Some(clone_account(a2))),
+                (k3, .Some(clone_account(a3))),
+            ]
+            let new_rows_ref: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+                (k1, .Some(move a1)),
+                (k2, .Some(move a2)),
+                (k3, .Some(move a3)),
+            ]
+            idx.apply_changes(slot, [], new_rows)?
+            ref_idx.apply_changes(slot, [], new_rows_ref)?
+            idx.flush_deltas()?
+
+            // Fold up to 2 shards per round while new live deltas remain dirty in other shards!
+            for _ in 0u64..2u64 {
+                let dec = idx.pick_shard_to_fold(policy)
+                if dec.reason is IndexFoldReason.Idle { break }
+                let begun = if dec.allow_empty_watermark {
+                    idx.begin_fold_for_reclaim(dec.family, dec.shard)?
+                } else {
+                    idx.begin_fold(dec.family, dec.shard)?
+                }
+                if move begun is .Some(fold) {
+                    // Simulate another live layer arriving WHILE fold.write() runs off-lock!
+                    slot += 1u64
+                    let klive = acct_key_spread(10_000u64 + slot)
+                    let alive = codec.StoredAccount {
+                        lamports: 7_777u64,
+                        owner: prog_a,
+                        executable: false,
+                        rent_epoch: 0u64,
+                        data: [1u8; 8].to_vec(),
+                    }
+                    idx.apply_changes(slot, [], [(klive, .Some(clone_account(alive)))])?
+                    ref_idx.apply_changes(slot, [], [(klive, .Some(move alive))])?
+                    idx.flush_deltas()?
+
+                    let made = fold.write()?
+                    let retired = idx.finish_fold(move fold, move made)?
+                    for p in retired {
+                        let fnm = try { std.path.file_name(p)? } catch { std.NotFound => "" }
+                        if parse_idx_log_filename(fnm).is_some() {
+                            retired_files_total += 1u64
+                        }
+                    }
+                    remove_paths_quiet(retired.view_of())
+                }
+            }
+
+            // Parity MUST hold on every round!
+            assert idx.parity_digest_fs()? == ref_idx.parity_digest()
+        }
+
+        // Proof 1: Old sealed `idx_log_*.bin` segments WERE actually retired and deleted on disk
+        // EVEN THOUGH live writes arrived continuously between every fold!
+        assert retired_files_total >= 3u64
+        assert !std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
+        assert idx.compact_state_snapshot().total_logs_retired >= 3u64
+
+        // Proof 2: Rule 1 check on `index.desc` (today's `f4ca2d8` binary strictly validates these!)
+        let .Some(desc) = safe.load_descriptor(dir, INDEX_DESC_FILE)? else { assert false; return }
+        for f in desc.files {
+            assert f.name != IDX_COMPACT_STATE_FILE
+            if parse_idx_log_filename(f.name) is .Some(seg) {
+                assert seg < desc.log_segment
+                assert std.sys.Fs.exists(std.path.join(dir, f.name))?
+            } else {
+                assert parse_index_shard_filename(f.name).is_some()
+            }
+        }
+
+        // Proof 3: Reopen recovers 100% exact index state & keeps advancing monotonically!
+        let reopened = IndexStore.open(dir)?
+        assert reopened.parity_digest_fs()? == ref_idx.parity_digest()
+        assert reopened.compact_state_snapshot().total_logs_retired >= 3u64
+        assert reopened.compact_state_snapshot().total_folds > 0u64
+
+        // Apply one more layer after reopen and verify reopen again!
+        slot += 1u64
+        let k_after = acct_key_spread(99_999u64)
+        let a_after = codec.StoredAccount { lamports: 42u64, owner: prog_a, executable: false, rent_epoch: 0u64, data: [9u8; 8].to_vec() }
+        reopened.apply_changes(slot, [], [(k_after, .Some(clone_account(a_after)))])?
+        ref_idx.apply_changes(slot, [], [(k_after, .Some(move a_after))])?
+        reopened.flush_deltas()?
+        let reopened2 = IndexStore.open(dir)?
+        assert reopened2.parity_digest_fs()? == ref_idx.parity_digest()
+    }
+}
+
+test "less-written index: cross-segment +1/-1 cancellation never corrupts reopen and unpins via begin_fold_for_reclaim" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-lw-cancel-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "idx")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let idx = IndexStore.open(dir)?
+        idx.set_log_segment_cap(1u64) // every flush_deltas after first seals previous segment!
+        let ref_idx = IndexStore.new_in_memory()
+
+        let prog_cancel = key_in_idx_shard(5u64, 1u64)
+        let prog_keep = key_in_idx_shard(9u64, 1u64)
+        let prog_active = key_in_idx_shard(14u64, 1u64)
+        let k_temp = acct_key_spread(1u64)
+        let k_stay = acct_key_spread(2u64)
+        let a_temp = codec.StoredAccount { lamports: 1_000u64, owner: prog_cancel, executable: false, rent_epoch: 0u64, data: [1u8; 8].to_vec() }
+        let a_stay = codec.StoredAccount { lamports: 2_000u64, owner: prog_keep, executable: false, rent_epoch: 0u64, data: [2u8; 8].to_vec() }
+
+        // Segment 0: add k_temp (shard 5) -> +1 in seg 0.
+        idx.apply_changes(10u64, [], [(k_temp, .Some(clone_account(a_temp)))])?
+        ref_idx.apply_changes(10u64, [], [(k_temp, .Some(clone_account(a_temp)))])?
+        idx.flush_deltas()?
+
+        // Segment 1: close k_temp (shard 5 -> -1 in seg 1; net RAM delta for shard 5 is NOW ZERO!) + add k_stay (shard 9).
+        idx.apply_changes(11u64, [(k_temp, .Some(clone_account(a_temp)))], [(k_temp, .None), (k_stay, .Some(clone_account(a_stay)))])?
+        ref_idx.apply_changes(11u64, [(k_temp, .Some(move a_temp))], [(k_temp, .None), (k_stay, .Some(move a_stay))])?
+        idx.flush_deltas()?
+
+        // Segment 2: keep a THIRD shard (shard 14) dirty in active segment so is_log_done is FALSE!
+        let k_stay2 = acct_key_spread(3u64)
+        let a_stay2 = codec.StoredAccount { lamports: 3_000u64, owner: prog_active, executable: false, rent_epoch: 0u64, data: [3u8; 8].to_vec() }
+        idx.apply_changes(12u64, [], [(k_stay2, .Some(clone_account(a_stay2)))])?
+        ref_idx.apply_changes(12u64, [], [(k_stay2, .Some(move a_stay2))])?
+        idx.flush_deltas()?
+
+        assert idx.shard_delta_key_count(INDEX_FAMILY_PROGRAM, 5u64) == 0u64
+        assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
+
+        // Fold shard 9 -> seg 0 MUST NOT be deleted yet because shard 5's watermark is still 0!
+        // (If seg 0 were deleted while seg 1 still held `-1` for shard 5, reopen would corrupt!)
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 9u64)?
+        assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
+
+        // Under log pressure, pick_shard_to_fold MUST select shard 5 with allow_empty_watermark == true!
+        let press = IndexFoldPolicy {
+            min_dirty_entries_small: 1u64,
+            bytes_per_required_entry: 16_384u64,
+            max_required_entries: 100_000u64,
+            giant_shard_bytes: 1_073_741_824u64,
+            max_healthy_sealed_bytes: 1u64,
+            max_healthy_sealed_segments: 1u64,
+        }
+        let dec = idx.pick_shard_to_fold(press)
+        assert dec.reason == IndexFoldReason.ReclaimOldestLog
+        assert dec.family == INDEX_FAMILY_PROGRAM
+        assert dec.shard == 5u64
+        assert dec.allow_empty_watermark
+
+        // Advance shard 5 watermark via compact_one_shard_for_reclaim -> seg 0 & seg 1 now retire cleanly!
+        assert idx.compact_one_shard_for_reclaim(INDEX_FAMILY_PROGRAM, 5u64)?
+        assert !std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
+
+        // Reopen MUST match reference 100% identically!
+        let reopened = IndexStore.open(dir)?
+        assert reopened.parity_digest_fs()? == ref_idx.parity_digest()
+    }
+}
+
+test "less-written index: size-weighted selection protects huge shard (Token Program model) and folds it last under pressure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-lw-giant-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "idx")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let idx = IndexStore.open(dir)?
+        let giant_prog = key_in_idx_shard(7u64, 1u64)
+        let small_prog = key_in_idx_shard(12u64, 1u64)
+
+        // Materialize a large shard 7 (~60 KB with 2,500 entries) vs small shard 12 (~2 KB with 40 entries).
+        let init_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=2_500u64 {
+            let k = acct_key_spread(i)
+            let a = codec.StoredAccount { lamports: 1_000u64, owner: giant_prog, executable: false, rent_epoch: 0u64, data: [1u8; 4].to_vec() }
+            init_rows.push((k, .Some(move a)))
+        }
+        for i in 1u64..=40u64 {
+            let k = acct_key_spread(10_000u64 + i)
+            let a = codec.StoredAccount { lamports: 1_000u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() }
+            init_rows.push((k, .Some(move a)))
+        }
+        idx.apply_changes(10u64, [], init_rows)?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 7u64)?
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 12u64)?
+
+        let giant_bytes = idx.shard_file_bytes(INDEX_FAMILY_PROGRAM, 7u64)
+        let small_bytes = idx.shard_file_bytes(INDEX_FAMILY_PROGRAM, 12u64)
+        assert giant_bytes > small_bytes * 5u64
+
+        // Policy treating shard 7 as "giant" (`giant_shard_bytes = giant_bytes`) and requiring 1 entry per 100 bytes:
+        // - shard 7 needs >= giant_bytes / 100 entries (~300+ entries) in normal mode
+        // - shard 12 needs only 10 entries in normal mode
+        let policy = IndexFoldPolicy {
+            min_dirty_entries_small: 10u64,
+            bytes_per_required_entry: 100u64,
+            max_required_entries: 10_000u64,
+            giant_shard_bytes: giant_bytes,
+            max_healthy_sealed_bytes: 1_000_000u64,
+            max_healthy_sealed_segments: 10u64,
+        }
+
+        // Dirty shard 7 with 20 tiny ops (far below its size-scaled threshold) -> MUST stay Idle (do NOT rewrite giant shard)!
+        let tiny_giant: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=20u64 {
+            let k = acct_key_spread(20_000u64 + i)
+            tiny_giant.push((k, .Some(codec.StoredAccount { lamports: 500u64, owner: giant_prog, executable: false, rent_epoch: 0u64, data: [1u8; 4].to_vec() })))
+        }
+        idx.apply_changes(11u64, [], tiny_giant)?
+        idx.set_log_segment_cap(1u64)
+        idx.flush_deltas()?
+        assert idx.pick_shard_to_fold(policy).reason == IndexFoldReason.Idle
+
+        // Also dirty small shard 12 with 15 ops -> Normal mode MUST pick small shard 12, NOT giant shard 7!
+        let small_ops: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=15u64 {
+            let k = acct_key_spread(30_000u64 + i)
+            small_ops.push((k, .Some(codec.StoredAccount { lamports: 500u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() })))
+        }
+        idx.apply_changes(12u64, [], small_ops)?
+        idx.flush_deltas()?
+
+        let d1 = idx.pick_shard_to_fold(policy)
+        assert d1.reason == IndexFoldReason.MostChanged
+        assert d1.family == INDEX_FAMILY_PROGRAM && d1.shard == 12u64
+
+        // Now force log pressure when BOTH shard 7 (giant) and shard 12 (small) pin the oldest sealed segment:
+        // Reclaim mode MUST fold non-giant shard 12 FIRST, deferring giant shard 7 until it is the last pinner!
+        let k_extra = acct_key_spread(40_000u64)
+        idx.apply_changes(13u64, [], [
+            (k_extra, .Some(codec.StoredAccount { lamports: 500u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() })),
+        ])?
+        idx.flush_deltas()?
+
+        // Create a fresh sealed segment pinned by BOTH giant (7) and small (12), then trigger pressure.
+        let dir2 = std.path.join(tmp.path(), "idx2")
+        std.sys.Fs.make_dir_all(dir2)?
+        let idx2 = IndexStore.open(dir2)?
+        let init2: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=2_500u64 {
+            init2.push((acct_key_spread(i), .Some(codec.StoredAccount { lamports: 1_000u64, owner: giant_prog, executable: false, rent_epoch: 0u64, data: [1u8; 4].to_vec() })))
+        }
+        for i in 1u64..=40u64 {
+            init2.push((acct_key_spread(10_000u64 + i), .Some(codec.StoredAccount { lamports: 1_000u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() })))
+        }
+        idx2.apply_changes(10u64, [], init2)?
+        idx2.flush_deltas()?
+        assert idx2.compact_one_shard(INDEX_FAMILY_PROGRAM, 7u64)?
+        assert idx2.compact_one_shard(INDEX_FAMILY_PROGRAM, 12u64)?
+        idx2.set_log_segment_cap(1u64)
+        // Seg A: touched by BOTH giant (7) and small (12).
+        idx2.apply_changes(11u64, [], [
+            (acct_key_spread(50_001u64), .Some(codec.StoredAccount { lamports: 1u64, owner: giant_prog, executable: false, rent_epoch: 0u64, data: [1u8; 4].to_vec() })),
+            (acct_key_spread(50_002u64), .Some(codec.StoredAccount { lamports: 1u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() })),
+        ])?
+        idx2.flush_deltas()?
+        // Seg B: forces Seg A to seal!
+        idx2.apply_changes(12u64, [], [
+            (acct_key_spread(50_003u64), .Some(codec.StoredAccount { lamports: 1u64, owner: small_prog, executable: false, rent_epoch: 0u64, data: [2u8; 4].to_vec() })),
+        ])?
+        idx2.flush_deltas()?
+        let press_giant = IndexFoldPolicy {
+            min_dirty_entries_small: 100_000u64,
+            bytes_per_required_entry: 1u64,
+            max_required_entries: 100_000u64,
+            giant_shard_bytes: idx2.shard_file_bytes(INDEX_FAMILY_PROGRAM, 7u64),
+            max_healthy_sealed_bytes: 1u64,
+            max_healthy_sealed_segments: 1u64,
+        }
+        // Step 1 under pressure: non-giant pinner (shard 12) MUST go BEFORE giant pinner (shard 7)!
+        let p1 = idx2.pick_shard_to_fold(press_giant)
+        assert p1.reason == IndexFoldReason.ReclaimOldestLog
+        assert p1.shard == 12u64
+        assert idx2.compact_one_shard(INDEX_FAMILY_PROGRAM, 12u64)?
+        // Step 2: now ONLY giant shard 7 pins the sealed segment -> giant shard 7 folds and retires the segment!
+        let old_seg = idx2.oldest_sealed_log_segment() ?? 999u64
+        let p2 = idx2.pick_shard_to_fold(press_giant)
+        assert p2.reason == IndexFoldReason.ReclaimOldestLog
+        assert p2.shard == 7u64
+        assert idx2.compact_one_shard(INDEX_FAMILY_PROGRAM, 7u64)?
+        assert idx2.oldest_sealed_log_segment() != .Some(old_seg)
+    }
+}
+
+test "less-written index: persisted compact_state survives restart, ignores corrupt sidecar, and survives SimDisk power-cut during incremental log retirement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-lw-state-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "idx")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let idx = IndexStore.open(dir)?
+        let p = key_in_idx_shard(15u64, 1u64)
+        idx.apply_changes(50u64, [], [(acct_key_spread(1u64), .Some(codec.StoredAccount { lamports: 10u64, owner: p, executable: false, rent_epoch: 0u64, data: [1u8; 4].to_vec() }))])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 15u64)?
+
+        let st = idx.compact_state_snapshot()
+        assert st.last_family == INDEX_FAMILY_PROGRAM
+        assert st.last_shard == 15u64
+        assert st.cursor == (INDEX_FAMILY_PROGRAM.to_u64() * INDEX_SHARDS + 16u64) % IDX_TOTAL_SHARDS
+        assert st.total_folds == 1u64
+        assert st.last_fold_slot == 50u64
+
+        let sidecar = std.path.join(dir, IDX_COMPACT_STATE_FILE)
+        assert std.sys.Fs.exists(sidecar)?
+
+        let reopened = IndexStore.open(dir)?
+        let st2 = reopened.compact_state_snapshot()
+        assert st2.last_family == INDEX_FAMILY_PROGRAM
+        assert st2.last_shard == 15u64
+        assert st2.cursor == st.cursor
+        assert st2.total_folds == 1u64
+
+        // Corrupt sidecar MUST NOT fail open!
+        safe.write_atomic_durable(sidecar, b"BAD-IDX-COMPACT")?
+        let fallback = IndexStore.open(dir)?
+        assert fallback.slot == 50u64
+        assert fallback.parity_digest_fs()? == idx.parity_digest_fs()?
+    }
+
+    // SimDisk power-cut sweep across incremental sealed-log retirement in finish_fold!
+    let p1 = key_in_idx_shard(3u64, 1u64)
+    let p2 = key_in_idx_shard(8u64, 1u64)
+    let k1 = acct_key_spread(101u64)
+    let k2 = acct_key_spread(102u64)
+    let k3 = acct_key_spread(103u64)
+    let a1 = codec.StoredAccount { lamports: 100u64, owner: p1, executable: false, rent_epoch: 0u64, data: [1u8; 8].to_vec() }
+    let a2 = codec.StoredAccount { lamports: 200u64, owner: p2, executable: false, rent_epoch: 0u64, data: [2u8; 8].to_vec() }
+    let a3 = codec.StoredAccount { lamports: 300u64, owner: p2, executable: false, rent_epoch: 0u64, data: [3u8; 8].to_vec() }
+    let ref_sim = IndexStore.new_in_memory()
+    ref_sim.apply_changes(10u64, [], [(k1, .Some(clone_account(a1))), (k2, .Some(clone_account(a2))), (k3, .Some(clone_account(a3)))])?
+    let exp_dig = ref_sim.parity_digest()
+
+    let edges: u64 = 0u64
+    let eio_step: u64 = 1u64
+    while eio_step <= 24u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = IndexStore.open("/idx_lw_sim")?
+            s.set_log_segment_cap(1u64)
+            // Seg 0: only shard 3 (`k1`)
+            s.apply_changes(10u64, [], [(k1, .Some(clone_account(a1)))])?
+            s.flush_deltas()?
+            // Seg 1: shard 8 (`k2`) seals Seg 0!
+            s.apply_changes(11u64, [], [(k2, .Some(clone_account(a2)))])?
+            s.flush_deltas()?
+            // Seg 2: shard 8 (`k3`) stays active so is_log_done is FALSE when shard 3 folds!
+            s.apply_changes(12u64, [], [(k3, .Some(clone_account(a3)))])?
+            s.flush_deltas()?
+
+            // Inject EIO on the fold of shard 3 that incrementally retires Seg 0 while Seg 1 & 2 survive!
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: eio_step, space: 0u64 })
+            let _ = try { s.compact_one_shard(INDEX_FAMILY_PROGRAM, 3u64)? } catch { _ => false }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            let rec = IndexStore.open("/idx_lw_sim")?
+            assert rec.parity_digest_fs()? == exp_dig
+            edges += 1u64
+        }
+        eio_step += 1u64
+    }
+    assert edges == 24u64
+}
+
+test "less-written index regression (Bug 1): retire_covered_sealed_logs flushes unflushed_ops before saving index.desc" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("idx-lw-bug1-unflushed-")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "idx")
+        std.sys.Fs.make_dir_all(dir)?
+
+        let idx = IndexStore.open(dir)?
+        idx.set_log_segment_cap(1u64)
+
+        let prog_a = key_in_idx_shard(3u64, 1u64)
+        let prog_b = key_in_idx_shard(7u64, 2u64)
+        let prog_c = key_in_idx_shard(11u64, 3u64)
+        let k1 = acct_key_spread(1u64)
+        let k2 = acct_key_spread(2u64)
+        let k3 = acct_key_spread(3u64)
+        let a1 = codec.StoredAccount { lamports: 1_000u64, owner: prog_a, executable: false, rent_epoch: 0u64, data: [1u8; 8].to_vec() }
+        let a2 = codec.StoredAccount { lamports: 2_000u64, owner: prog_b, executable: false, rent_epoch: 0u64, data: [2u8; 8].to_vec() }
+        let a3 = codec.StoredAccount { lamports: 3_000u64, owner: prog_c, executable: false, rent_epoch: 0u64, data: [3u8; 8].to_vec() }
+
+        idx.apply_changes(100u64, [], [(k1, .Some(clone_account(a1)))])?
+        idx.flush_deltas()?
+        idx.apply_changes(101u64, [], [(k2, .Some(clone_account(a2)))])?
+        idx.flush_deltas()?
+        assert idx.sealed_log_count() == 1u64
+
+        // Re-plant an upgraded f4ca2d8-style descriptor where prog_a is folded but covered sealed seg 0 is still listed.
+        let seg0_name = idx_log_filename(0u64)
+        let seg0_path = std.path.join(dir, seg0_name)
+        let seg0_bytes = std.sys.Fs.read(seg0_path)?
+        let .Some(desc_before) = safe.load_descriptor(dir, INDEX_DESC_FILE)? else { assert false; return }
+        let seg0_ck_opt: Option<safe.FileChecksumEntry> = .None
+        for f in desc_before.files {
+            if f.name == seg0_name { seg0_ck_opt = .Some(clone_checksum_entry(f)) }
+        }
+        let .Some(seg0_ck) = move seg0_ck_opt else { assert false; return }
+
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 3u64)?
+        assert idx.sealed_log_count() == 0u64
+
+        std.sys.Fs.write(seg0_path, seg0_bytes)?
+        let .Some(desc_after) = safe.load_descriptor(dir, INDEX_DESC_FILE)? else { assert false; return }
+        let f4_files: Vec<safe.FileChecksumEntry> = []
+        for f in desc_after.files { f4_files.push(clone_checksum_entry(f)) }
+        f4_files.push(move seg0_ck)
+        safe.save_descriptor(dir, INDEX_DESC_FILE, safe.StoreDescriptor {
+            version: desc_after.version,
+            exact_slot: desc_after.exact_slot,
+            base_slot: desc_after.base_slot,
+            log_segment: desc_after.log_segment,
+            log_end_offset: desc_after.log_end_offset,
+            lthash_bytes: desc_after.lthash_bytes.view_of().to_vec(),
+            files: move f4_files,
+        })?
+
+        let idx_up = IndexStore.open(dir)?
+        assert idx_up.sealed_log_count() == 1u64
+
+        // Apply slot 102 ops WITHOUT calling flush_deltas(), then call retire_covered_sealed_logs()!
+        idx_up.apply_changes(102u64, [], [(k3, .Some(clone_account(a3)))])?
+        let expected_dig = idx_up.parity_digest_fs()?
+        let retired = idx_up.retire_covered_sealed_logs()?
+        // Retires 1 sealed log segment (`idx_log_<seg>.bin` + companion `idx_olog_<seg>.bin`).
+        assert retired.len() == 2u64
+        assert idx_up.sealed_log_count() == 0u64
+        remove_paths_quiet(retired.view_of())
+
+        // Simulate crash immediately after retire_covered_sealed_logs() (no subsequent flush_deltas):
+        // Reopened store MUST preserve slot 102's k3 with 100% exact parity!
+        let reopened = IndexStore.open(dir)?
+        assert reopened.slot == 102u64
+        assert reopened.parity_digest_fs()? == expected_dig
+    }
+}
+

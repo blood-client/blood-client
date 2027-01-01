@@ -1,0 +1,3424 @@
+/// Compact persistent transaction summary rows (`BSUM` v1) that outlive full history volumes.
+///
+/// Stored strictly in optional sidecar files `<history_dir>/summaries/vol_<from>.bsum` so
+/// existing `meta.{a|b}.bin`, `chain_delta.log`, `history.desc`, and `vol.desc` remain 100%
+/// untouched and backward/forward compatible with unmodified binaries.
+///
+/// Binary layout (`BSUM` v1, all integers little-endian unless noted):
+///   Header (24 bytes):
+///     "BSUM" (4) | version=1 (u32) | vol_from (u64) | row_count N (u64)
+///   Section 1 — Signatures (`sigs_offset`):
+///     Pages of 256 raw 64-byte signatures (`<= 16,384` bytes) + `page_crc32c` (u32) each,
+///     stored in exact chronological `row_id = 0..N-1` order (slot ASC, place ASC).
+///   Section 2 — Paged Signature Prefix Index (`sig_idx_offset`):
+///     Sorted ascending by `(sig_prefix4_be: u32, row_id)`. Pages of 2,048 entries:
+///     `count(u16) || [delta_prefix4(varint) || row_id(2/3/4B LE)] || page_crc32c(u32)`.
+///   Section 3 — Signature Bloom Filter (`bloom_offset`, `bloom_len`):
+///     10 bits/key double-hashed Bloom on `sig_prefix8` (0 disk reads on >99% of misses).
+///   Section 4 — Sorted Address Table (`addrs_offset`, `A` unique 32-byte pubkeys):
+///     Pages of 512 sorted 32-byte pubkeys (`<= 16,384` bytes) + `page_crc32c` (u32) each.
+///   Section 5 — Mint Table (`mints_offset`, `M` unique 32-byte mint pubkeys):
+///     Pages of 512 raw 32-byte pubkeys (`<= 16,384` bytes) + `page_crc32c` (u32) each.
+///   Section 6 — Error String Table (`errs_offset`, `errs_len`):
+///     `zstd(u32 count || [varint len, utf8 bytes]...) || errs_crc32c(u32)`.
+///   Section 7 — Compressed Columnar Row Blocks (`rows_offset`):
+///     Groups of 512 chronological rows in columnar layout compressed with zstd-6 + `crc32c`.
+///   Section 8 — Compressed Address Postings (`postings_offset`):
+///     Normal addresses (`<= 512` rows): packed into ~16 KiB zstd-6 blocks by `addr_id`.
+///     Hot addresses (`> 512` rows): split into independent 512-row newest-first zstd-6 chunks.
+///   Section 9 — Compressed Metadata & Page Directories (`dir_offset`, `dir_len`):
+///     `zstd(min_slot, max_slot, counts, row_id_width, bloom_crc32c, addr_bloom, page dirs)`.
+///   Section 10 — Fixed Footer (104 bytes at EOF):
+///     12 x u64 section offsets/lengths (96B) | `footer_crc32c` (u32) | "BSUM" (4B).
+namespace history
+
+pub const DEFAULT_SUMMARY_MOST_GB: u64 = 600u64
+pub const SUMMARY_DIR_NAME: str = "summaries"
+
+priv const BSUM_MAGIC: [u8; 4] = [66u8, 83u8, 85u8, 77u8] // "BSUM"
+priv const BSUM_VERSION: u32 = 1u32
+priv const BSUM_HEADER_LEN: u64 = 24u64
+priv const BSUM_FOOTER_LEN: u64 = 104u64
+
+priv const BSUM_SIG_PAGE_ROWS: u64 = 256u64
+priv const BSUM_SIG_IDX_PAGE_ROWS: u64 = 2_048u64
+priv const BSUM_ADDR_PAGE_KEYS: u64 = 512u64
+priv const BSUM_MINT_PAGE_KEYS: u64 = 512u64
+priv const BSUM_ROW_BLOCK_ROWS: u64 = 512u64
+priv const BSUM_HOT_ADDR_THRESHOLD: u64 = 512u64
+priv const BSUM_POST_BLOCK_TARGET_BYTES: u64 = 16_384u64
+
+priv const BSUM_ZSTD_LEVEL: i32 = 6i32
+priv const BSUM_DIR_ZSTD_LEVEL: i32 = 3i32
+
+priv const BSUM_MAX_ROWS: u64 = 200_000_000u64
+priv const BSUM_MAX_BLOOM_BYTES: u64 = 268_435_456u64
+priv const BSUM_MAX_DIR_BYTES: u64 = 67_108_864u64
+priv const BSUM_MAX_ERRS_BYTES: u64 = 33_554_432u64
+priv const BSUM_MAX_BLOCK_UNCOMPRESSED: u64 = 16_777_216u64
+priv const BSUM_BLOOM_RAM_CAP_BYTES: u64 = 536_870_912u64 // 512 MiB cap across all summary volumes
+
+priv const BSUM_B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+priv fn bsum_const_key(text: str) -> codec.Key {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0u64
+        for k in 0u64..58u64 {
+            if BSUM_B58_ALPHABET.byte(k) == c {
+                digit = k
+                break
+            }
+        }
+        for k in 0u64..32u64 {
+            let at = 31u64 - k
+            let sum = out[at].to_u64() * 58u64 + digit
+            out[at] = (sum & 0xffu64).to_u8()
+            digit = sum >> 8u64
+        }
+    }
+    codec.Key { bytes: out }
+}
+
+priv const SUMMARY_ATA_PROGRAM_ID: codec.Key =
+    bsum_const_key("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+
+// ============================================================================
+// 1. Public Data Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SummaryKind {
+    SolTransfer
+    TokenTransfer
+    Swap
+    TokenMint
+    TokenBurn
+    AccountOpen
+    AccountClose
+    Stake
+    Other
+}
+
+pub fn SummaryKind.to_u8(k: SummaryKind) -> u8 {
+    match k {
+        .SolTransfer => 0u8,
+        .TokenTransfer => 1u8,
+        .Swap => 2u8,
+        .TokenMint => 3u8,
+        .TokenBurn => 4u8,
+        .AccountOpen => 5u8,
+        .AccountClose => 6u8,
+        .Stake => 7u8,
+        .Other => 8u8,
+    }
+}
+
+pub fn SummaryKind.from_u8(v: u8) -> SummaryKind {
+    if v == 0u8 { return .SolTransfer }
+    if v == 1u8 { return .TokenTransfer }
+    if v == 2u8 { return .Swap }
+    if v == 3u8 { return .TokenMint }
+    if v == 4u8 { return .TokenBurn }
+    if v == 5u8 { return .AccountOpen }
+    if v == 6u8 { return .AccountClose }
+    if v == 7u8 { return .Stake }
+    .Other
+}
+
+/// Canonical kind name exposed in `GET /state/tx/<sig>` (`summary.kind`).
+pub fn SummaryKind.as_str(k: SummaryKind) -> str {
+    match k {
+        .SolTransfer => "sol_transfer",
+        .TokenTransfer => "token_transfer",
+        .Swap => "swap",
+        .TokenMint => "token_mint",
+        .TokenBurn => "token_burn",
+        .AccountOpen => "account_open",
+        .AccountClose => "account_close",
+        .Stake => "stake",
+        .Other => "other",
+    }
+}
+
+/// One persistent summary row for a non-vote transaction that outlives its full block volume.
+@derive(Eq)
+pub struct TxSummaryRow {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub place: u32
+    pub block_time: Option<i64>
+    pub payer: Option<codec.Key>
+    pub other: Option<codec.Key>
+    pub lamports: Option<u64>
+    pub mint: Option<codec.Key>
+    pub amount: Option<u64>
+    pub kind: SummaryKind
+    pub fee: Option<u64>
+    pub err_json: Option<str>
+    pub result_known: bool
+    pub balances_known: bool
+}
+
+/// Lightweight entry returned by newest-first summary address queries (`/state/signatures`).
+@derive(Eq)
+pub struct SummaryAddrEntry {
+    pub signature: codec.Signature
+    pub slot: u64
+    pub place: u32
+    pub block_time: Option<i64>
+    pub err_json: Option<str>
+    pub result_known: bool
+}
+
+pub fn clone_summary_row(r: TxSummaryRow) -> TxSummaryRow {
+    TxSummaryRow {
+        signature: r.signature,
+        slot: r.slot,
+        place: r.place,
+        block_time: r.block_time,
+        payer: r.payer,
+        other: r.other,
+        lamports: r.lamports,
+        mint: r.mint,
+        amount: r.amount,
+        kind: r.kind,
+        fee: r.fee,
+        err_json: clone_opt_str(r.err_json),
+        result_known: r.result_known,
+        balances_known: r.balances_known,
+    }
+}
+
+// ============================================================================
+// 2. Transaction Classification & Extraction (Rule 3: Unknown Stays Unknown)
+// ============================================================================
+
+priv fn is_summary_unpaid_err(err_json: str) -> bool {
+    let s = err_json.trim()
+    if s == "\"AccountNotFound\""
+        || s == "\"InsufficientFundsForFee\""
+        || s == "\"InvalidAccountForFee\""
+        || s == "\"AlreadyProcessed\""
+        || s == "\"BlockhashNotFound\""
+    {
+        return true
+    }
+    if (try codec.json_parse(std.bytes.of_str(s).view_of())) is .Ok(.Str(name)) {
+        return name == "AccountNotFound"
+            || name == "InsufficientFundsForFee"
+            || name == "InvalidAccountForFee"
+            || name == "AlreadyProcessed"
+            || name == "BlockhashNotFound"
+    }
+    false
+}
+
+priv fn summary_same_err_json(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(sa), .Some(sb)) => {
+            if sa.trim() == sb.trim() {
+                return true
+            }
+            let pa = try codec.json_parse(std.bytes.of_str(sa).view_of())
+            let pb = try codec.json_parse(std.bytes.of_str(sb).view_of())
+            match (pa, pb) {
+                (.Ok(va), .Ok(vb)) => va == vb,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ParsedTokenBal {
+    account_index: u64
+    mint: codec.Key
+    owner: Option<codec.Key>
+    amount: u64
+}
+
+priv fn parse_token_bal_list(raw_json: str) -> Vec<ParsedTokenBal> {
+    let t = raw_json.trim()
+    if t.is_empty() || t == "[]" {
+        return []
+    }
+    let .Ok(.Array(items)) = try codec.json_parse(std.bytes.of_str(t).view_of()) else {
+        return []
+    }
+    let out: Vec<ParsedTokenBal> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let .Some(aidx_v) = item.get_field_view("accountIndex") else { continue }
+        let .Some(account_index) = aidx_v.as_u64() else { continue }
+        let .Some(mint_v) = item.get_field_view("mint") else { continue }
+        let .Some(mint_s) = mint_v.as_str() else { continue }
+        let .Ok(mint) = try codec.key_from_base58(mint_s) else { continue }
+        let owner: Option<codec.Key> = match item.get_field_view("owner") {
+            .Some(ov) => match ov.as_str() {
+                .Some(os) => match try codec.key_from_base58(os) {
+                    .Ok(k) => .Some(k),
+                    .Err(_) => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let amount: u64 = match item.get_field_view("uiTokenAmount") {
+            .Some(uta) => match uta.get_field_view("amount") {
+                .Some(av) => match av.as_str() {
+                    .Some(as_s) => {
+                        let parsed_amt: Option<u64> = try { .Some(std.num.parse_u64(as_s.trim())?) } catch { _ => .None }
+                        match parsed_amt {
+                            .Some(n) => n,
+                            .None => continue,
+                        }
+                    },
+                    .None => match av.as_u64() {
+                        .Some(n) => n,
+                        .None => continue,
+                    },
+                },
+                .None => continue,
+            },
+            .None => continue,
+        }
+        out.push(ParsedTokenBal { account_index, mint, owner, amount })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv struct SignedU64 {
+    neg: bool
+    mag: u64
+}
+
+priv fn SignedU64.zero() -> SignedU64 {
+    SignedU64 { neg: false, mag: 0u64 }
+}
+
+priv fn SignedU64.pos(v: u64) -> SignedU64 {
+    SignedU64 { neg: false, mag: v }
+}
+
+priv fn SignedU64.diff(post: u64, pre: u64) -> SignedU64 {
+    if post >= pre {
+        SignedU64 { neg: false, mag: post - pre }
+    } else {
+        SignedU64 { neg: true, mag: pre - post }
+    }
+}
+
+priv fn SignedU64.is_pos(s: SignedU64) -> bool {
+    !s.neg && s.mag > 0u64
+}
+
+priv fn SignedU64.is_neg(s: SignedU64) -> bool {
+    s.neg && s.mag > 0u64
+}
+
+priv fn SignedU64.is_zero(s: SignedU64) -> bool {
+    s.mag == 0u64
+}
+
+priv fn SignedU64.add(a: SignedU64, b: SignedU64) -> SignedU64 {
+    if a.mag == 0u64 { return b }
+    if b.mag == 0u64 { return a }
+    if a.neg == b.neg {
+        SignedU64 { neg: a.neg, mag: a.mag.saturating_add(b.mag) }
+    } else if a.mag >= b.mag {
+        let m = a.mag - b.mag
+        SignedU64 { neg: if m == 0u64 { false } else { a.neg }, mag: m }
+    } else {
+        let m = b.mag - a.mag
+        SignedU64 { neg: if m == 0u64 { false } else { b.neg }, mag: m }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct OwnerMintDelta {
+    owner: codec.Key
+    mint: codec.Key
+    delta: SignedU64
+}
+
+@derive(Copy, Eq)
+priv struct MintSupplyDelta {
+    mint: codec.Key
+    delta: SignedU64
+}
+
+priv fn add_owner_mint_delta(mut xs: Vec<OwnerMintDelta>, owner: codec.Key, mint: codec.Key, d: SignedU64) {
+    for i in 0u64..xs.len() {
+        if xs[i].owner == owner && xs[i].mint == mint {
+            xs[i].delta = xs[i].delta.add(d)
+            return
+        }
+    }
+    xs.push(OwnerMintDelta { owner, mint, delta: d })
+}
+
+priv fn add_mint_supply_delta(mut xs: Vec<MintSupplyDelta>, mint: codec.Key, d: SignedU64) {
+    for i in 0u64..xs.len() {
+        if xs[i].mint == mint {
+            xs[i].delta = xs[i].delta.add(d)
+            return
+        }
+    }
+    xs.push(MintSupplyDelta { mint, delta: d })
+}
+
+/// Computes one compact `TxSummaryRow` from a transaction's raw wire bytes, optional resolved
+/// account key list (static + loaded writable + loaded readonly), verified execution result,
+/// and optional `TxEffect`.
+///
+/// Rule 3 (Unknown stays unknown):
+/// - If `result_state` is `.Unknown`: `result_known = false`, `err_json = .None`, `fee = .None`,
+///   `balances_known = false`, `other/lamports/mint/amount = .None`.
+/// - If verified matching balance effects are absent or empty: `balances_known = false`,
+///   `other/lamports/mint/amount = .None` (NEVER 0, NEVER guessed).
+pub fn summarize_tx(
+    slot: u64,
+    place: u32,
+    block_time: Option<i64>,
+    signature: codec.Signature,
+    raw_tx: [u8],
+    resolved_keys_opt: Option<[codec.Key]>,
+    result_state: TxResultState,
+    effect_opt: Option<TxEffect>,
+) -> TxSummaryRow {
+    let parsed_opt: Option<codec.ParsedTx> = match try codec.parse_transaction(raw_tx) {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
+    }
+    let all_keys: Vec<codec.Key> = match resolved_keys_opt {
+        .Some(ks) => ks.to_vec(),
+        .None => match parsed_opt {
+            .Some(p) => p.account_keys.view_of().to_vec(),
+            .None => [],
+        },
+    }
+    let payer: Option<codec.Key> = if !all_keys.is_empty() {
+        .Some(all_keys[0])
+    } else {
+        .None
+    }
+
+    // Scan wire instructions for intent hints (known facts directly from block wire bytes).
+    let has_stake: bool = false
+    let has_sol_transfer: bool = false
+    let has_tok_transfer: bool = false
+    let has_tok_mint: bool = false
+    let has_tok_burn: bool = false
+    let has_acct_open: bool = false
+    let has_acct_close: bool = false
+
+    if parsed_opt is .Some(p) {
+        for i in 0u64..p.instructions.len() {
+            let ix = p.instructions[i]
+            let pidx = ix.program_id_index.to_u64()
+            if pidx >= all_keys.len() {
+                continue
+            }
+            let prog = all_keys[pidx]
+            let d = ix.data.view_of()
+            if prog == codec.STAKE_PROGRAM_ID {
+                has_stake = true
+            } else if prog == codec.SYSTEM_PROGRAM_ID && d.len() >= 4u64 {
+                let tag = std.bytes.load_u32_le(d, 0u64)
+                if tag == 2u32 || tag == 5u32 || tag == 11u32 {
+                    has_sol_transfer = true
+                } else if tag == 0u32 || tag == 3u32 {
+                    has_acct_open = true
+                }
+            } else if prog == SUMMARY_ATA_PROGRAM_ID {
+                has_acct_open = true
+            } else if (prog == codec.SPL_TOKEN_PROGRAM_ID || prog == codec.TOKEN_2022_PROGRAM_ID) && !d.is_empty() {
+                let tag = d[0]
+                if tag == 3u8 || tag == 12u8 || tag == 26u8 {
+                    has_tok_transfer = true
+                } else if tag == 7u8 || tag == 14u8 {
+                    has_tok_mint = true
+                } else if tag == 8u8 || tag == 15u8 {
+                    has_tok_burn = true
+                } else if tag == 1u8 || tag == 16u8 || tag == 18u8 {
+                    has_acct_open = true
+                } else if tag == 9u8 {
+                    has_acct_close = true
+                }
+            }
+        }
+    }
+
+    let ix_hint_kind: SummaryKind = if has_stake {
+        .Stake
+    } else if has_tok_mint {
+        .TokenMint
+    } else if has_tok_burn {
+        .TokenBurn
+    } else if has_tok_transfer {
+        .TokenTransfer
+    } else if has_sol_transfer {
+        .SolTransfer
+    } else if has_acct_close {
+        .AccountClose
+    } else if has_acct_open {
+        .AccountOpen
+    } else {
+        .Other
+    }
+
+    let (result_known, err_json): (bool, Option<str>) = match result_state {
+        .Unknown => (false, .None),
+        .Ok => (true, .None),
+        .Err { err_json } => (true, .Some(err_json.clone())),
+    }
+
+    if !result_known {
+        return TxSummaryRow {
+            signature,
+            slot,
+            place,
+            block_time,
+            payer,
+            other: .None,
+            lamports: .None,
+            mint: .None,
+            amount: .None,
+            kind: ix_hint_kind,
+            fee: .None,
+            err_json: .None,
+            result_known: false,
+            balances_known: false,
+        }
+    }
+
+    let unpaid: bool = match err_json {
+        .Some(s) => is_summary_unpaid_err(s),
+        .None => false,
+    }
+
+    let use_effect: bool = match effect_opt {
+        .Some(eff) => eff.verified && summary_same_err_json(clone_opt_str(err_json), clone_opt_str(eff.err_json)),
+        .None => false,
+    }
+
+    let fee_val: u64 = if unpaid {
+        0u64
+    } else if use_effect && (effect_opt is .Some(eff)) {
+        eff.fee
+    } else if parsed_opt is .Some(p) {
+        let (tot, _) = codec.tx_compute_budget_fee(p)
+        tot
+    } else {
+        codec.SIGNATURE_FEE_LAMPORTS
+    }
+
+    // Check whether verified balance arrays exist.
+    let pre_b: [u64] = if use_effect && (effect_opt is .Some(eff)) { eff.pre_balances.view_of() } else { [] }
+    let post_b: [u64] = if use_effect && (effect_opt is .Some(eff)) { eff.post_balances.view_of() } else { [] }
+    let pre_tb: Vec<ParsedTokenBal> = if use_effect && (effect_opt is .Some(eff)) {
+        parse_token_bal_list(eff.pre_token_balances_json)
+    } else {
+        []
+    }
+    let post_tb: Vec<ParsedTokenBal> = if use_effect && (effect_opt is .Some(eff)) {
+        parse_token_bal_list(eff.post_token_balances_json)
+    } else {
+        []
+    }
+
+    let balances_known: bool = !pre_b.is_empty() || !post_b.is_empty() || !pre_tb.is_empty() || !post_tb.is_empty()
+    if !balances_known {
+        return TxSummaryRow {
+            signature,
+            slot,
+            place,
+            block_time,
+            payer,
+            other: .None,
+            lamports: .None,
+            mint: .None,
+            amount: .None,
+            kind: ix_hint_kind,
+            fee: .Some(fee_val),
+            err_json,
+            result_known: true,
+            balances_known: false,
+        }
+    }
+
+    // Failed transaction pays fee and changes nothing else (`docs/rpc.md` Section 2).
+    if err_json is .Some(_) {
+        return TxSummaryRow {
+            signature,
+            slot,
+            place,
+            block_time,
+            payer,
+            other: .None,
+            lamports: .None,
+            mint: .None,
+            amount: .None,
+            kind: ix_hint_kind,
+            fee: .Some(fee_val),
+            err_json,
+            result_known: true,
+            balances_known: true,
+        }
+    }
+
+    // Compute SOL balance deltas across all accounts.
+    let n_bal: u64 = std.num.min(pre_b.len(), post_b.len())
+    let best_sol_gain: u64 = 0u64
+    let best_sol_other: Option<codec.Key> = .None
+    let opened_lamports: u64 = 0u64
+    let opened_acct: Option<codec.Key> = .None
+    let closed_lamports: u64 = 0u64
+    let closed_acct: Option<codec.Key> = .None
+
+    for i in 0u64..n_bal {
+        let pre = pre_b[i]
+        let post = post_b[i]
+        let k_opt: Option<codec.Key> = if i < all_keys.len() { .Some(all_keys[i]) } else { .None }
+        let is_payer: bool = match (k_opt, payer) {
+            (.Some(k), .Some(pk)) => k == pk,
+            _ => i == 0u64,
+        }
+        if post > pre && !is_payer {
+            let gain = post - pre
+            if gain > best_sol_gain {
+                best_sol_gain = gain
+                best_sol_other = k_opt
+            }
+        }
+        if i > 0u64 && pre == 0u64 && post > 0u64 {
+            if post > opened_lamports {
+                opened_lamports = post
+                opened_acct = k_opt
+            }
+        }
+        if i > 0u64 && pre > 0u64 && post == 0u64 {
+            if pre > closed_lamports {
+                closed_lamports = pre
+                closed_acct = k_opt
+            }
+        }
+    }
+
+    let payer_sol_delta: SignedU64 = if n_bal > 0u64 {
+        SignedU64.diff(post_b[0], pre_b[0])
+    } else {
+        SignedU64.zero()
+    }
+
+    // Aggregate token balance deltas by (owner, mint) and net supply delta by mint.
+    let owner_deltas: Vec<OwnerMintDelta> = []
+    let supply_deltas: Vec<MintSupplyDelta> = []
+
+    // Collect every unique (account_index, mint) across pre_tb and post_tb.
+    let post_matched: Vec<bool> = Vec.filled(post_tb.len(), false)
+    for i in 0u64..pre_tb.len() {
+        let pre_e = pre_tb[i]
+        let post_amt: u64 = 0u64
+        let own_opt: Option<codec.Key> = pre_e.owner
+        for j in 0u64..post_tb.len() {
+            if !post_matched[j] && post_tb[j].account_index == pre_e.account_index && post_tb[j].mint == pre_e.mint {
+                post_amt = post_tb[j].amount
+                if own_opt is .None {
+                    own_opt = post_tb[j].owner
+                }
+                post_matched[j] = true
+                break
+            }
+        }
+        let d: SignedU64 = SignedU64.diff(post_amt, pre_e.amount)
+        if !d.is_zero() {
+            add_mint_supply_delta(mut supply_deltas, pre_e.mint, d)
+            let eff_own: Option<codec.Key> = match own_opt {
+                .Some(k) => .Some(k),
+                .None => if pre_e.account_index < all_keys.len() { .Some(all_keys[pre_e.account_index]) } else { .None },
+            }
+            if eff_own is .Some(own) {
+                add_owner_mint_delta(mut owner_deltas, own, pre_e.mint, d)
+            }
+        }
+    }
+    for j in 0u64..post_tb.len() {
+        if post_matched[j] { continue }
+        let post_e = post_tb[j]
+        if post_e.amount == 0u64 { continue }
+        let d: SignedU64 = SignedU64.pos(post_e.amount)
+        add_mint_supply_delta(mut supply_deltas, post_e.mint, d)
+        let eff_own: Option<codec.Key> = match post_e.owner {
+            .Some(k) => .Some(k),
+            .None => if post_e.account_index < all_keys.len() { .Some(all_keys[post_e.account_index]) } else { .None },
+        }
+        if eff_own is .Some(own) {
+            add_owner_mint_delta(mut owner_deltas, own, post_e.mint, d)
+        }
+    }
+
+    // Detect swap: any owner has a positive delta in one mint and a negative delta in another mint,
+    // OR payer spent/received significant SOL (>0.01 SOL ex fee) against an opposite non-WSOL token delta.
+    let is_swap: bool = false
+    for i in 0u64..owner_deltas.len() {
+        let di = owner_deltas[i]
+        if di.delta.is_zero() { continue }
+        for j in (i + 1u64)..owner_deltas.len() {
+            let dj = owner_deltas[j]
+            if dj.delta.is_zero() { continue }
+            if di.owner == dj.owner && di.mint != dj.mint {
+                if (di.delta.is_pos() && dj.delta.is_neg()) || (di.delta.is_neg() && dj.delta.is_pos()) {
+                    is_swap = true
+                    break
+                }
+            }
+        }
+        if is_swap { break }
+    }
+    if !is_swap && (payer is .Some(pk)) {
+        let payer_sol_ex_fee: SignedU64 = payer_sol_delta.add(SignedU64.pos(fee_val))
+        let p_pos_non_wsol: bool = false
+        let p_neg_non_wsol: bool = false
+        for i in 0u64..owner_deltas.len() {
+            if owner_deltas[i].owner == pk && owner_deltas[i].mint != codec.WRAPPED_SOL_MINT {
+                if owner_deltas[i].delta.is_pos() { p_pos_non_wsol = true }
+                if owner_deltas[i].delta.is_neg() { p_neg_non_wsol = true }
+            }
+        }
+        if (payer_sol_ex_fee.is_neg() && payer_sol_ex_fee.mag > 10_000_000u64 && p_pos_non_wsol)
+            || (payer_sol_ex_fee.is_pos() && payer_sol_ex_fee.mag > 10_000_000u64 && p_neg_non_wsol)
+        {
+            is_swap = true
+        }
+    }
+
+    // Pick dominant token gain (prefer non-WSOL payer gain for swaps, else non-payer recipient gain).
+    let best_tok_gain: u64 = 0u64
+    let best_tok_mint: Option<codec.Key> = .None
+    let best_tok_other: Option<codec.Key> = .None
+    for i in 0u64..owner_deltas.len() {
+        let od = owner_deltas[i]
+        if !od.delta.is_pos() { continue }
+        let g: u64 = od.delta.mag
+        let is_p: bool = match payer { .Some(pk) => od.owner == pk, .None => false }
+        if is_swap && is_p && od.mint != codec.WRAPPED_SOL_MINT {
+            let cur_is_wsol: bool = match best_tok_mint { .Some(m) => m == codec.WRAPPED_SOL_MINT, .None => true }
+            if g > best_tok_gain || cur_is_wsol {
+                best_tok_gain = g
+                best_tok_mint = .Some(od.mint)
+                best_tok_other = .Some(od.owner)
+            }
+        } else if !is_swap && !is_p {
+            if g > best_tok_gain {
+                best_tok_gain = g
+                best_tok_mint = .Some(od.mint)
+                best_tok_other = .Some(od.owner)
+            }
+        }
+    }
+    if best_tok_gain == 0u64 {
+        for i in 0u64..owner_deltas.len() {
+            let od = owner_deltas[i]
+            if !od.delta.is_pos() { continue }
+            let g: u64 = od.delta.mag
+            if g > best_tok_gain {
+                best_tok_gain = g
+                best_tok_mint = .Some(od.mint)
+                best_tok_other = .Some(od.owner)
+            }
+        }
+    }
+
+    // Check net mint / burn on non-WSOL mints.
+    let minted_mint: Option<codec.Key> = .None
+    let minted_amt: u64 = 0u64
+    let burned_mint: Option<codec.Key> = .None
+    let burned_amt: u64 = 0u64
+    for i in 0u64..supply_deltas.len() {
+        let sd = supply_deltas[i]
+        if sd.mint == codec.WRAPPED_SOL_MINT { continue }
+        if sd.delta.is_pos() {
+            let a: u64 = sd.delta.mag
+            if a > minted_amt {
+                minted_amt = a
+                minted_mint = .Some(sd.mint)
+            }
+        } else if sd.delta.is_neg() {
+            let a: u64 = sd.delta.mag
+            if a > burned_amt {
+                burned_amt = a
+                burned_mint = .Some(sd.mint)
+            }
+        }
+    }
+
+    let mint_out: Option<codec.Key> = .None
+    let amount_out: Option<u64> = .None
+    let lamports_out: Option<u64> = if best_sol_gain > 0u64 { .Some(best_sol_gain) } else { .None }
+    let other_out: Option<codec.Key> = best_sol_other
+    let kind_out: SummaryKind = .Other
+
+    if has_stake {
+        kind_out = .Stake
+    } else if is_swap {
+        kind_out = .Swap
+        if best_tok_mint is .Some(bm) {
+            mint_out = .Some(bm)
+            amount_out = .Some(best_tok_gain)
+            let bt_is_non_payer: bool = match (best_tok_other, payer) {
+                (.Some(o), .Some(pk)) => o != pk,
+                (.Some(_), .None) => true,
+                _ => false,
+            }
+            if bt_is_non_payer {
+                other_out = best_tok_other
+            } else if best_sol_other is .Some(_) {
+                other_out = best_sol_other
+            } else {
+                // Pick the counterparty owner with the largest opposite/non-payer token move.
+                let cp_best: u64 = 0u64
+                for i in 0u64..owner_deltas.len() {
+                    let od = owner_deltas[i]
+                    let is_p: bool = match payer { .Some(pk) => od.owner == pk, .None => false }
+                    if !is_p && !od.delta.is_zero() {
+                        let mag: u64 = od.delta.mag
+                        if mag > cp_best {
+                            cp_best = mag
+                            other_out = .Some(od.owner)
+                        }
+                    }
+                }
+            }
+        }
+    } else if (minted_mint is .Some(mm)) && (has_tok_mint || !has_tok_transfer) {
+        kind_out = .TokenMint
+        mint_out = .Some(mm)
+        amount_out = .Some(minted_amt)
+        let bt_is_non_payer: bool = match (best_tok_other, payer) {
+            (.Some(o), .Some(pk)) => o != pk,
+            (.Some(_), .None) => true,
+            _ => false,
+        }
+        if bt_is_non_payer {
+            other_out = best_tok_other
+        }
+    } else if (burned_mint is .Some(bm)) && (has_tok_burn || !has_tok_transfer) {
+        kind_out = .TokenBurn
+        mint_out = .Some(bm)
+        amount_out = .Some(burned_amt)
+    } else if best_tok_mint is .Some(tm) {
+        kind_out = .TokenTransfer
+        mint_out = .Some(tm)
+        amount_out = .Some(best_tok_gain)
+        let bt_is_non_payer: bool = match (best_tok_other, payer) {
+            (.Some(o), .Some(pk)) => o != pk,
+            (.Some(_), .None) => true,
+            _ => false,
+        }
+        if bt_is_non_payer {
+            other_out = best_tok_other
+        }
+    } else if has_acct_close || ((closed_acct is .Some(_)) && best_sol_gain == 0u64) {
+        kind_out = .AccountClose
+        if other_out is .None {
+            other_out = closed_acct
+        }
+        if (lamports_out is .None) && closed_lamports > 0u64 {
+            lamports_out = .Some(closed_lamports)
+        }
+    } else if has_acct_open && !has_sol_transfer {
+        kind_out = .AccountOpen
+        if opened_acct is .Some(_) {
+            other_out = opened_acct
+            lamports_out = .Some(opened_lamports)
+        }
+    } else if has_sol_transfer || best_sol_gain > 0u64 {
+        kind_out = .SolTransfer
+    } else {
+        kind_out = .Other
+    }
+
+    TxSummaryRow {
+        signature,
+        slot,
+        place,
+        block_time,
+        payer,
+        other: other_out,
+        lamports: lamports_out,
+        mint: mint_out,
+        amount: amount_out,
+        kind: kind_out,
+        fee: .Some(fee_val),
+        err_json,
+        result_known: true,
+        balances_known: true,
+    }
+}
+
+// ============================================================================
+// 3. Varint & ZigZag Helpers
+// ============================================================================
+
+priv fn push_varint_u64(mut out: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    while true {
+        let b: u8 = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v != 0u64 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+priv fn read_varint_u64(mut r: std.bytes.Reader) -> u64 fails { HistoryError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    while true {
+        let .Some(b) = r.u8() else {
+            fail HistoryError.Corrupt { msg: "bsum varint truncated" }
+        }
+        if shift >= 64u64 || (shift == 63u64 && (b & 0x7fu8) > 1u8) {
+            fail HistoryError.Corrupt { msg: "bsum varint overflow" }
+        }
+        acc = acc | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return acc
+        }
+        shift = shift + 7u64
+    }
+    0u64
+}
+
+priv fn zigzag_encode_i64(v: i64) -> u64 {
+    let u: u64 = v.cast_unsigned()
+    let sign_mask: u64 = if v < 0i64 { std.u64.MAX } else { 0u64 }
+    (u << 1u64) ^ sign_mask
+}
+
+priv fn zigzag_decode_i64(u: u64) -> i64 {
+    let half: u64 = u >> 1u64
+    let neg_mask: u64 = if (u & 1u64) != 0u64 { std.u64.MAX } else { 0u64 }
+    (half ^ neg_mask).cast_signed()
+}
+
+priv fn push_row_id(mut out: std.bytes.Bytes, row_id: u32, width: u8) {
+    out.push_byte((row_id & 0xffu32).to_u8())
+    out.push_byte(((row_id >> 8u32) & 0xffu32).to_u8())
+    if width >= 3u8 {
+        out.push_byte(((row_id >> 16u32) & 0xffu32).to_u8())
+    }
+    if width >= 4u8 {
+        out.push_byte(((row_id >> 24u32) & 0xffu32).to_u8())
+    }
+}
+
+priv fn read_row_id(mut r: std.bytes.Reader, width: u8) -> u32 fails { HistoryError } {
+    let .Some(b0) = r.u8() else { fail HistoryError.Corrupt { msg: "bsum row_id b0" } }
+    let .Some(b1) = r.u8() else { fail HistoryError.Corrupt { msg: "bsum row_id b1" } }
+    let v: u32 = b0.to_u32() | (b1.to_u32() << 8u32)
+    if width >= 3u8 {
+        let .Some(b2) = r.u8() else { fail HistoryError.Corrupt { msg: "bsum row_id b2" } }
+        v = v | (b2.to_u32() << 16u32)
+    }
+    if width >= 4u8 {
+        let .Some(b3) = r.u8() else { fail HistoryError.Corrupt { msg: "bsum row_id b3" } }
+        v = v | (b3.to_u32() << 24u32)
+    }
+    v
+}
+
+// ============================================================================
+// 4. In-RAM Summary Volume Directory Types & SummaryStore
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SummarySigPageDir {
+    pub first_prefix4: u32
+    pub offset: u64
+    pub stored_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct SummaryRowBlockDir {
+    pub first_slot: u64
+    pub last_slot: u64
+    pub offset: u64
+    pub stored_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct SummaryPostBlockDir {
+    pub first_addr_id: u32
+    pub offset: u64
+    pub stored_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct SummaryHotChunkDir {
+    pub max_row_id: u32
+    pub min_row_id: u32
+    pub offset: u64
+    pub stored_len: u32
+}
+
+pub struct SummaryHotAddrDir {
+    pub addr_id: u32
+    pub chunks: Vec<SummaryHotChunkDir>
+}
+
+/// Compact in-RAM directory for one `vol_<from>.bsum` file (1-2 disk reads per lookup).
+pub struct SummaryVolumeMeta {
+    pub vol_from: u64
+    pub file_path: str
+    pub file_len: u64
+    pub row_count: u64
+    pub min_slot: u64
+    pub max_slot: u64
+    pub addr_count: u64
+    pub mint_count: u64
+    pub err_count: u64
+    pub row_id_width: u8
+    pub sigs_offset: u64
+    pub sig_idx_offset: u64
+    pub bloom_offset: u64
+    pub bloom_len: u64
+    pub addrs_offset: u64
+    pub mints_offset: u64
+    pub errs_offset: u64
+    pub errs_len: u64
+    pub rows_offset: u64
+    pub postings_offset: u64
+    pub bloom: Vec<u8>
+    pub addr_bloom: Vec<u8>
+    pub errors: Vec<str>
+    pub sig_pages: Vec<SummarySigPageDir>
+    pub addr_page_prefixes: Vec<u64>
+    pub row_blocks: Vec<SummaryRowBlockDir>
+    pub post_blocks: Vec<SummaryPostBlockDir>
+    pub hot_addrs: Vec<SummaryHotAddrDir>
+}
+
+pub fn clone_summary_vol_meta(m: SummaryVolumeMeta) -> SummaryVolumeMeta {
+    let errs: Vec<str> = Vec.with_capacity(m.errors.len())
+    for i in 0u64..m.errors.len() {
+        errs.push(m.errors[i].clone())
+    }
+    let hots: Vec<SummaryHotAddrDir> = Vec.with_capacity(m.hot_addrs.len())
+    for i in 0u64..m.hot_addrs.len() {
+        hots.push(SummaryHotAddrDir {
+            addr_id: m.hot_addrs[i].addr_id,
+            chunks: m.hot_addrs[i].chunks.clone(),
+        })
+    }
+    SummaryVolumeMeta {
+        vol_from: m.vol_from,
+        file_path: m.file_path.clone(),
+        file_len: m.file_len,
+        row_count: m.row_count,
+        min_slot: m.min_slot,
+        max_slot: m.max_slot,
+        addr_count: m.addr_count,
+        mint_count: m.mint_count,
+        err_count: m.err_count,
+        row_id_width: m.row_id_width,
+        sigs_offset: m.sigs_offset,
+        sig_idx_offset: m.sig_idx_offset,
+        bloom_offset: m.bloom_offset,
+        bloom_len: m.bloom_len,
+        addrs_offset: m.addrs_offset,
+        mints_offset: m.mints_offset,
+        errs_offset: m.errs_offset,
+        errs_len: m.errs_len,
+        rows_offset: m.rows_offset,
+        postings_offset: m.postings_offset,
+        bloom: m.bloom.clone(),
+        addr_bloom: m.addr_bloom.clone(),
+        errors: move errs,
+        sig_pages: m.sig_pages.clone(),
+        addr_page_prefixes: m.addr_page_prefixes.clone(),
+        row_blocks: m.row_blocks.clone(),
+        post_blocks: m.post_blocks.clone(),
+        hot_addrs: move hots,
+    }
+}
+
+pub struct SummaryStore {
+    pub dir: str
+    pub max_bytes: u64
+    pub volumes: Vec<SummaryVolumeMeta>
+    pub total_bytes: u64
+    pub total_bloom_ram_bytes: u64
+}
+
+pub fn SummaryStore.empty(hist_dir: str) -> SummaryStore {
+    SummaryStore {
+        dir: std.path.join(hist_dir, SUMMARY_DIR_NAME),
+        max_bytes: DEFAULT_SUMMARY_MOST_GB.saturating_mul(GIB_BYTES),
+        volumes: [],
+        total_bytes: 0u64,
+        total_bloom_ram_bytes: 0u64,
+    }
+}
+
+pub fn summary_vol_file_name(vol_from: u64) -> str {
+    "vol_${vol_from}.bsum"
+}
+
+pub fn summary_vol_file_path(hist_dir: str, vol_from: u64) -> str {
+    std.path.join(std.path.join(hist_dir, SUMMARY_DIR_NAME), summary_vol_file_name(vol_from))
+}
+
+// ============================================================================
+// 5. `BSUM` v1 Writer (Atomic, Durable, Hostile-Safe, <= 100 bytes/tx)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SigPrefixPair {
+    pfx4: u32
+    row_id: u32
+}
+
+priv fn cmp_sig_prefix_pair(a: SigPrefixPair, b: SigPrefixPair) -> std.Ordering {
+    if a.pfx4 < b.pfx4 { return std.Ordering.Less }
+    if a.pfx4 > b.pfx4 { return std.Ordering.Greater }
+    if a.row_id < b.row_id { return std.Ordering.Less }
+    if a.row_id > b.row_id { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn cmp_row_chrono(a: TxSummaryRow, b: TxSummaryRow) -> std.Ordering {
+    if a.slot < b.slot { return std.Ordering.Less }
+    if a.slot > b.slot { return std.Ordering.Greater }
+    if a.place < b.place { return std.Ordering.Less }
+    if a.place > b.place { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+priv fn bsearch_key_sorted(keys: [codec.Key], target: codec.Key) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let ord = cmp_addr_key(keys[mid], target)
+        if ord is std.Ordering.Equal {
+            return .Some(mid.to_u32())
+        }
+        if ord is std.Ordering.Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn intern_err_str(
+    mut errs: Vec<str>,
+    mut err_buckets: std.Map<u32, Vec<u32>>,
+    s: str,
+) -> u32 {
+    let h: u32 = hash.crc32c(std.bytes.of_str(s).view_of())
+    if err_buckets.get_view(h) is .Some(idxs) {
+        for i in 0u64..idxs.len() {
+            let id = idxs[i]
+            if errs[id.to_u64()] == s {
+                return id
+            }
+        }
+    }
+    let new_id: u32 = errs.len().to_u32()
+    errs.push(s.clone())
+    err_buckets.push_entry(h, new_id)
+    new_id
+}
+
+priv fn compress_zstd_or_err(raw: [u8], level: i32, what: str) -> Vec<u8> fails { HistoryError } {
+    try {
+        pack.zstd_compress(raw, level)?
+    } catch {
+        _ => fail HistoryError.Io { msg: "bsum zstd compress failed (${what})" },
+    }
+}
+
+priv fn decompress_zstd_or_err(comp: [u8], max_out: u64, what: str) -> Vec<u8> fails { HistoryError } {
+    try {
+        pack.zstd_decompress(comp, max_out)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "bsum zstd decompress failed (${what})" },
+    }
+}
+
+priv fn encode_hot_chunk(rids: [u32]) -> Vec<u8> fails { HistoryError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rids.len() * 3u64 + 8u64)
+    push_varint_u64(mut raw, rids.len())
+    if !rids.is_empty() {
+        push_varint_u64(mut raw, rids[0].to_u64())
+        let prev = rids[0]
+        for i in 1u64..rids.len() {
+            let cur = rids[i]
+            let d: u64 = if prev > cur { (prev - cur - 1u32).to_u64() } else { 0u64 }
+            push_varint_u64(mut raw, d)
+            prev = cur
+        }
+    }
+    let comp = compress_zstd_or_err(raw.view_of(), BSUM_ZSTD_LEVEL, "hot_chunk")?
+    let crc = hash.crc32c(comp.view_of())
+    comp.push((crc & 0xffu32).to_u8())
+    comp.push(((crc >> 8u32) & 0xffu32).to_u8())
+    comp.push(((crc >> 16u32) & 0xffu32).to_u8())
+    comp.push(((crc >> 24u32) & 0xffu32).to_u8())
+    comp
+}
+
+/// Encodes `rows` (for volume `vol_from`) into a complete `BSUM` v1 file byte buffer.
+/// Rows are sorted into canonical chronological order (`slot ASC, place ASC`) before encoding.
+pub fn encode_summary_volume(vol_from: u64, move rows_in: Vec<TxSummaryRow>) -> Vec<u8> fails { HistoryError } {
+    let rows: Vec<TxSummaryRow> = move rows_in
+    if rows.len() > BSUM_MAX_ROWS {
+        fail HistoryError.Corrupt { msg: "bsum row count exceeds limit" }
+    }
+    rows.sort_by(cmp_row_chrono)
+    let n: u64 = rows.len()
+    let min_slot: u64 = if n > 0u64 { rows[0].slot } else { vol_from }
+    let max_slot: u64 = if n > 0u64 { rows[n - 1u64].slot } else { vol_from }
+    let row_id_width: u8 = if n <= 65_535u64 {
+        2u8
+    } else if n <= 16_777_215u64 {
+        3u8
+    } else {
+        4u8
+    }
+
+    // Build deduplicated sorted address table (payers + others), mint table, and error table.
+    let addr_seen: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+    let mint_seen: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+    let addrs: Vec<codec.Key> = []
+    let mints: Vec<codec.Key> = []
+    let errs: Vec<str> = []
+    let err_buckets: std.Map<u32, Vec<u32>> = std.Map.new<u32, Vec<u32>>()
+    let row_err_ids: Vec<u32> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        if rows[i].payer is .Some(pk) {
+            if !addr_seen.contains(pk) {
+                addr_seen.insert(pk, true)
+                addrs.push(pk)
+            }
+        }
+        if rows[i].other is .Some(ok) {
+            if !addr_seen.contains(ok) {
+                addr_seen.insert(ok, true)
+                addrs.push(ok)
+            }
+        }
+        if rows[i].mint is .Some(mk) {
+            if !mint_seen.contains(mk) {
+                mint_seen.insert(mk, true)
+                mints.push(mk)
+            }
+        }
+        match rows[i].err_json {
+            .Some(es) => {
+                let eid = intern_err_str(mut errs, mut err_buckets, es)
+                row_err_ids.push(eid)
+            },
+            .None => row_err_ids.push(0u32),
+        }
+    }
+    addrs.sort_by(cmp_addr_key)
+    mints.sort_by(cmp_addr_key)
+
+    let addr_map: std.Map<codec.Key, u32> = std.Map.with_capacity<codec.Key, u32>(addrs.len())
+    for i in 0u64..addrs.len() {
+        addr_map.insert(addrs[i], i.to_u32())
+    }
+    let mint_map: std.Map<codec.Key, u32> = std.Map.with_capacity<codec.Key, u32>(mints.len())
+    for i in 0u64..mints.len() {
+        mint_map.insert(mints[i], i.to_u32())
+    }
+
+    let est_cap: u64 = n.saturating_mul(92u64).saturating_add(4096u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_cap)
+
+    // Header (24 bytes)
+    out.push_bytes(BSUM_MAGIC[0..4])
+    out.push_u32_le(BSUM_VERSION)
+    out.push_u64_le(vol_from)
+    out.push_u64_le(n)
+
+    // Section 1: Signatures (256-sig CRC32C-verified pages)
+    let sigs_offset: u64 = out.len()
+    let si: u64 = 0u64
+    while si < n {
+        let end: u64 = std.num.min(si + BSUM_SIG_PAGE_ROWS, n)
+        let page_crc: u32 = 0u32
+        let j: u64 = si
+        while j < end {
+            let sb: [u8; 64] = rows[j].signature.bytes
+            out.push_bytes(sb[0..64])
+            page_crc = hash.crc32c_update(page_crc, sb[0..64])
+            j += 1u64
+        }
+        out.push_u32_le(page_crc)
+        si = end
+    }
+
+    // Section 2: Sorted Paged Signature Prefix Index
+    let sig_idx_offset: u64 = out.len()
+    let sig_pairs: Vec<SigPrefixPair> = Vec.with_capacity(n)
+    let bloom_bytes_len: u64 = bsgi_bloom_size_bytes(n)
+    let bloom: Vec<u8> = Vec.filled(bloom_bytes_len, 0u8)
+    for i in 0u64..n {
+        let sig = rows[i].signature
+        bsgi_bloom_insert(mut bloom, sig_prefix8(sig))
+        let pfx4: u32 = std.bytes.load_u32_be(sig.bytes, 0u64)
+        sig_pairs.push(SigPrefixPair { pfx4, row_id: i.to_u32() })
+    }
+    sig_pairs.sort_by(cmp_sig_prefix_pair)
+
+    let sig_pages: Vec<SummarySigPageDir> = []
+    let sp: u64 = 0u64
+    while sp < n {
+        let end: u64 = std.num.min(sp + BSUM_SIG_IDX_PAGE_ROWS, n)
+        let cnt: u64 = end - sp
+        let first_pfx: u32 = sig_pairs[sp].pfx4
+        let page_off: u64 = out.len()
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 6u64 + 8u64)
+        pbuf.push_u16_le(cnt.to_u16())
+        let prev_pfx: u32 = first_pfx
+        let j: u64 = sp
+        while j < end {
+            let cur = sig_pairs[j]
+            push_varint_u64(mut pbuf, (cur.pfx4 - prev_pfx).to_u64())
+            prev_pfx = cur.pfx4
+            push_row_id(mut pbuf, cur.row_id, row_id_width)
+            j += 1u64
+        }
+        let pcrc: u32 = hash.crc32c(pbuf.view_of())
+        pbuf.push_u32_le(pcrc)
+        let pvec: Vec<u8> = std.bytes.Bytes.into_vec(move pbuf)
+        let plen: u32 = pvec.len().to_u32()
+        out.push_bytes(pvec.view_of())
+        sig_pages.push(SummarySigPageDir {
+            first_prefix4: first_pfx,
+            offset: page_off,
+            stored_len: plen,
+        })
+        sp = end
+    }
+
+    // Section 3: Signature Bloom Filter
+    let bloom_offset: u64 = out.len()
+    let bloom_len: u64 = bloom.len()
+    let bloom_crc: u32 = hash.crc32c(bloom.view_of())
+    if bloom_len > 0u64 {
+        out.push_bytes(bloom.view_of())
+    }
+
+    // Section 4: Sorted Address Table (512-key CRC32C-verified pages) + Address Bloom Filter
+    let addrs_offset: u64 = out.len()
+    let addr_count: u64 = addrs.len()
+    let addr_bloom_len: u64 = bsgi_bloom_size_bytes(addr_count)
+    let addr_bloom: Vec<u8> = Vec.filled(addr_bloom_len, 0u8)
+    let addr_page_prefixes: Vec<u64> = []
+    let ai: u64 = 0u64
+    while ai < addr_count {
+        let end: u64 = std.num.min(ai + BSUM_ADDR_PAGE_KEYS, addr_count)
+        addr_page_prefixes.push(addr_prefix8_be(addrs[ai]))
+        let pcrc: u32 = 0u32
+        let j: u64 = ai
+        while j < end {
+            let kb: [u8; 32] = addrs[j].bytes
+            bsgi_bloom_insert(mut addr_bloom, addr_prefix8_be(addrs[j]))
+            out.push_bytes(kb[0..32])
+            pcrc = hash.crc32c_update(pcrc, kb[0..32])
+            j += 1u64
+        }
+        out.push_u32_le(pcrc)
+        ai = end
+    }
+
+    // Section 5: Mint Table (512-key CRC32C-verified pages)
+    let mints_offset: u64 = out.len()
+    let mint_count: u64 = mints.len()
+    let mi: u64 = 0u64
+    while mi < mint_count {
+        let end: u64 = std.num.min(mi + BSUM_MINT_PAGE_KEYS, mint_count)
+        let pcrc: u32 = 0u32
+        let j: u64 = mi
+        while j < end {
+            let kb: [u8; 32] = mints[j].bytes
+            out.push_bytes(kb[0..32])
+            pcrc = hash.crc32c_update(pcrc, kb[0..32])
+            j += 1u64
+        }
+        out.push_u32_le(pcrc)
+        mi = end
+    }
+
+    // Section 6: Error String Table (zstd-compressed + crc32c)
+    let errs_offset: u64 = out.len()
+    let err_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(errs.len() * 48u64 + 8u64)
+    err_raw.push_u32_le(errs.len().to_u32())
+    for i in 0u64..errs.len() {
+        let eb: [u8] = errs[i]
+        push_varint_u64(mut err_raw, eb.len())
+        if !eb.is_empty() {
+            err_raw.push_bytes(eb)
+        }
+    }
+    let errs_comp: Vec<u8> = compress_zstd_or_err(err_raw.view_of(), BSUM_ZSTD_LEVEL, "errors")?
+    let errs_crc: u32 = hash.crc32c(errs_comp.view_of())
+    out.push_bytes(errs_comp.view_of())
+    out.push_u32_le(errs_crc)
+    let errs_len: u64 = errs_comp.len() + 4u64
+
+    // Section 7: Compressed Columnar Row Blocks (512 rows/block)
+    let rows_offset: u64 = out.len()
+    let row_blocks: Vec<SummaryRowBlockDir> = []
+    let rb: u64 = 0u64
+    while rb < n {
+        let end: u64 = std.num.min(rb + BSUM_ROW_BLOCK_ROWS, n)
+        let cnt: u64 = end - rb
+        let first_slot: u64 = rows[rb].slot
+        let last_slot: u64 = rows[end - 1u64].slot
+        let base_bt: i64 = rows[rb].block_time ?? 0i64
+
+        let c_flags: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt)
+        let c_kf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt)
+        let c_slot: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt)
+        let c_place: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_bt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let c_payer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_other: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_lamp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_mint: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt)
+        let c_amt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_fee: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 2u64)
+        let c_err: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt)
+
+        let prev_slot: u64 = first_slot
+        let prev_place: u32 = 0u32
+        let prev_bt: i64 = base_bt
+
+        let j: u64 = rb
+        while j < end {
+            let idx_in_blk: u64 = j - rb
+            let r = rows[j]
+            let sd: u64 = r.slot - prev_slot
+            prev_slot = r.slot
+            let pd: u64 = if idx_in_blk == 0u64 || sd > 0u64 {
+                prev_place = r.place
+                r.place.to_u64()
+            } else {
+                let d = if r.place > prev_place { (r.place - prev_place - 1u32).to_u64() } else { 0u64 }
+                prev_place = r.place
+                d
+            }
+            push_varint_u64(mut c_slot, sd)
+            push_varint_u64(mut c_place, pd)
+
+            let f1: u8 = (if r.result_known { 1u8 } else { 0u8 })
+                | (if r.balances_known { 2u8 } else { 0u8 })
+                | (if r.block_time is .Some(_) { 4u8 } else { 0u8 })
+                | (if r.payer is .Some(_) { 8u8 } else { 0u8 })
+                | (if r.other is .Some(_) { 16u8 } else { 0u8 })
+                | (if r.lamports is .Some(_) { 32u8 } else { 0u8 })
+                | (if r.mint is .Some(_) { 64u8 } else { 0u8 })
+                | (if r.err_json is .Some(_) { 128u8 } else { 0u8 })
+            c_flags.push_byte(f1)
+
+            let fee_mode: u8 = match r.fee {
+                .None => 0u8,
+                .Some(fv) => if fv == 0u64 { 1u8 } else if fv == 5_000u64 { 2u8 } else { 3u8 },
+            }
+            let same_bt: bool = match r.block_time {
+                .Some(btv) => btv == prev_bt,
+                .None => true,
+            }
+            let has_amt_no_mint: bool = (r.mint is .None) && (r.amount is .Some(_))
+            let kf: u8 = (r.kind.to_u8() & 0x0fu8)
+                | ((fee_mode & 0x03u8) << 4u8)
+                | (if same_bt { 64u8 } else { 0u8 })
+                | (if has_amt_no_mint { 128u8 } else { 0u8 })
+            c_kf.push_byte(kf)
+
+            if r.block_time is .Some(btv) {
+                if idx_in_blk == 0u64 || (sd > 0u64 && !same_bt) {
+                    push_varint_u64(mut c_bt, zigzag_encode_i64(btv - prev_bt))
+                    prev_bt = btv
+                }
+            }
+            if r.payer is .Some(pk) {
+                let pid = addr_map.get_cloned(pk) ?? 0u32
+                push_varint_u64(mut c_payer, pid.to_u64())
+            }
+            if r.other is .Some(ok) {
+                let oid = addr_map.get_cloned(ok) ?? 0u32
+                push_varint_u64(mut c_other, oid.to_u64())
+            }
+            if r.lamports is .Some(lv) {
+                push_varint_u64(mut c_lamp, lv)
+            }
+            if r.mint is .Some(mk) {
+                let mid = mint_map.get_cloned(mk) ?? 0u32
+                push_varint_u64(mut c_mint, mid.to_u64())
+                push_varint_u64(mut c_amt, r.amount ?? 0u64)
+            } else if r.amount is .Some(av) {
+                push_varint_u64(mut c_amt, av)
+            }
+            if fee_mode == 3u8 {
+                if r.fee is .Some(fv) {
+                    push_varint_u64(mut c_fee, fv)
+                }
+            }
+            if r.err_json is .Some(_) {
+                push_varint_u64(mut c_err, row_err_ids[j].to_u64())
+            }
+            j += 1u64
+        }
+
+        let raw_blk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cnt * 12u64 + 64u64)
+        raw_blk.push_u64_le(first_slot)
+        raw_blk.push_u64_le(base_bt.cast_unsigned())
+        raw_blk.push_u16_le(cnt.to_u16())
+        let cols: [std.bytes.Bytes; 12] = [
+            move c_flags, move c_kf, move c_slot, move c_place, move c_bt,
+            move c_payer, move c_other, move c_lamp, move c_mint, move c_amt, move c_fee, move c_err,
+        ]
+        for ci in 0u64..12u64 {
+            let cv = cols[ci].view_of()
+            push_varint_u64(mut raw_blk, cv.len())
+            if !cv.is_empty() {
+                raw_blk.push_bytes(cv)
+            }
+        }
+        let comp_blk: Vec<u8> = compress_zstd_or_err(raw_blk.view_of(), BSUM_ZSTD_LEVEL, "row_block")?
+        let bcrc: u32 = hash.crc32c(comp_blk.view_of())
+        let blk_off: u64 = out.len()
+        out.push_bytes(comp_blk.view_of())
+        out.push_u32_le(bcrc)
+        row_blocks.push(SummaryRowBlockDir {
+            first_slot,
+            last_slot,
+            offset: blk_off,
+            stored_len: (comp_blk.len() + 4u64).to_u32(),
+        })
+        rb = end
+    }
+
+    // Section 8: Compressed Address Postings (newest-first row_ids per addr_id)
+    let postings_offset: u64 = out.len()
+    let postings: Vec<Vec<u32>> = Vec.with_capacity(addr_count)
+    for _ in 0u64..addr_count {
+        postings.push([])
+    }
+    for i in 0u64..n {
+        let rid: u32 = i.to_u32()
+        let p_id_opt: Option<u32> = match rows[i].payer {
+            .Some(pk) => addr_map.get_cloned(pk),
+            .None => .None,
+        }
+        let o_id_opt: Option<u32> = match rows[i].other {
+            .Some(ok) => addr_map.get_cloned(ok),
+            .None => .None,
+        }
+        if p_id_opt is .Some(pid) {
+            postings[pid.to_u64()].push(rid)
+        }
+        if o_id_opt is .Some(oid) {
+            let same: bool = match p_id_opt { .Some(pid) => pid == oid, .None => false }
+            if !same {
+                postings[oid.to_u64()].push(rid)
+            }
+        }
+    }
+
+    // Write hot-address chunks first (> 512 rows) so their index is ready for normal blocks.
+    let hot_addrs: Vec<SummaryHotAddrDir> = []
+    let hot_id_for_addr: std.Map<u32, u32> = std.Map.new<u32, u32>()
+    for aid in 0u64..addr_count {
+        if postings[aid].len() > BSUM_HOT_ADDR_THRESHOLD {
+            postings[aid].reverse() // newest-first!
+            let rids = postings[aid].view_of()
+            let chunks: Vec<SummaryHotChunkDir> = []
+            let ci: u64 = 0u64
+            while ci < rids.len() {
+                let cend = std.num.min(ci + BSUM_HOT_ADDR_THRESHOLD, rids.len())
+                let slice = rids[ci..cend]
+                let max_rid = slice[0]
+                let min_rid = slice[slice.len() - 1u64]
+                let chunk_bytes = encode_hot_chunk(slice)?
+                let coff = out.len()
+                out.push_bytes(chunk_bytes.view_of())
+                chunks.push(SummaryHotChunkDir {
+                    max_row_id: max_rid,
+                    min_row_id: min_rid,
+                    offset: coff,
+                    stored_len: chunk_bytes.len().to_u32(),
+                })
+                ci = cend
+            }
+            let hidx = hot_addrs.len().to_u32()
+            hot_id_for_addr.insert(aid.to_u32(), hidx)
+            hot_addrs.push(SummaryHotAddrDir {
+                addr_id: aid.to_u32(),
+                chunks: move chunks,
+            })
+        }
+    }
+
+    // Pack normal-address posting blocks (indexed sequentially by addr_id).
+    let post_blocks: Vec<SummaryPostBlockDir> = []
+    let cur_pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BSUM_POST_BLOCK_TARGET_BYTES + 2048u64)
+    let cur_first_aid: u32 = 0u32
+    let cur_count_in_blk: u32 = 0u32
+    for aid in 0u64..addr_count {
+        if cur_count_in_blk == 0u32 {
+            cur_first_aid = aid.to_u32()
+            cur_pbuf.push_u32_le(cur_first_aid)
+            cur_pbuf.push_u32_le(0u32) // placeholder for count_in_blk
+        }
+        cur_count_in_blk += 1u32
+        match hot_id_for_addr.get_cloned(aid.to_u32()) {
+            .Some(hidx) => {
+                // Odd tag = hot address index
+                push_varint_u64(mut cur_pbuf, hidx.to_u64() * 2u64 + 1u64)
+            },
+            .None => {
+                postings[aid].reverse() // newest-first!
+                let rids = postings[aid].view_of()
+                // Even tag = inline row count
+                push_varint_u64(mut cur_pbuf, rids.len() * 2u64)
+                if !rids.is_empty() {
+                    push_varint_u64(mut cur_pbuf, rids[0].to_u64())
+                    let prev = rids[0]
+                    for ri in 1u64..rids.len() {
+                        let cur = rids[ri]
+                        let d: u64 = if prev > cur { (prev - cur - 1u32).to_u64() } else { 0u64 }
+                        push_varint_u64(mut cur_pbuf, d)
+                        prev = cur
+                    }
+                }
+            },
+        }
+        let is_last = aid + 1u64 == addr_count
+        if cur_pbuf.len() >= BSUM_POST_BLOCK_TARGET_BYTES || is_last {
+            let pvec = std.bytes.Bytes.into_vec(move cur_pbuf)
+            // Patch count_in_blk at bytes [4..8]
+            pvec[4] = (cur_count_in_blk & 0xffu32).to_u8()
+            pvec[5] = ((cur_count_in_blk >> 8u32) & 0xffu32).to_u8()
+            pvec[6] = ((cur_count_in_blk >> 16u32) & 0xffu32).to_u8()
+            pvec[7] = ((cur_count_in_blk >> 24u32) & 0xffu32).to_u8()
+            let comp = compress_zstd_or_err(pvec.view_of(), BSUM_ZSTD_LEVEL, "post_block")?
+            let pcrc = hash.crc32c(comp.view_of())
+            let poff = out.len()
+            out.push_bytes(comp.view_of())
+            out.push_u32_le(pcrc)
+            post_blocks.push(SummaryPostBlockDir {
+                first_addr_id: cur_first_aid,
+                offset: poff,
+                stored_len: (comp.len() + 4u64).to_u32(),
+            })
+            cur_pbuf = std.bytes.Bytes.with_capacity(BSUM_POST_BLOCK_TARGET_BYTES + 2048u64)
+            cur_count_in_blk = 0u32
+        }
+    }
+
+    // Section 9: Compressed Metadata & Directories Block
+    let dir_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    dir_raw.push_u64_le(min_slot)
+    dir_raw.push_u64_le(max_slot)
+    dir_raw.push_u64_le(addr_count)
+    dir_raw.push_u64_le(mint_count)
+    dir_raw.push_u64_le(errs.len())
+    dir_raw.push_byte(row_id_width)
+    dir_raw.push_u32_le(bloom_crc)
+
+    dir_raw.push_u32_le(addr_bloom.len().to_u32())
+    if !addr_bloom.is_empty() {
+        dir_raw.push_bytes(addr_bloom.view_of())
+    }
+
+    dir_raw.push_u32_le(sig_pages.len().to_u32())
+    for i in 0u64..sig_pages.len() {
+        dir_raw.push_u32_le(sig_pages[i].first_prefix4)
+        dir_raw.push_u64_le(sig_pages[i].offset)
+        dir_raw.push_u32_le(sig_pages[i].stored_len)
+    }
+
+    dir_raw.push_u32_le(addr_page_prefixes.len().to_u32())
+    for i in 0u64..addr_page_prefixes.len() {
+        dir_raw.push_u64_le(addr_page_prefixes[i])
+    }
+
+    dir_raw.push_u32_le(row_blocks.len().to_u32())
+    for i in 0u64..row_blocks.len() {
+        dir_raw.push_u64_le(row_blocks[i].first_slot)
+        dir_raw.push_u64_le(row_blocks[i].last_slot)
+        dir_raw.push_u64_le(row_blocks[i].offset)
+        dir_raw.push_u32_le(row_blocks[i].stored_len)
+    }
+
+    dir_raw.push_u32_le(post_blocks.len().to_u32())
+    for i in 0u64..post_blocks.len() {
+        dir_raw.push_u32_le(post_blocks[i].first_addr_id)
+        dir_raw.push_u64_le(post_blocks[i].offset)
+        dir_raw.push_u32_le(post_blocks[i].stored_len)
+    }
+
+    dir_raw.push_u32_le(hot_addrs.len().to_u32())
+    for i in 0u64..hot_addrs.len() {
+        dir_raw.push_u32_le(hot_addrs[i].addr_id)
+        dir_raw.push_u32_le(hot_addrs[i].chunks.len().to_u32())
+        for j in 0u64..hot_addrs[i].chunks.len() {
+            let ch = hot_addrs[i].chunks[j]
+            dir_raw.push_u32_le(ch.max_row_id)
+            dir_raw.push_u32_le(ch.min_row_id)
+            dir_raw.push_u64_le(ch.offset)
+            dir_raw.push_u32_le(ch.stored_len)
+        }
+    }
+
+    let dir_comp: Vec<u8> = compress_zstd_or_err(dir_raw.view_of(), BSUM_DIR_ZSTD_LEVEL, "dir")?
+    let dir_offset: u64 = out.len()
+    let dir_len: u64 = dir_comp.len()
+    out.push_bytes(dir_comp.view_of())
+
+    // Section 10: Fixed 104-byte Footer
+    let foot: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BSUM_FOOTER_LEN)
+    foot.push_u64_le(sigs_offset)
+    foot.push_u64_le(sig_idx_offset)
+    foot.push_u64_le(bloom_offset)
+    foot.push_u64_le(bloom_len)
+    foot.push_u64_le(addrs_offset)
+    foot.push_u64_le(mints_offset)
+    foot.push_u64_le(errs_offset)
+    foot.push_u64_le(errs_len)
+    foot.push_u64_le(rows_offset)
+    foot.push_u64_le(postings_offset)
+    foot.push_u64_le(dir_offset)
+    foot.push_u64_le(dir_len)
+
+    // Compute footer_crc32c over Header(24) || Dir(dir_len) || Footer[0..96]
+    let hdr_view = out.view_of()[0u64..BSUM_HEADER_LEN]
+    let fcrc: u32 = hash.crc32c_update(0u32, hdr_view)
+    fcrc = hash.crc32c_update(fcrc, dir_comp.view_of())
+    fcrc = hash.crc32c_update(fcrc, foot.view_of())
+    foot.push_u32_le(fcrc)
+    foot.push_bytes(BSUM_MAGIC[0..4])
+    out.push_bytes(foot.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Atomically writes and fsyncs `<hist_dir>/summaries/vol_<vol_from>.bsum`, then opens & verifies it.
+pub fn write_summary_volume_atomic(
+    hist_dir: str,
+    vol_from: u64,
+    move rows: Vec<TxSummaryRow>,
+    load_bloom: bool,
+) -> SummaryVolumeMeta needs { std.sys.Fs } fails { HistoryError } {
+    let sum_dir = std.path.join(hist_dir, SUMMARY_DIR_NAME)
+    try {
+        std.sys.Fs.make_dir_all(sum_dir)?
+    } catch {
+        e => fail io_err_to_history("write_summary_volume mkdir", e),
+    }
+    let data = encode_summary_volume(vol_from, move rows)?
+    let target = summary_vol_file_path(hist_dir, vol_from)
+    try {
+        safe.write_atomic_durable(target, data.view_of())?
+    } catch {
+        e => fail safe_err_to_history("write_summary_volume atomic", e),
+    }
+    open_summary_volume(target, vol_from, load_bloom)?
+}
+
+// ============================================================================
+// 6. `BSUM` v1 Opener & Strict Hostile-Bytes Validator
+// ============================================================================
+
+priv fn decode_errors_section(raw: [u8]) -> Vec<str> fails { HistoryError } {
+    if raw.len() < 4u64 {
+        fail HistoryError.Corrupt { msg: "bsum errs section truncated" }
+    }
+    let payload_len = raw.len() - 4u64
+    let expected_crc = std.bytes.load_u32_le(raw, payload_len)
+    if hash.crc32c(raw[0u64..payload_len]) != expected_crc {
+        fail HistoryError.Corrupt { msg: "bsum errs crc32c mismatch" }
+    }
+    let dec = decompress_zstd_or_err(raw[0u64..payload_len], BSUM_MAX_ERRS_BYTES, "errors")?
+    let r = std.bytes.Reader.new(dec.view_of())
+    let .Some(ecount_u32) = r.u32_le() else {
+        fail HistoryError.Corrupt { msg: "bsum errs count" }
+    }
+    let ecount = ecount_u32.to_u64()
+    if ecount > r.remaining() {
+        fail HistoryError.Corrupt { msg: "bsum errs count exceeds bytes" }
+    }
+    let out: Vec<str> = Vec.with_capacity(ecount)
+    for _ in 0u64..ecount {
+        let slen = read_varint_u64(mut r)?
+        if slen > r.remaining() {
+            fail HistoryError.Corrupt { msg: "bsum err string truncated" }
+        }
+        let .Some(bs) = r.take(slen) else {
+            fail HistoryError.Corrupt { msg: "bsum err string take" }
+        }
+        let s = try {
+            std.text.from_utf8_slice(bs)?
+        } catch {
+            _ => fail HistoryError.Corrupt { msg: "bsum err string invalid utf8" },
+        }
+        out.push(move s)
+    }
+    if r.remaining() != 0u64 {
+        fail HistoryError.Corrupt { msg: "bsum errs trailing bytes" }
+    }
+    out
+}
+
+/// Opens and strictly verifies one `.bsum` file (Header, Footer CRC, Directory, Error Table,
+/// and optional Signature Bloom CRC). Rejects any truncated, corrupted, or hostile file.
+pub fn open_summary_volume(
+    path: str,
+    expected_vol_from: u64,
+    load_bloom: bool,
+) -> SummaryVolumeMeta needs { std.sys.Fs } fails { HistoryError } {
+    let fd: std.os.Fd = open_ro_fd(path, "open_summary_volume open")?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err_to_history("open_summary_volume stat", e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail HistoryError.Corrupt { msg: "bsum not a regular file" }
+    }
+    let file_len: u64 = st.len
+    if file_len < BSUM_HEADER_LEN + BSUM_FOOTER_LEN {
+        fail HistoryError.Corrupt { msg: "bsum file too small" }
+    }
+
+    let hdr = read_fd_slice_at(fd, 0u64, BSUM_HEADER_LEN, "bsum header")?
+    let hv = hdr.view_of()
+    if !magic4_eq(hv, 0u64, BSUM_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsum bad header magic" }
+    }
+    let ver = std.bytes.load_u32_le(hv, 4u64)
+    if ver != BSUM_VERSION {
+        fail HistoryError.Corrupt { msg: "bsum unsupported version" }
+    }
+    let vol_from = std.bytes.load_u64_le(hv, 8u64)
+    if vol_from != expected_vol_from {
+        fail HistoryError.Corrupt { msg: "bsum vol_from mismatch" }
+    }
+    let row_count = std.bytes.load_u64_le(hv, 16u64)
+    if row_count > BSUM_MAX_ROWS {
+        fail HistoryError.Corrupt { msg: "bsum row_count out of bounds" }
+    }
+
+    let foot = read_fd_slice_at(fd, file_len - BSUM_FOOTER_LEN, BSUM_FOOTER_LEN, "bsum footer")?
+    let fv = foot.view_of()
+    if !magic4_eq(fv, 100u64, BSUM_MAGIC) {
+        fail HistoryError.Corrupt { msg: "bsum bad footer magic" }
+    }
+    let sigs_offset = std.bytes.load_u64_le(fv, 0u64)
+    let sig_idx_offset = std.bytes.load_u64_le(fv, 8u64)
+    let bloom_offset = std.bytes.load_u64_le(fv, 16u64)
+    let bloom_len = std.bytes.load_u64_le(fv, 24u64)
+    let addrs_offset = std.bytes.load_u64_le(fv, 32u64)
+    let mints_offset = std.bytes.load_u64_le(fv, 40u64)
+    let errs_offset = std.bytes.load_u64_le(fv, 48u64)
+    let errs_len = std.bytes.load_u64_le(fv, 56u64)
+    let rows_offset = std.bytes.load_u64_le(fv, 64u64)
+    let postings_offset = std.bytes.load_u64_le(fv, 72u64)
+    let dir_offset = std.bytes.load_u64_le(fv, 80u64)
+    let dir_len = std.bytes.load_u64_le(fv, 88u64)
+    let stored_fcrc = std.bytes.load_u32_le(fv, 96u64)
+
+    let data_end = file_len - BSUM_FOOTER_LEN
+    if sigs_offset != BSUM_HEADER_LEN
+        || sig_idx_offset < sigs_offset
+        || bloom_offset < sig_idx_offset
+        || bloom_len > BSUM_MAX_BLOOM_BYTES
+        || bloom_offset.saturating_add(bloom_len) > addrs_offset
+        || addrs_offset > mints_offset
+        || mints_offset > errs_offset
+        || errs_len > BSUM_MAX_ERRS_BYTES
+        || errs_offset.saturating_add(errs_len) > rows_offset
+        || rows_offset > postings_offset
+        || postings_offset > dir_offset
+        || dir_len == 0u64
+        || dir_len > BSUM_MAX_DIR_BYTES
+        || dir_offset.saturating_add(dir_len) != data_end
+    {
+        fail HistoryError.Corrupt { msg: "bsum section offsets invalid" }
+    }
+
+    let dir_comp = read_fd_slice_at(fd, dir_offset, dir_len, "bsum dir")?
+    let calc_fcrc: u32 = hash.crc32c_update(0u32, hv)
+    calc_fcrc = hash.crc32c_update(calc_fcrc, dir_comp.view_of())
+    calc_fcrc = hash.crc32c_update(calc_fcrc, fv[0u64..96u64])
+    if calc_fcrc != stored_fcrc {
+        fail HistoryError.Corrupt { msg: "bsum footer crc32c mismatch" }
+    }
+
+    let dir_raw = decompress_zstd_or_err(dir_comp.view_of(), BSUM_MAX_DIR_BYTES, "dir")?
+    let r = std.bytes.Reader.new(dir_raw.view_of())
+    if r.remaining() < 49u64 {
+        fail HistoryError.Corrupt { msg: "bsum dir header truncated" }
+    }
+    let .Some(min_slot) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum min_slot" } }
+    let .Some(max_slot) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum max_slot" } }
+    let .Some(addr_count) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum addr_count" } }
+    let .Some(mint_count) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum mint_count" } }
+    let .Some(err_count) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum err_count" } }
+    let .Some(row_id_width) = r.u8() else { fail HistoryError.Corrupt { msg: "bsum row_id_width" } }
+    let .Some(expected_bloom_crc) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum bloom_crc" } }
+    if row_id_width < 2u8 || row_id_width > 4u8 {
+        fail HistoryError.Corrupt { msg: "bsum invalid row_id_width" }
+    }
+
+    // Validate exact sigs/addrs/mints section sizes against counts.
+    let expected_sig_pages = if row_count == 0u64 { 0u64 } else { (row_count + BSUM_SIG_PAGE_ROWS - 1u64) / BSUM_SIG_PAGE_ROWS }
+    let expected_sigs_bytes = row_count.saturating_mul(64u64).saturating_add(expected_sig_pages.saturating_mul(4u64))
+    if sigs_offset.saturating_add(expected_sigs_bytes) != sig_idx_offset {
+        fail HistoryError.Corrupt { msg: "bsum sigs section size mismatch" }
+    }
+    let expected_addr_pages = if addr_count == 0u64 { 0u64 } else { (addr_count + BSUM_ADDR_PAGE_KEYS - 1u64) / BSUM_ADDR_PAGE_KEYS }
+    let expected_addrs_bytes = addr_count.saturating_mul(32u64).saturating_add(expected_addr_pages.saturating_mul(4u64))
+    if addrs_offset.saturating_add(expected_addrs_bytes) != mints_offset {
+        fail HistoryError.Corrupt { msg: "bsum addrs section size mismatch" }
+    }
+    let expected_mint_pages = if mint_count == 0u64 { 0u64 } else { (mint_count + BSUM_MINT_PAGE_KEYS - 1u64) / BSUM_MINT_PAGE_KEYS }
+    let expected_mints_bytes = mint_count.saturating_mul(32u64).saturating_add(expected_mint_pages.saturating_mul(4u64))
+    if mints_offset.saturating_add(expected_mints_bytes) != errs_offset {
+        fail HistoryError.Corrupt { msg: "bsum mints section size mismatch" }
+    }
+
+    // Address bloom
+    let .Some(ab_len_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum ab_len" } }
+    let ab_len = ab_len_u32.to_u64()
+    if ab_len > r.remaining() { fail HistoryError.Corrupt { msg: "bsum addr_bloom truncated" } }
+    let addr_bloom: Vec<u8> = if ab_len > 0u64 {
+        let .Some(ab_sl) = r.take(ab_len) else { fail HistoryError.Corrupt { msg: "bsum addr_bloom take" } }
+        std.slice.to_vec(ab_sl)
+    } else {
+        []
+    }
+
+    // Sig index page directory
+    let .Some(sp_cnt_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum sp_cnt" } }
+    let sp_cnt = sp_cnt_u32.to_u64()
+    if sp_cnt.saturating_mul(16u64) > r.remaining() { fail HistoryError.Corrupt { msg: "bsum sig_pages truncated" } }
+    let sig_pages: Vec<SummarySigPageDir> = Vec.with_capacity(sp_cnt)
+    for _ in 0u64..sp_cnt {
+        let .Some(fp) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum sp fp" } }
+        let .Some(off) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum sp off" } }
+        let .Some(slen) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum sp len" } }
+        if off < sig_idx_offset || off.saturating_add(slen.to_u64()) > bloom_offset {
+            fail HistoryError.Corrupt { msg: "bsum sig_page out of bounds" }
+        }
+        sig_pages.push(SummarySigPageDir { first_prefix4: fp, offset: off, stored_len: slen })
+    }
+
+    // Addr page prefixes
+    let .Some(ap_cnt_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum ap_cnt" } }
+    let ap_cnt = ap_cnt_u32.to_u64()
+    if ap_cnt != expected_addr_pages || ap_cnt.saturating_mul(8u64) > r.remaining() {
+        fail HistoryError.Corrupt { msg: "bsum addr_page_prefixes invalid" }
+    }
+    let addr_page_prefixes: Vec<u64> = Vec.with_capacity(ap_cnt)
+    for _ in 0u64..ap_cnt {
+        let .Some(p8) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum ap p8" } }
+        addr_page_prefixes.push(p8)
+    }
+
+    // Row blocks directory
+    let .Some(rb_cnt_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum rb_cnt" } }
+    let rb_cnt = rb_cnt_u32.to_u64()
+    if rb_cnt.saturating_mul(28u64) > r.remaining() { fail HistoryError.Corrupt { msg: "bsum row_blocks truncated" } }
+    let row_blocks: Vec<SummaryRowBlockDir> = Vec.with_capacity(rb_cnt)
+    for _ in 0u64..rb_cnt {
+        let .Some(fs) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum rb fs" } }
+        let .Some(ls) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum rb ls" } }
+        let .Some(off) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum rb off" } }
+        let .Some(slen) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum rb len" } }
+        if off < rows_offset || off.saturating_add(slen.to_u64()) > postings_offset {
+            fail HistoryError.Corrupt { msg: "bsum row_block out of bounds" }
+        }
+        row_blocks.push(SummaryRowBlockDir { first_slot: fs, last_slot: ls, offset: off, stored_len: slen })
+    }
+
+    // Postings blocks directory
+    let .Some(pb_cnt_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum pb_cnt" } }
+    let pb_cnt = pb_cnt_u32.to_u64()
+    if pb_cnt.saturating_mul(16u64) > r.remaining() { fail HistoryError.Corrupt { msg: "bsum post_blocks truncated" } }
+    let post_blocks: Vec<SummaryPostBlockDir> = Vec.with_capacity(pb_cnt)
+    for _ in 0u64..pb_cnt {
+        let .Some(fa) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum pb fa" } }
+        let .Some(off) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum pb off" } }
+        let .Some(slen) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum pb len" } }
+        if off < postings_offset || off.saturating_add(slen.to_u64()) > dir_offset {
+            fail HistoryError.Corrupt { msg: "bsum post_block out of bounds" }
+        }
+        post_blocks.push(SummaryPostBlockDir { first_addr_id: fa, offset: off, stored_len: slen })
+    }
+
+    // Hot addresses chunk directory
+    let .Some(ha_cnt_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum ha_cnt" } }
+    let ha_cnt = ha_cnt_u32.to_u64()
+    if ha_cnt.saturating_mul(8u64) > r.remaining() { fail HistoryError.Corrupt { msg: "bsum hot_addrs truncated" } }
+    let hot_addrs: Vec<SummaryHotAddrDir> = Vec.with_capacity(ha_cnt)
+    for _ in 0u64..ha_cnt {
+        let .Some(aid) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum ha aid" } }
+        let .Some(cc_u32) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum ha cc" } }
+        let cc = cc_u32.to_u64()
+        if cc.saturating_mul(20u64) > r.remaining() { fail HistoryError.Corrupt { msg: "bsum hot_chunks truncated" } }
+        let chunks: Vec<SummaryHotChunkDir> = Vec.with_capacity(cc)
+        for _ in 0u64..cc {
+            let .Some(max_r) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum hc max" } }
+            let .Some(min_r) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum hc min" } }
+            let .Some(off) = r.u64_le() else { fail HistoryError.Corrupt { msg: "bsum hc off" } }
+            let .Some(slen) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum hc len" } }
+            if off < postings_offset || off.saturating_add(slen.to_u64()) > dir_offset {
+                fail HistoryError.Corrupt { msg: "bsum hot_chunk out of bounds" }
+            }
+            chunks.push(SummaryHotChunkDir { max_row_id: max_r, min_row_id: min_r, offset: off, stored_len: slen })
+        }
+        hot_addrs.push(SummaryHotAddrDir { addr_id: aid, chunks: move chunks })
+    }
+    if r.remaining() != 0u64 {
+        fail HistoryError.Corrupt { msg: "bsum dir trailing bytes" }
+    }
+
+    // Load and verify errors section.
+    let errs_raw = read_fd_slice_at(fd, errs_offset, errs_len, "bsum errs")?
+    let errors = decode_errors_section(errs_raw.view_of())?
+    if errors.len() != err_count {
+        fail HistoryError.Corrupt { msg: "bsum err_count mismatch" }
+    }
+
+    // Optionally load signature bloom filter (verifying bloom_crc32c!).
+    let bloom: Vec<u8> = if load_bloom && bloom_len > 0u64 {
+        let bl = read_fd_slice_at(fd, bloom_offset, bloom_len, "bsum bloom")?
+        if hash.crc32c(bl.view_of()) != expected_bloom_crc {
+            fail HistoryError.Corrupt { msg: "bsum bloom crc32c mismatch" }
+        }
+        move bl
+    } else {
+        []
+    }
+
+    SummaryVolumeMeta {
+        vol_from,
+        file_path: path.clone(),
+        file_len,
+        row_count,
+        min_slot,
+        max_slot,
+        addr_count,
+        mint_count,
+        err_count,
+        row_id_width,
+        sigs_offset,
+        sig_idx_offset,
+        bloom_offset,
+        bloom_len,
+        addrs_offset,
+        mints_offset,
+        errs_offset,
+        errs_len,
+        rows_offset,
+        postings_offset,
+        bloom: move bloom,
+        addr_bloom: move addr_bloom,
+        errors: move errors,
+        sig_pages: move sig_pages,
+        addr_page_prefixes: move addr_page_prefixes,
+        row_blocks: move row_blocks,
+        post_blocks: move post_blocks,
+        hot_addrs: move hot_addrs,
+    }
+}
+
+// ============================================================================
+// 7. Page Readers & Fast 1-2 Disk Read Lookups (100% Off-Lock Safe!)
+// ============================================================================
+
+priv fn read_verified_sig_page(
+    fd: std.os.Fd,
+    meta: SummaryVolumeMeta,
+    page_idx: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    let start_row = page_idx * BSUM_SIG_PAGE_ROWS
+    if start_row >= meta.row_count {
+        fail HistoryError.Corrupt { msg: "bsum sig page out of range" }
+    }
+    let cnt = std.num.min(BSUM_SIG_PAGE_ROWS, meta.row_count - start_row)
+    let page_off = meta.sigs_offset + page_idx * (BSUM_SIG_PAGE_ROWS * 64u64 + 4u64)
+    let payload_len = cnt * 64u64
+    let raw = read_fd_slice_at(fd, page_off, payload_len + 4u64, "bsum sig page")?
+    let rv = raw.view_of()
+    let stored_crc = std.bytes.load_u32_le(rv, payload_len)
+    if hash.crc32c(rv[0u64..payload_len]) != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsum sig page crc32c mismatch" }
+    }
+    raw
+}
+
+priv fn sig_from_verified_page(page_raw: [u8], idx_in_page: u64) -> codec.Signature fails { HistoryError } {
+    try {
+        codec.Signature.from_slice(page_raw, idx_in_page * 64u64)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "bsum sig slice decode" },
+    }
+}
+
+priv fn read_verified_key_page(
+    fd: std.os.Fd,
+    base_offset: u64,
+    total_keys: u64,
+    keys_per_page: u64,
+    page_idx: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    let start_key = page_idx * keys_per_page
+    if start_key >= total_keys {
+        fail HistoryError.Corrupt { msg: "bsum key page out of range" }
+    }
+    let cnt = std.num.min(keys_per_page, total_keys - start_key)
+    let page_off = base_offset + page_idx * (keys_per_page * 32u64 + 4u64)
+    let payload_len = cnt * 32u64
+    let raw = read_fd_slice_at(fd, page_off, payload_len + 4u64, "bsum key page")?
+    let rv = raw.view_of()
+    let stored_crc = std.bytes.load_u32_le(rv, payload_len)
+    if hash.crc32c(rv[0u64..payload_len]) != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsum key page crc32c mismatch" }
+    }
+    raw
+}
+
+priv fn read_addr_by_id(fd: std.os.Fd, meta: SummaryVolumeMeta, addr_id: u32) -> codec.Key needs { std.sys.Fs } fails { HistoryError } {
+    let aid = addr_id.to_u64()
+    let page_idx = aid / BSUM_ADDR_PAGE_KEYS
+    let idx_in_page = aid % BSUM_ADDR_PAGE_KEYS
+    let page = read_verified_key_page(fd, meta.addrs_offset, meta.addr_count, BSUM_ADDR_PAGE_KEYS, page_idx)?
+    try {
+        codec.Key.from_slice(page.view_of(), idx_in_page * 32u64)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "bsum addr key decode" },
+    }
+}
+
+priv fn read_mint_by_id(fd: std.os.Fd, meta: SummaryVolumeMeta, mint_id: u32) -> codec.Key needs { std.sys.Fs } fails { HistoryError } {
+    let mid = mint_id.to_u64()
+    let page_idx = mid / BSUM_MINT_PAGE_KEYS
+    let idx_in_page = mid % BSUM_MINT_PAGE_KEYS
+    let page = read_verified_key_page(fd, meta.mints_offset, meta.mint_count, BSUM_MINT_PAGE_KEYS, page_idx)?
+    try {
+        codec.Key.from_slice(page.view_of(), idx_in_page * 32u64)?
+    } catch {
+        _ => fail HistoryError.Corrupt { msg: "bsum mint key decode" },
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DecodedRowCompact {
+    slot: u64
+    place: u32
+    block_time: Option<i64>
+    payer_id: Option<u32>
+    other_id: Option<u32>
+    lamports: Option<u64>
+    mint_id: Option<u32>
+    amount: Option<u64>
+    kind: SummaryKind
+    fee: Option<u64>
+    err_id: Option<u32>
+    result_known: bool
+    balances_known: bool
+}
+
+priv fn read_and_decode_row_block(
+    fd: std.os.Fd,
+    blk: SummaryRowBlockDir,
+) -> Vec<DecodedRowCompact> needs { std.sys.Fs } fails { HistoryError } {
+    if blk.stored_len < 4u32 {
+        fail HistoryError.Corrupt { msg: "bsum row block too small" }
+    }
+    let raw = read_fd_slice_at(fd, blk.offset, blk.stored_len.to_u64(), "bsum row block")?
+    let rv = raw.view_of()
+    let payload_len = rv.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(rv, payload_len)
+    if hash.crc32c(rv[0u64..payload_len]) != stored_crc {
+        fail HistoryError.Corrupt { msg: "bsum row block crc32c mismatch" }
+    }
+    let dec = decompress_zstd_or_err(rv[0u64..payload_len], BSUM_MAX_BLOCK_UNCOMPRESSED, "row_block")?
+    let dr = std.bytes.Reader.new(dec.view_of())
+    if dr.remaining() < 18u64 {
+        fail HistoryError.Corrupt { msg: "bsum row block header truncated" }
+    }
+    let .Some(first_slot) = dr.u64_le() else { fail HistoryError.Corrupt { msg: "bsum rb first_slot" } }
+    let .Some(base_bt_u) = dr.u64_le() else { fail HistoryError.Corrupt { msg: "bsum rb base_bt" } }
+    let .Some(cnt_u16) = dr.u16_le() else { fail HistoryError.Corrupt { msg: "bsum rb cnt" } }
+    let cnt: u64 = cnt_u16.to_u64()
+    if cnt > BSUM_ROW_BLOCK_ROWS {
+        fail HistoryError.Corrupt { msg: "bsum rb cnt exceeds max" }
+    }
+
+    let col_slices: Vec<Vec<u8>> = Vec.with_capacity(12u64)
+    for _ in 0u64..12u64 {
+        let clen = read_varint_u64(mut dr)?
+        if clen > dr.remaining() {
+            fail HistoryError.Corrupt { msg: "bsum rb column truncated" }
+        }
+        let .Some(sl) = dr.take(clen) else { fail HistoryError.Corrupt { msg: "bsum rb column take" } }
+        col_slices.push(std.slice.to_vec(sl))
+    }
+
+    let r_flags = std.bytes.Reader.new(col_slices[0].view_of())
+    let r_kf = std.bytes.Reader.new(col_slices[1].view_of())
+    let r_slot = std.bytes.Reader.new(col_slices[2].view_of())
+    let r_place = std.bytes.Reader.new(col_slices[3].view_of())
+    let r_bt = std.bytes.Reader.new(col_slices[4].view_of())
+    let r_payer = std.bytes.Reader.new(col_slices[5].view_of())
+    let r_other = std.bytes.Reader.new(col_slices[6].view_of())
+    let r_lamp = std.bytes.Reader.new(col_slices[7].view_of())
+    let r_mint = std.bytes.Reader.new(col_slices[8].view_of())
+    let r_amt = std.bytes.Reader.new(col_slices[9].view_of())
+    let r_fee = std.bytes.Reader.new(col_slices[10].view_of())
+    let r_err = std.bytes.Reader.new(col_slices[11].view_of())
+
+    let out: Vec<DecodedRowCompact> = Vec.with_capacity(cnt)
+    let cur_slot: u64 = first_slot
+    let cur_place: u32 = 0u32
+    let cur_bt: i64 = base_bt_u.cast_signed()
+
+    for i in 0u64..cnt {
+        let sd = read_varint_u64(mut r_slot)?
+        cur_slot = cur_slot.saturating_add(sd)
+        let pd = read_varint_u64(mut r_place)?
+        if i == 0u64 || sd > 0u64 {
+            cur_place = pd.to_u32()
+        } else {
+            cur_place = cur_place.saturating_add(1u32).saturating_add(pd.to_u32())
+        }
+        let .Some(f1) = r_flags.u8() else { fail HistoryError.Corrupt { msg: "bsum rb flags" } }
+        let .Some(kf) = r_kf.u8() else { fail HistoryError.Corrupt { msg: "bsum rb kf" } }
+
+        let result_known = (f1 & 1u8) != 0u8
+        let balances_known = (f1 & 2u8) != 0u8
+        let has_bt = (f1 & 4u8) != 0u8
+        let has_payer = (f1 & 8u8) != 0u8
+        let has_other = (f1 & 16u8) != 0u8
+        let has_lamp = (f1 & 32u8) != 0u8
+        let has_mint = (f1 & 64u8) != 0u8
+        let has_err = (f1 & 128u8) != 0u8
+
+        let kind = SummaryKind.from_u8(kf & 0x0fu8)
+        let fee_mode = (kf >> 4u8) & 0x03u8
+        let same_bt = (kf & 64u8) != 0u8
+        let has_amt_no_mint = (kf & 128u8) != 0u8
+
+        let block_time: Option<i64> = if has_bt {
+            if i == 0u64 || (sd > 0u64 && !same_bt) {
+                let d_zz = read_varint_u64(mut r_bt)?
+                cur_bt = cur_bt + zigzag_decode_i64(d_zz)
+            }
+            .Some(cur_bt)
+        } else {
+            .None
+        }
+
+        let payer_id: Option<u32> = if has_payer { .Some(read_varint_u64(mut r_payer)?.to_u32()) } else { .None }
+        let other_id: Option<u32> = if has_other { .Some(read_varint_u64(mut r_other)?.to_u32()) } else { .None }
+        let lamports: Option<u64> = if has_lamp { .Some(read_varint_u64(mut r_lamp)?) } else { .None }
+        let (mint_id, amount): (Option<u32>, Option<u64>) = if has_mint {
+            let mid = read_varint_u64(mut r_mint)?.to_u32()
+            let av = read_varint_u64(mut r_amt)?
+            (.Some(mid), .Some(av))
+        } else if has_amt_no_mint {
+            (.None, .Some(read_varint_u64(mut r_amt)?))
+        } else {
+            (.None, .None)
+        }
+        let fee: Option<u64> = if fee_mode == 0u8 {
+            .None
+        } else if fee_mode == 1u8 {
+            .Some(0u64)
+        } else if fee_mode == 2u8 {
+            .Some(5_000u64)
+        } else {
+            .Some(read_varint_u64(mut r_fee)?)
+        }
+        let err_id: Option<u32> = if has_err { .Some(read_varint_u64(mut r_err)?.to_u32()) } else { .None }
+
+        out.push(DecodedRowCompact {
+            slot: cur_slot,
+            place: cur_place,
+            block_time,
+            payer_id,
+            other_id,
+            lamports,
+            mint_id,
+            amount,
+            kind,
+            fee,
+            err_id,
+            result_known,
+            balances_known,
+        })
+    }
+    out
+}
+
+/// Looks up one exact 64-byte signature in one summary volume (`0` disk reads on Bloom miss,
+/// `1-2` disk reads on hit). Safe to execute 100% off `hist_lock`.
+pub fn summary_vol_lookup_sig(
+    meta: SummaryVolumeMeta,
+    sig: codec.Signature,
+) -> Option<TxSummaryRow> needs { std.sys.Fs } fails { HistoryError } {
+    if meta.row_count == 0u64 || meta.sig_pages.is_empty() {
+        return .None
+    }
+    if !meta.bloom.is_empty() && !bsgi_bloom_may_contain(meta.bloom.view_of(), sig_prefix8(sig)) {
+        return .None
+    }
+
+    let target_pfx4: u32 = std.bytes.load_u32_be(sig.bytes, 0u64)
+    let lo: u64 = 0u64
+    let hi: u64 = meta.sig_pages.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if meta.sig_pages[mid].first_prefix4 < target_pfx4 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start_p: u64 = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+
+    let fd: std.os.Fd = open_ro_fd(meta.file_path, "bsum lookup sig open")?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let cand_row_ids: Vec<u32> = []
+    let p: u64 = start_p
+    while p < meta.sig_pages.len() {
+        let pd = meta.sig_pages[p]
+        if p > start_p && pd.first_prefix4 > target_pfx4 {
+            break
+        }
+        if pd.stored_len < 6u32 {
+            fail HistoryError.Corrupt { msg: "bsum sig_idx page too small" }
+        }
+        let raw = read_fd_slice_at(fd, pd.offset, pd.stored_len.to_u64(), "bsum sig_idx page")?
+        let rv = raw.view_of()
+        let payload_len = rv.len() - 4u64
+        if hash.crc32c(rv[0u64..payload_len]) != std.bytes.load_u32_le(rv, payload_len) {
+            fail HistoryError.Corrupt { msg: "bsum sig_idx page crc32c mismatch" }
+        }
+        let r = std.bytes.Reader.new(rv[0u64..payload_len])
+        let .Some(cnt_u16) = r.u16_le() else { fail HistoryError.Corrupt { msg: "bsum sig_idx count" } }
+        let cnt = cnt_u16.to_u64()
+        if cnt > BSUM_SIG_IDX_PAGE_ROWS || cnt.saturating_mul(meta.row_id_width.to_u64() + 1u64) > r.remaining() {
+            fail HistoryError.Corrupt { msg: "bsum sig_idx count exceeds bound" }
+        }
+        let cur_pfx: u32 = pd.first_prefix4
+        for _ in 0u64..cnt {
+            let delta = read_varint_u64(mut r)?
+            cur_pfx = cur_pfx.wrapping_add(delta.to_u32())
+            let rid = read_row_id(mut r, meta.row_id_width)?
+            if cur_pfx == target_pfx4 {
+                cand_row_ids.push(rid)
+            } else if cur_pfx > target_pfx4 {
+                break
+            }
+        }
+        p += 1u64
+    }
+
+    if cand_row_ids.is_empty() {
+        return .None
+    }
+
+    // Verify exact 64-byte signature match against CRC-protected sigs page!
+    let matched_rid: Option<u32> = .None
+    for ci in 0u64..cand_row_ids.len() {
+        let rid = cand_row_ids[ci]
+        if rid.to_u64() >= meta.row_count {
+            fail HistoryError.Corrupt { msg: "bsum cand row_id out of range" }
+        }
+        let sp_idx = rid.to_u64() / BSUM_SIG_PAGE_ROWS
+        let sp_in = rid.to_u64() % BSUM_SIG_PAGE_ROWS
+        let spage = read_verified_sig_page(fd, meta, sp_idx)?
+        let stored_sig = sig_from_verified_page(spage.view_of(), sp_in)?
+        if stored_sig == sig {
+            matched_rid = .Some(rid)
+            break
+        }
+    }
+    let .Some(rid) = matched_rid else {
+        return .None
+    }
+
+    // Hydrate the matched row from its compressed row block + tables.
+    let rb_idx = rid.to_u64() / BSUM_ROW_BLOCK_ROWS
+    let rb_in = rid.to_u64() % BSUM_ROW_BLOCK_ROWS
+    if rb_idx >= meta.row_blocks.len() {
+        fail HistoryError.Corrupt { msg: "bsum row block idx out of range" }
+    }
+    let decoded_rows = read_and_decode_row_block(fd, meta.row_blocks[rb_idx])?
+    if rb_in >= decoded_rows.len() {
+        fail HistoryError.Corrupt { msg: "bsum row idx out of block range" }
+    }
+    let dr = decoded_rows[rb_in]
+    let payer: Option<codec.Key> = match dr.payer_id {
+        .Some(pid) => .Some(read_addr_by_id(fd, meta, pid)?),
+        .None => .None,
+    }
+    let other: Option<codec.Key> = match dr.other_id {
+        .Some(oid) => .Some(read_addr_by_id(fd, meta, oid)?),
+        .None => .None,
+    }
+    let mint: Option<codec.Key> = match dr.mint_id {
+        .Some(mid) => .Some(read_mint_by_id(fd, meta, mid)?),
+        .None => .None,
+    }
+    let err_json: Option<str> = match dr.err_id {
+        .Some(eid) => {
+            if eid.to_u64() >= meta.errors.len() {
+                fail HistoryError.Corrupt { msg: "bsum err_id out of range" }
+            }
+            .Some(meta.errors[eid.to_u64()].clone())
+        },
+        .None => .None,
+    }
+
+    .Some(TxSummaryRow {
+        signature: sig,
+        slot: dr.slot,
+        place: dr.place,
+        block_time: dr.block_time,
+        payer,
+        other,
+        lamports: dr.lamports,
+        mint,
+        amount: dr.amount,
+        kind: dr.kind,
+        fee: dr.fee,
+        err_json,
+        result_known: dr.result_known,
+        balances_known: dr.balances_known,
+    })
+}
+
+priv fn find_addr_id_in_vol(
+    fd: std.os.Fd,
+    meta: SummaryVolumeMeta,
+    addr: codec.Key,
+) -> Option<u32> needs { std.sys.Fs } fails { HistoryError } {
+    if meta.addr_count == 0u64 || meta.addr_page_prefixes.is_empty() {
+        return .None
+    }
+    let target_p8 = addr_prefix8_be(addr)
+    let lo: u64 = 0u64
+    let hi: u64 = meta.addr_page_prefixes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if meta.addr_page_prefixes[mid] < target_p8 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start_p: u64 = if lo > 0u64 { lo - 1u64 } else { 0u64 }
+    let p: u64 = start_p
+    while p < meta.addr_page_prefixes.len() {
+        if p > start_p && meta.addr_page_prefixes[p] > target_p8 {
+            break
+        }
+        let page = read_verified_key_page(fd, meta.addrs_offset, meta.addr_count, BSUM_ADDR_PAGE_KEYS, p)?
+        let pv = page.view_of()
+        let key_cnt = (pv.len() - 4u64) / 32u64
+        // Binary search exact 32-byte key inside page
+        let klo: u64 = 0u64
+        let khi: u64 = key_cnt
+        while klo < khi {
+            let kmid = klo + (khi - klo) / 2u64
+            let kbytes = pv[(kmid * 32u64)..(kmid * 32u64 + 32u64)]
+            let ord = std.bytes.cmp(kbytes, addr.bytes)
+            if ord is std.Ordering.Equal {
+                return .Some((p * BSUM_ADDR_PAGE_KEYS + kmid).to_u32())
+            }
+            if ord is std.Ordering.Less {
+                klo = kmid + 1u64
+            } else {
+                khi = kmid
+            }
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv enum AddrPostingsLocator {
+    Inline { row_ids: Vec<u32> }
+    Hot { hot_idx: u32 }
+}
+
+priv fn load_addr_postings_locator(
+    fd: std.os.Fd,
+    meta: SummaryVolumeMeta,
+    addr_id: u32,
+) -> Option<AddrPostingsLocator> needs { std.sys.Fs } fails { HistoryError } {
+    if meta.post_blocks.is_empty() {
+        return .None
+    }
+    // Find last post_block with first_addr_id <= addr_id
+    let lo: u64 = 0u64
+    let hi: u64 = meta.post_blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if meta.post_blocks[mid].first_addr_id <= addr_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let pb = meta.post_blocks[lo - 1u64]
+    if pb.stored_len < 4u32 {
+        fail HistoryError.Corrupt { msg: "bsum post_block too small" }
+    }
+    let raw = read_fd_slice_at(fd, pb.offset, pb.stored_len.to_u64(), "bsum post_block")?
+    let rv = raw.view_of()
+    let payload_len = rv.len() - 4u64
+    if hash.crc32c(rv[0u64..payload_len]) != std.bytes.load_u32_le(rv, payload_len) {
+        fail HistoryError.Corrupt { msg: "bsum post_block crc32c mismatch" }
+    }
+    let dec = decompress_zstd_or_err(rv[0u64..payload_len], BSUM_MAX_BLOCK_UNCOMPRESSED, "post_block")?
+    let r = std.bytes.Reader.new(dec.view_of())
+    let .Some(first_aid) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum pb first_aid" } }
+    let .Some(cnt_in_blk) = r.u32_le() else { fail HistoryError.Corrupt { msg: "bsum pb cnt" } }
+    if cnt_in_blk.to_u64() > r.remaining() {
+        fail HistoryError.Corrupt { msg: "bsum pb cnt exceeds bytes" }
+    }
+    if addr_id < first_aid || (addr_id - first_aid) >= cnt_in_blk {
+        return .None
+    }
+    let target_step = (addr_id - first_aid).to_u64()
+    for step in 0u64..(target_step + 1u64) {
+        let tag = read_varint_u64(mut r)?
+        if (tag & 1u64) == 1u64 {
+            let hidx = (tag >> 1u64).to_u32()
+            if step == target_step {
+                return .Some(.Hot { hot_idx: hidx })
+            }
+        } else {
+            let n_rids = tag >> 1u64
+            if n_rids > BSUM_HOT_ADDR_THRESHOLD || n_rids > r.remaining() {
+                fail HistoryError.Corrupt { msg: "bsum inline posting count exceeds bound" }
+            }
+            if step == target_step {
+                let rids: Vec<u32> = Vec.with_capacity(n_rids)
+                if n_rids > 0u64 {
+                    let first_rid = read_varint_u64(mut r)?.to_u32()
+                    rids.push(first_rid)
+                    let prev = first_rid
+                    for _ in 1u64..n_rids {
+                        let d = read_varint_u64(mut r)?.to_u32()
+                        let cur = prev.saturating_sub(d.saturating_add(1u32))
+                        rids.push(cur)
+                        prev = cur
+                    }
+                }
+                return .Some(.Inline { row_ids: move rids })
+            } else {
+                for _ in 0u64..n_rids {
+                    let _ = read_varint_u64(mut r)?
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_hot_chunk_rids(
+    fd: std.os.Fd,
+    ch: SummaryHotChunkDir,
+) -> Vec<u32> needs { std.sys.Fs } fails { HistoryError } {
+    if ch.stored_len < 4u32 {
+        fail HistoryError.Corrupt { msg: "bsum hot_chunk too small" }
+    }
+    let raw = read_fd_slice_at(fd, ch.offset, ch.stored_len.to_u64(), "bsum hot_chunk")?
+    let rv = raw.view_of()
+    let payload_len = rv.len() - 4u64
+    if hash.crc32c(rv[0u64..payload_len]) != std.bytes.load_u32_le(rv, payload_len) {
+        fail HistoryError.Corrupt { msg: "bsum hot_chunk crc32c mismatch" }
+    }
+    let dec = decompress_zstd_or_err(rv[0u64..payload_len], BSUM_MAX_BLOCK_UNCOMPRESSED, "hot_chunk")?
+    let r = std.bytes.Reader.new(dec.view_of())
+    let n_rids = read_varint_u64(mut r)?
+    if n_rids > BSUM_HOT_ADDR_THRESHOLD * 2u64 || n_rids > r.remaining() {
+        fail HistoryError.Corrupt { msg: "bsum hot_chunk count exceeds bound" }
+    }
+    let rids: Vec<u32> = Vec.with_capacity(n_rids)
+    if n_rids > 0u64 {
+        let first_rid = read_varint_u64(mut r)?.to_u32()
+        rids.push(first_rid)
+        let prev = first_rid
+        for _ in 1u64..n_rids {
+            let d = read_varint_u64(mut r)?.to_u32()
+            let cur = prev.saturating_sub(d.saturating_add(1u32))
+            rids.push(cur)
+            prev = cur
+        }
+    }
+    rids
+}
+
+/// Finds the maximum possible `row_id` in `meta` whose slot is `<= max_slot_inclusive`.
+priv fn max_row_id_for_slot(meta: SummaryVolumeMeta, max_slot_inclusive: u64) -> Option<u32> {
+    if meta.row_blocks.is_empty() || meta.row_count == 0u64 {
+        return .None
+    }
+    // Binary search last row_block with first_slot <= max_slot_inclusive
+    let lo: u64 = 0u64
+    let hi: u64 = meta.row_blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if meta.row_blocks[mid].first_slot <= max_slot_inclusive {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let blk_idx = lo - 1u64
+    let end_row = std.num.min((blk_idx + 1u64) * BSUM_ROW_BLOCK_ROWS, meta.row_count)
+    if end_row == 0u64 { .None } else { .Some((end_row - 1u64).to_u32()) }
+}
+
+priv fn append_summary_rids_to_entries(
+    fd: std.os.Fd,
+    meta: SummaryVolumeMeta,
+    rids: [u32],
+    max_slot_exclusive: Option<u64>,
+    before_pos: Option<(u64, u32)>,
+    until_pos: Option<(u64, u32)>,
+    limit: u64,
+    mut cached_rb_idx: Option<u64>,
+    mut cached_rb_rows: Vec<DecodedRowCompact>,
+    mut cached_sp_idx: Option<u64>,
+    mut cached_sp_bytes: Vec<u8>,
+    mut out: Vec<SummaryAddrEntry>,
+) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    for i in 0u64..rids.len() {
+        if out.len() >= limit {
+            return true
+        }
+        let rid = rids[i].to_u64()
+        if rid >= meta.row_count {
+            fail HistoryError.Corrupt { msg: "bsum posting row_id out of range" }
+        }
+        let rb_idx = rid / BSUM_ROW_BLOCK_ROWS
+        let rb_in = rid % BSUM_ROW_BLOCK_ROWS
+        let need_rb: bool = match cached_rb_idx {
+            .Some(prev) => prev != rb_idx,
+            .None => true,
+        }
+        if need_rb {
+            if rb_idx >= meta.row_blocks.len() {
+                fail HistoryError.Corrupt { msg: "bsum posting row_block idx out of range" }
+            }
+            cached_rb_rows = read_and_decode_row_block(fd, meta.row_blocks[rb_idx])?
+            cached_rb_idx = .Some(rb_idx)
+        }
+        if rb_in >= cached_rb_rows.len() {
+            fail HistoryError.Corrupt { msg: "bsum posting row idx out of block" }
+        }
+        let dr = cached_rb_rows[rb_in]
+
+        if max_slot_exclusive is .Some(ms) {
+            if dr.slot >= ms {
+                continue
+            }
+        }
+        if before_pos is .Some((bslot, bplace)) {
+            if dr.slot > bslot || (dr.slot == bslot && dr.place >= bplace) {
+                continue
+            }
+        }
+        if until_pos is .Some((uslot, uplace)) {
+            if dr.slot < uslot || (dr.slot == uslot && dr.place <= uplace) {
+                return true
+            }
+        }
+
+        let sp_idx = rid / BSUM_SIG_PAGE_ROWS
+        let sp_in = rid % BSUM_SIG_PAGE_ROWS
+        let need_sp: bool = match cached_sp_idx {
+            .Some(prev) => prev != sp_idx,
+            .None => true,
+        }
+        if need_sp {
+            cached_sp_bytes = read_verified_sig_page(fd, meta, sp_idx)?
+            cached_sp_idx = .Some(sp_idx)
+        }
+        let sig = sig_from_verified_page(cached_sp_bytes.view_of(), sp_in)?
+        let err_json: Option<str> = match dr.err_id {
+            .Some(eid) => {
+                if eid.to_u64() >= meta.errors.len() {
+                    fail HistoryError.Corrupt { msg: "bsum err_id out of range" }
+                }
+                .Some(meta.errors[eid.to_u64()].clone())
+            },
+            .None => .None,
+        }
+        out.push(SummaryAddrEntry {
+            signature: sig,
+            slot: dr.slot,
+            place: dr.place,
+            block_time: dr.block_time,
+            err_json,
+            result_known: dr.result_known,
+        })
+        if out.len() >= limit {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans summary volumes (newest-first!) for `sig` completely off `hist_lock`.
+pub fn find_tx_summary_offlock(
+    vols: [SummaryVolumeMeta],
+    sig: codec.Signature,
+) -> Option<TxSummaryRow> needs { std.sys.Fs } fails { HistoryError } {
+    let i: u64 = vols.len()
+    while i > 0u64 {
+        i -= 1u64
+        if summary_vol_lookup_sig(vols[i], sig)? is .Some(row) {
+            return .Some(move row)
+        }
+    }
+    .None
+}
+
+/// Scans summary volumes (newest-first!) for `addr` completely off `hist_lock`, honoring
+/// `max_slot_exclusive`, `before_pos`, `until_pos`, and `limit` without scanning whole volumes.
+pub fn signatures_for_address_summaries_offlock(
+    vols: [SummaryVolumeMeta],
+    addr: codec.Key,
+    max_slot_exclusive: Option<u64>,
+    before_pos: Option<(u64, u32)>,
+    until_pos: Option<(u64, u32)>,
+    limit: u64,
+) -> Vec<SummaryAddrEntry> needs { std.sys.Fs } fails { HistoryError } {
+    if limit == 0u64 || vols.is_empty() {
+        return []
+    }
+    if before_pos is .Some((bslot, bplace)) {
+        if until_pos is .Some((uslot, uplace)) {
+            if bslot < uslot || (bslot == uslot && bplace <= uplace) {
+                return []
+            }
+        }
+    }
+
+    let out: Vec<SummaryAddrEntry> = Vec.with_capacity(std.num.min(limit, 1024u64))
+    let addr_pfx8 = addr_prefix8_be(addr)
+
+    let vi: u64 = vols.len()
+    while vi > 0u64 && out.len() < limit {
+        vi -= 1u64
+        let meta = vols[vi]
+        if meta.row_count == 0u64 {
+            continue
+        }
+        if max_slot_exclusive is .Some(ms) {
+            if meta.min_slot >= ms {
+                continue
+            }
+        }
+        if before_pos is .Some((bslot, _)) {
+            if meta.min_slot > bslot {
+                continue
+            }
+        }
+        if until_pos is .Some((uslot, _)) {
+            if meta.max_slot < uslot {
+                break
+            }
+        }
+        if !meta.addr_bloom.is_empty() && !bsgi_bloom_may_contain(meta.addr_bloom.view_of(), addr_pfx8) {
+            continue
+        }
+
+        let fd: std.os.Fd = open_ro_fd(meta.file_path, "bsum addr scan open")?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let .Some(addr_id) = find_addr_id_in_vol(fd, meta, addr)? else {
+            continue
+        }
+        let .Some(loc) = load_addr_postings_locator(fd, meta, addr_id)? else {
+            continue
+        }
+
+        let cached_rb_idx: Option<u64> = .None
+        let cached_rb_rows: Vec<DecodedRowCompact> = []
+        let cached_sp_idx: Option<u64> = .None
+        let cached_sp_bytes: Vec<u8> = []
+
+        let stopped = match move loc {
+            .Inline { row_ids } => {
+                append_summary_rids_to_entries(
+                    fd,
+                    meta,
+                    row_ids.view_of(),
+                    max_slot_exclusive,
+                    before_pos,
+                    until_pos,
+                    limit,
+                    mut cached_rb_idx,
+                    mut cached_rb_rows,
+                    mut cached_sp_idx,
+                    mut cached_sp_bytes,
+                    mut out,
+                )?
+            },
+            .Hot { hot_idx } => {
+                if hot_idx.to_u64() >= meta.hot_addrs.len() {
+                    fail HistoryError.Corrupt { msg: "bsum hot_idx out of range" }
+                }
+                let chunks = meta.hot_addrs[hot_idx.to_u64()].chunks
+                // Compute upper row_id bound from before_pos / max_slot_exclusive to skip newer chunks in RAM!
+                let upper_slot_opt: Option<u64> = match (max_slot_exclusive, before_pos) {
+                    (.Some(ms), .Some((bs, _))) => if ms == 0u64 { .Some(0u64) } else { .Some(std.num.min(ms - 1u64, bs)) },
+                    (.Some(ms), .None) => if ms == 0u64 { .Some(0u64) } else { .Some(ms - 1u64) },
+                    (.None, .Some((bs, _))) => .Some(bs),
+                    (.None, .None) => .None,
+                }
+                let max_rid_bound_opt: Option<u32> = match upper_slot_opt {
+                    .Some(us) => max_row_id_for_slot(meta, us),
+                    .None => .None,
+                }
+                let hit_stop = false
+                for ci in 0u64..chunks.len() {
+                    let ch = chunks[ci]
+                    if max_rid_bound_opt is .Some(mrid) {
+                        if ch.min_row_id > mrid {
+                            continue
+                        }
+                    }
+                    let rids = decode_hot_chunk_rids(fd, ch)?
+                    if append_summary_rids_to_entries(
+                        fd,
+                        meta,
+                        rids.view_of(),
+                        max_slot_exclusive,
+                        before_pos,
+                        until_pos,
+                        limit,
+                        mut cached_rb_idx,
+                        mut cached_rb_rows,
+                        mut cached_sp_idx,
+                        mut cached_sp_bytes,
+                        mut out,
+                    )? {
+                        hit_stop = true
+                        break
+                    }
+                }
+                hit_stop
+            },
+        }
+        if stopped {
+            break
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 8. SummaryStore Lifecycle (Open, Cleanup Orphans, Install, Retention Cap)
+// ============================================================================
+
+priv fn parse_bsum_vol_from(name: str) -> Option<u64> {
+    if !name.starts_with("vol_") || !name.ends_with(".bsum") {
+        return .None
+    }
+    if name.len() <= 9u64 {
+        return .None
+    }
+    let num_part = name[4u64..(name.len() - 5u64)].clone()
+    try {
+        .Some(std.num.parse_u64(num_part)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Opens `<hist_dir>/summaries/` cleanly: removes orphan `.tmp`/`.part` crash artifacts,
+/// opens & verifies every `vol_<from>.bsum` (logging warnings and skipping corrupt files
+/// without ever failing startup!), and bounds resident bloom RAM to `BSUM_BLOOM_RAM_CAP_BYTES`.
+pub fn open_summary_store(
+    hist_dir: str,
+    max_bytes: u64,
+    mut warnings: Vec<str>,
+) -> SummaryStore needs { std.sys.Fs } {
+    let store = SummaryStore {
+        dir: std.path.join(hist_dir, SUMMARY_DIR_NAME),
+        max_bytes,
+        volumes: [],
+        total_bytes: 0u64,
+        total_bloom_ram_bytes: 0u64,
+    }
+    let exists: bool = try { std.sys.Fs.exists(store.dir)? } catch { _ => false }
+    if !exists {
+        return store
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(store.dir)?
+    } catch {
+        _ => return store,
+    }
+
+    let found_vols: Vec<(u64, str)> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let full = std.path.join(store.dir, name)
+        if name.ends_with(".tmp") || name.ends_with(".part") || name.starts_with(".tmp.") {
+            let _ = try { std.sys.Fs.remove(full)? } catch { _ => {} }
+            continue
+        }
+        if parse_bsum_vol_from(name) is .Some(vfrom) {
+            found_vols.push((vfrom, move full))
+        }
+    }
+
+    // Sort ascending by vol_from; load blooms newest-first up to RAM cap!
+    found_vols.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    let loaded_rev: Vec<SummaryVolumeMeta> = []
+    let ri = found_vols.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let vfrom = found_vols[ri].0
+        let fpath = found_vols[ri].1
+        let want_bloom = store.total_bloom_ram_bytes < BSUM_BLOOM_RAM_CAP_BYTES
+        match try open_summary_volume(fpath, vfrom, want_bloom) {
+            .Ok(meta) => {
+                store.total_bytes = store.total_bytes.saturating_add(meta.file_len)
+                store.total_bloom_ram_bytes = store.total_bloom_ram_bytes.saturating_add(meta.bloom.len())
+                loaded_rev.push(move meta)
+            },
+            .Err(e) => {
+                warnings.push("ignoring corrupt summary vol_${vfrom}.bsum: ${e}")
+            },
+        }
+    }
+
+    let li = loaded_rev.len()
+    while li > 0u64 {
+        li -= 1u64
+        store.volumes.push(clone_summary_vol_meta(loaded_rev[li]))
+    }
+    store
+}
+
+pub fn SummaryStore.find_index(s: SummaryStore, vol_from: u64) -> Option<u64> {
+    for i in 0u64..s.volumes.len() {
+        if s.volumes[i].vol_from == vol_from {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SummaryStore.has_volume(s: SummaryStore, vol_from: u64) -> bool {
+    s.find_index(vol_from).is_some()
+}
+
+pub fn SummaryStore.install(mut s: SummaryStore, move meta: SummaryVolumeMeta) {
+    if s.find_index(meta.vol_from) is .Some(idx) {
+        s.total_bytes = s.total_bytes.saturating_sub(s.volumes[idx].file_len)
+        s.total_bloom_ram_bytes = s.total_bloom_ram_bytes.saturating_sub(s.volumes[idx].bloom.len())
+        s.total_bytes = s.total_bytes.saturating_add(meta.file_len)
+        s.total_bloom_ram_bytes = s.total_bloom_ram_bytes.saturating_add(meta.bloom.len())
+        s.volumes[idx] = move meta
+        return
+    }
+    let vfrom = meta.vol_from
+    s.total_bytes = s.total_bytes.saturating_add(meta.file_len)
+    s.total_bloom_ram_bytes = s.total_bloom_ram_bytes.saturating_add(meta.bloom.len())
+    let insert_at: u64 = s.volumes.len()
+    for i in 0u64..s.volumes.len() {
+        if s.volumes[i].vol_from > vfrom {
+            insert_at = i
+            break
+        }
+    }
+    s.volumes.push(move meta)
+    let k = s.volumes.len() - 1u64
+    while k > insert_at {
+        let tmp = clone_summary_vol_meta(s.volumes[k])
+        s.volumes[k] = clone_summary_vol_meta(s.volumes[k - 1u64])
+        s.volumes[k - 1u64] = move tmp
+        k -= 1u64
+    }
+}
+
+/// Drops the oldest summary volume from disk & RAM. Returns `.Some(vol_from)` if dropped.
+pub fn SummaryStore.drop_oldest(mut s: SummaryStore) -> Option<u64> needs { std.sys.Fs } {
+    if s.volumes.is_empty() {
+        return .None
+    }
+    let vfrom = s.volumes[0].vol_from
+    let fpath = s.volumes[0].file_path.clone()
+    let flen = s.volumes[0].file_len
+    let blen = s.volumes[0].bloom.len()
+    let _ = try { s.volumes.remove(0u64)? } catch { std.NotFound => return .None }
+    s.total_bytes = s.total_bytes.saturating_sub(flen)
+    s.total_bloom_ram_bytes = s.total_bloom_ram_bytes.saturating_sub(blen)
+    let _ = try { std.sys.Fs.remove(fpath)? } catch { _ => {} }
+    let _ = try { safe.sync_dir(s.dir)? } catch { _ => {} }
+    .Some(vfrom)
+}
+
+/// Drops the oldest summary volume ONLY if it precedes `live_floor_opt` (never drops a
+/// summary whose full volume is still live on disk, preventing rebuild thrash & drop deadlocks).
+pub fn SummaryStore.drop_oldest_before(
+    mut s: SummaryStore,
+    live_floor_opt: Option<u64>,
+) -> Option<u64> needs { std.sys.Fs } {
+    if s.volumes.is_empty() {
+        return .None
+    }
+    if live_floor_opt is .Some(lf) {
+        if s.volumes[0].vol_from >= lf {
+            return .None
+        }
+    }
+    s.drop_oldest()
+}
+
+/// Drops oldest summary volumes strictly older than `live_floor_opt` while
+/// `max_bytes > 0 && total_bytes > max_bytes`. Summaries belonging to still-live full
+/// volumes are never deleted here so `summary-worker` never thrashes and `drop_oldest_volume`
+/// can never deadlock under `require_summary_before_drop`.
+pub fn SummaryStore.evict_over_cap_before(
+    mut s: SummaryStore,
+    live_floor_opt: Option<u64>,
+) -> u64 needs { std.sys.Fs } {
+    if s.max_bytes == 0u64 {
+        return 0u64
+    }
+    let dropped: u64 = 0u64
+    while s.total_bytes > s.max_bytes && !s.volumes.is_empty() {
+        if s.drop_oldest_before(live_floor_opt) is .Some(_) {
+            dropped += 1u64
+        } else {
+            break
+        }
+    }
+    dropped
+}
+
+/// Drops oldest summary volumes while `max_bytes > 0 && total_bytes > max_bytes`.
+pub fn SummaryStore.evict_over_cap(mut s: SummaryStore) -> u64 needs { std.sys.Fs } {
+    s.evict_over_cap_before(.None)
+}
+
+// ============================================================================
+// 9. Off-Lock Volume Summary Builder (Zero Disk I/O Under `hist_lock`!)
+// ============================================================================
+
+/// Immutable snapshot of everything needed to build `vol_<vol_from>.bsum` 100% OFF `hist_lock`!
+pub struct VolumeSummaryJob {
+    pub hist_dir: str
+    pub vol_from: u64
+    pub vdir: str
+    pub rows: Vec<ChainRow>
+    pub results_rows: std.Map<u64, ResultsRow>
+    pub effects_dropped: bool
+    pub effects_index: std.Map<u64, EffectLoc>
+    pub effect_runs: Vec<PagedEffectIndexMeta>
+    pub closed_alts: std.Map<codec.Key, Vec<codec.Key>>
+}
+
+priv fn lookup_job_tx_result(job: VolumeSummaryJob, crow: ChainRow, rank: u32) -> TxResultState {
+    let .Some(rr) = job.results_rows.get_cloned(crow.slot) else {
+        return .Unknown
+    }
+    if rr.blockhash != crow.blockhash {
+        return .Unknown
+    }
+    if !row_is_known(rr, rank) {
+        return .Unknown
+    }
+    match failed_find(rr.failed, rank) {
+        .Some(fi) => {
+            let eidx = rr.failed[fi].err_idx.to_u64()
+            if eidx < rr.errors.len() {
+                .Err { err_json: rr.errors[eidx].clone() }
+            } else {
+                .Unknown
+            }
+        },
+        .None => .Ok,
+    }
+}
+
+priv fn lookup_job_effect_locs(
+    job: VolumeSummaryJob,
+    crow: ChainRow,
+    ranks: [u32],
+) -> Vec<Option<EffectLoc>> needs { std.sys.Fs } {
+    let out: Vec<Option<EffectLoc>> = Vec.with_capacity(ranks.len())
+    for _ in 0u64..ranks.len() { out.push(.None) }
+    if job.effects_dropped || ranks.is_empty() {
+        return out
+    }
+    let slot_offset: u32 = (crow.slot - job.vol_from).to_u32()
+    let open: u64 = 0u64
+    for i in 0u64..ranks.len() {
+        out[i] = job.effects_index.get_cloned(effect_key(slot_offset, ranks[i]))
+        if out[i] is .None { open += 1u64 }
+    }
+    let ri: u64 = job.effect_runs.len()
+    while ri > 0u64 && open > 0u64 {
+        ri -= 1u64
+        let run_path = std.path.join(job.vdir, job.effect_runs[ri].file_name)
+        let held_page: Option<u64> = .None
+        let rows: Vec<EffectIndexRow> = []
+        for i in 0u64..ranks.len() {
+            if out[i] is .Some(_) { continue }
+            let ek = effect_key(slot_offset, ranks[i])
+            let .Some(page) = bsei_page_of(job.effect_runs[ri], ek) else { continue }
+            let is_held: bool = match held_page { .Some(p) => p == page, .None => false }
+            if !is_held {
+                held_page = .Some(page)
+                rows = match try bsei_read_page(run_path, job.effect_runs[ri], page) {
+                    .Ok(r) => move r,
+                    .Err(_) => [],
+                }
+            }
+            if bsei_row_in(rows.view_of(), ek) is .Some(loc) {
+                out[i] = .Some(loc)
+                open -= 1u64
+            }
+        }
+    }
+    for i in 0u64..ranks.len() {
+        let ok: bool = match out[i] {
+            .Some(loc) => loc.generation == crow.generation && loc.blockhash == crow.blockhash,
+            .None => true,
+        }
+        if !ok { out[i] = .None }
+    }
+    out
+}
+
+priv fn resolve_tx_keys_with_alts(
+    raw_tx: [u8],
+    closed_alts: std.Map<codec.Key, Vec<codec.Key>>,
+    live_alts: std.Map<codec.Key, Vec<codec.Key>>,
+) -> Option<Vec<codec.Key>> {
+    let .Ok(parsed) = try codec.parse_transaction(raw_tx) else {
+        return .None
+    }
+    let all_keys: Vec<codec.Key> = parsed.account_keys.view_of().to_vec()
+    if parsed.address_table_lookups.is_empty() {
+        return .Some(move all_keys)
+    }
+    let loaded_w: Vec<codec.Key> = []
+    let loaded_r: Vec<codec.Key> = []
+    for li in 0u64..parsed.address_table_lookups.len() {
+        let lookup = parsed.address_table_lookups[li]
+        let tbl_opt: Option<Vec<codec.Key>> = match live_alts.get_view(lookup.account_key) {
+            .Some(ks) => .Some(ks.to_owned()),
+            .None => match closed_alts.get_view(lookup.account_key) {
+                .Some(ks) => .Some(ks.to_owned()),
+                .None => .None,
+            },
+        }
+        let .Some(tbl) = tbl_opt else {
+            return .Some(move all_keys)
+        }
+        for wi in 0u64..lookup.writable_indexes.len() {
+            let idx = lookup.writable_indexes[wi].to_u64()
+            if idx >= tbl.len() { return .Some(move all_keys) }
+            loaded_w.push(tbl[idx])
+        }
+        for ri in 0u64..lookup.readonly_indexes.len() {
+            let idx = lookup.readonly_indexes[ri].to_u64()
+            if idx >= tbl.len() { return .Some(move all_keys) }
+            loaded_r.push(tbl[idx])
+        }
+    }
+    for k in loaded_w { all_keys.push(k) }
+    for k in loaded_r { all_keys.push(k) }
+    .Some(move all_keys)
+}
+
+pub struct UnpackedSummaryBlock {
+    pub crow: ChainRow
+    pub blk: StoredBlockRecord
+    pub eff_locs: Vec<Option<EffectLoc>>
+    pub effs: Vec<Option<TxEffect>>
+    pub needed_alts: Vec<codec.Key>
+}
+
+priv fn read_block_effects_with_fd(
+    eff_fd: std.os.Fd,
+    txs: [StoredTxRecord],
+    eff_locs: [Option<EffectLoc>],
+) -> Vec<Option<TxEffect>> needs { std.sys.Fs } {
+    let out: Vec<Option<TxEffect>> = Vec.with_capacity(txs.len())
+    let held_off: Option<u64> = .None
+    let held_grp: EffectGroup = EffectGroup.none()
+    for ti in 0u64..txs.len() {
+        let eff_opt: Option<TxEffect> = match eff_locs[ti] {
+            .Some(loc) => {
+                let same_off: bool = match held_off { .Some(o) => o == loc.offset, .None => false }
+                if !same_off {
+                    held_off = .Some(loc.offset)
+                    held_grp = match try read_fd_slice_at(eff_fd, loc.offset, loc.len.to_u64(), "summary job eff frame") {
+                        .Ok(fr) => match try open_effect_frame(fr.view_of()) {
+                            .Ok(g) => move g,
+                            .Err(_) => EffectGroup.none(),
+                        },
+                        .Err(_) => EffectGroup.none(),
+                    }
+                }
+                match try held_grp.effect_of(txs[ti].rank) {
+                    .Ok(e) => move e,
+                    .Err(_) => .None,
+                }
+            },
+            .None => .None,
+        }
+        out.push(move eff_opt)
+    }
+    out
+}
+
+/// Unpacks a slice of blocks `[start_idx .. start_idx + max_blocks)` from `job` completely
+/// off `hist_lock`, loading any verified effects and collecting missing live ALT keys in a
+/// single pass (zero double-unpacking for the background `summary_worker`).
+pub fn unpack_summary_job_range_offlock(
+    job: VolumeSummaryJob,
+    start_idx: u64,
+    max_blocks: u64,
+) -> Vec<UnpackedSummaryBlock> needs { std.sys.Fs } fails { HistoryError } {
+    if start_idx >= job.rows.len() || max_blocks == 0u64 {
+        return []
+    }
+    let end_idx: u64 = std.num.min(job.rows.len(), start_idx.saturating_add(max_blocks))
+    let heads_fd = open_ro_fd(std.path.join(job.vdir, "heads.bin"), "summary job heads")?
+    defer std.sys.Fs.close_quiet(move heads_fd)
+    let names_fd = open_ro_fd(std.path.join(job.vdir, "names.bin"), "summary job names")?
+    defer std.sys.Fs.close_quiet(move names_fd)
+    let bodies_fd = open_ro_fd(std.path.join(job.vdir, "bodies.bin"), "summary job bodies")?
+    defer std.sys.Fs.close_quiet(move bodies_fd)
+
+    let blocks: Vec<UnpackedSummaryBlock> = Vec.with_capacity(end_idx - start_idx)
+    let any_eff_loc: bool = false
+    for bi in start_idx..end_idx {
+        let crow = job.rows[bi]
+        if crow.stored_tx_count == 0u32 {
+            continue
+        }
+        let hraw = read_fd_slice_at(heads_fd, crow.head_offset, crow.head_len.to_u64(), "summary job head")?
+        let head = decode_head_record(hraw.view_of())?
+        let nraw = read_fd_slice_at(names_fd, head.names_offset, head.names_len.to_u64(), "summary job names")?
+        let braw = read_fd_slice_at(bodies_fd, head.body_offset, head.body_len.to_u64(), "summary job bodies")?
+        let blk = unpack_block_data(job.vol_from, head, nraw.view_of(), braw.view_of())?
+
+        let ranks: Vec<u32> = Vec.with_capacity(blk.txs.len())
+        let seen_alt: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+        let needed_alts: Vec<codec.Key> = []
+        for ti in 0u64..blk.txs.len() {
+            ranks.push(blk.txs[ti].rank)
+            if (try codec.parse_transaction(blk.txs[ti].raw_tx.view_of())) is .Ok(ptx) {
+                for li in 0u64..ptx.address_table_lookups.len() {
+                    let ak = ptx.address_table_lookups[li].account_key
+                    if !job.closed_alts.contains(ak) && !seen_alt.contains(ak) {
+                        seen_alt.insert(ak, true)
+                        needed_alts.push(ak)
+                    }
+                }
+            }
+        }
+        let eff_locs = lookup_job_effect_locs(job, crow, ranks.view_of())
+        for ei in 0u64..eff_locs.len() {
+            if eff_locs[ei] is .Some(_) {
+                any_eff_loc = true
+                break
+            }
+        }
+        let empty_effs: Vec<Option<TxEffect>> = Vec.with_capacity(blk.txs.len())
+        for _ in 0u64..blk.txs.len() { empty_effs.push(.None) }
+        blocks.push(UnpackedSummaryBlock {
+            crow,
+            blk: move blk,
+            eff_locs: move eff_locs,
+            effs: move empty_effs,
+            needed_alts: move needed_alts,
+        })
+    }
+
+    if any_eff_loc && !job.effects_dropped {
+        let eff_path = std.path.join(job.vdir, "effects.bin")
+        let eff_exists: bool = try { std.sys.Fs.exists(eff_path)? } catch { _ => false }
+        if eff_exists {
+            if (try open_ro_fd(eff_path, "summary job effects")) is .Ok(efd) {
+                defer std.sys.Fs.close_quiet(move efd)
+                for bi in 0u64..blocks.len() {
+                    let loaded = read_block_effects_with_fd(efd, blocks[bi].blk.txs.view_of(), blocks[bi].eff_locs.view_of())
+                    blocks[bi].effs = move loaded
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Summarizes a slice of previously unpacked blocks into `out` completely off `hist_lock`.
+pub fn summarize_unpacked_blocks_into(
+    job: VolumeSummaryJob,
+    blocks: [UnpackedSummaryBlock],
+    live_alts: std.Map<codec.Key, Vec<codec.Key>>,
+    mut out: Vec<TxSummaryRow>,
+) {
+    for bi in 0u64..blocks.len() {
+        let crow = blocks[bi].crow
+        let txs = blocks[bi].blk.txs.view_of()
+        let effs = blocks[bi].effs.view_of()
+        for ti in 0u64..txs.len() {
+            let tx = txs[ti]
+            let res_state = lookup_job_tx_result(job, crow, tx.rank)
+            let eff_opt: Option<TxEffect> = if ti < effs.len() {
+                match effs[ti] {
+                    .Some(e) => .Some(e.clone()),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let rkeys_opt = resolve_tx_keys_with_alts(tx.raw_tx.view_of(), job.closed_alts, live_alts)
+            let row = match rkeys_opt {
+                .Some(ks) => summarize_tx(
+                    crow.slot,
+                    tx.rank,
+                    crow.block_time_opt(),
+                    tx.signature,
+                    tx.raw_tx.view_of(),
+                    .Some(ks.view_of()),
+                    res_state,
+                    eff_opt,
+                ),
+                .None => summarize_tx(
+                    crow.slot,
+                    tx.rank,
+                    crow.block_time_opt(),
+                    tx.signature,
+                    tx.raw_tx.view_of(),
+                    .None,
+                    res_state,
+                    eff_opt,
+                ),
+            }
+            out.push(move row)
+        }
+    }
+}
+
+/// Executes a `VolumeSummaryJob` **100% OFF `hist_lock`**: unpacks each canonical block,
+/// reads verified effects, resolves ALTs (via `live_alts` + `closed_alts`), summarizes every
+/// non-vote tx, atomically writes & fsyncs `summaries/vol_<from>.bsum`, and returns its
+/// verified `SummaryVolumeMeta`.
+pub fn execute_volume_summary_job_offlock(
+    job: VolumeSummaryJob,
+    live_alts: std.Map<codec.Key, Vec<codec.Key>>,
+    load_bloom: bool,
+) -> SummaryVolumeMeta needs { std.sys.Fs } fails { HistoryError } {
+    let summary_rows: Vec<TxSummaryRow> = []
+    let cursor: u64 = 0u64
+    let chunk_size: u64 = 64u64
+    while cursor < job.rows.len() {
+        let blocks = unpack_summary_job_range_offlock(job, cursor, chunk_size)?
+        summarize_unpacked_blocks_into(job, blocks.view_of(), live_alts, mut summary_rows)
+        cursor = cursor.saturating_add(chunk_size)
+    }
+    write_summary_volume_atomic(job.hist_dir, job.vol_from, move summary_rows, load_bloom)?
+}
+
+/// Collects all ALT account keys referenced by V0 transactions in `job` (100% off-lock!) so
+/// `summary_worker` can resolve live ALTs from `AccountSnapshotView` before summarizing.
+pub fn collect_job_alt_keys_offlock(job: VolumeSummaryJob) -> Vec<codec.Key> needs { std.sys.Fs } {
+    if job.rows.is_empty() {
+        return []
+    }
+    let heads_fd = match try open_ro_fd(std.path.join(job.vdir, "heads.bin"), "alt scan heads") {
+        .Ok(fd) => move fd,
+        .Err(_) => return [],
+    }
+    defer std.sys.Fs.close_quiet(move heads_fd)
+    let names_fd = match try open_ro_fd(std.path.join(job.vdir, "names.bin"), "alt scan names") {
+        .Ok(fd) => move fd,
+        .Err(_) => return [],
+    }
+    defer std.sys.Fs.close_quiet(move names_fd)
+    let bodies_fd = match try open_ro_fd(std.path.join(job.vdir, "bodies.bin"), "alt scan bodies") {
+        .Ok(fd) => move fd,
+        .Err(_) => return [],
+    }
+    defer std.sys.Fs.close_quiet(move bodies_fd)
+
+    let seen: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+    let out: Vec<codec.Key> = []
+    for bi in 0u64..job.rows.len() {
+        let crow = job.rows[bi]
+        if crow.stored_tx_count == 0u32 { continue }
+        let .Ok(hraw) = try read_fd_slice_at(heads_fd, crow.head_offset, crow.head_len.to_u64(), "alt scan head") else { continue }
+        let .Ok(head) = try decode_head_record(hraw.view_of()) else { continue }
+        let .Ok(nraw) = try read_fd_slice_at(names_fd, head.names_offset, head.names_len.to_u64(), "alt scan names") else { continue }
+        let .Ok(braw) = try read_fd_slice_at(bodies_fd, head.body_offset, head.body_len.to_u64(), "alt scan bodies") else { continue }
+        let .Ok(blk) = try unpack_block_data(job.vol_from, head, nraw.view_of(), braw.view_of()) else { continue }
+        for ti in 0u64..blk.txs.len() {
+            if (try codec.parse_transaction(blk.txs[ti].raw_tx.view_of())) is .Ok(ptx) {
+                for li in 0u64..ptx.address_table_lookups.len() {
+                    let ak = ptx.address_table_lookups[li].account_key
+                    if !job.closed_alts.contains(ak) && !seen.contains(ak) {
+                        seen.insert(ak, true)
+                        out.push(ak)
+                    }
+                }
+            }
+        }
+    }
+    out
+}

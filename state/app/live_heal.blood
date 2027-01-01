@@ -1739,6 +1739,53 @@ priv fn download_into_part_fd(
     .Some((final_size, cur.peer_label.clone()))
 }
 
+/// Removes stale/abandoned `.part` files in `layer_dir`.
+/// - When `active_filename` is `.Some(act)`, keeps ONLY `"$act.part"` and removes all other `.part` files.
+/// - When `active_filename` is `.None`:
+///   - If `cur_exact == std.u64.MAX` (startup sweep), removes EVERY `.part` file in `layer_dir`.
+///   - Otherwise removes `.part` files whose target archive already exists on disk, whose filename is
+///     not a valid snapshot archive name, or whose target slot is `<= cur_exact`.
+pub fn cleanup_stale_part_files(
+    layer_dir: str,
+    cur_exact: u64,
+    active_filename: Option<str>,
+) -> u64 needs { std.sys.Fs } {
+    if layer_dir.is_empty() { return 0u64 }
+    let .Ok(entries) = try std.sys.Fs.list(layer_dir) else { return 0u64 }
+    let removed: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".part") || name.len() <= 5u64 { continue }
+        let base_name = name[0u64..(name.len() - 5u64)].clone()
+        let should_remove: bool = match active_filename {
+            .Some(act) => base_name != act,
+            .None => {
+                if cur_exact == std.u64.MAX {
+                    true
+                } else if !is_safe_archive_basename(base_name) {
+                    true
+                } else {
+                    let complete_exists = (try std.sys.Fs.exists(std.path.join(layer_dir, base_name))).ok() ?? false
+                    if complete_exists {
+                        true
+                    } else {
+                        match snapshot.parse_snapshot_filename(base_name) {
+                            .Some(parsed) => parsed.slot <= cur_exact,
+                            .None => true,
+                        }
+                    }
+                }
+            },
+        }
+        if should_remove {
+            if (try std.sys.Fs.remove(std.path.join(layer_dir, name))) is .Ok(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
 /// Downloads `primary` (falling back across `alternates` offering the same layer) into
 /// `<layer_dir>/<filename>.part`, resuming mid-stream breaks via HTTP `Range` + seam checks,
 /// syncing durably, and atomically renaming `.part` -> `<filename>`.
@@ -1761,9 +1808,12 @@ priv fn download_layer_with_resume(
     }
 
     let final_path = std.path.join(layer_dir, primary.filename)
-    // If complete archive already sits at `final_path`, reuse it immediately.
+    let part_path = "$final_path.part"
+    // If complete archive already sits at `final_path`, reuse it immediately and remove any stray `.part`.
     if (try std.sys.Fs.stat(final_path)) is .Ok(st) {
         if st.len > 0u64 && (primary.total_bytes == 0u64 || st.len == primary.total_bytes) {
+            let _ = try std.sys.Fs.remove(part_path)
+            let _ = cleanup_stale_part_files(layer_dir, 0u64, .Some(primary.filename.clone()))
             return .Some(DownloadOutcome {
                 final_path: move final_path,
                 bytes: st.len,
@@ -1772,16 +1822,21 @@ priv fn download_layer_with_resume(
         }
     }
 
-    let part_path = "$final_path.part"
+    // Remove abandoned `.part` files belonging to other targets while preserving `primary.filename.part`
+    // for valid mid-download resume.
+    let _ = cleanup_stale_part_files(layer_dir, 0u64, .Some(primary.filename.clone()))
+
     let .Ok(part_fd) = try std.sys.Fs.open(part_path, std.sys.OpenHow.ReadWriteCreate) else {
         return .None
     }
     let dl_res = download_into_part_fd(part_fd, primary, alternates, fast_mode, opts, stop_flag)
     let close_ok = (try std.sys.Fs.close(move part_fd)) is .Ok(_)
     let .Some((final_size, peer_label)) = move dl_res else {
+        let _ = try std.sys.Fs.remove(part_path)
         return .None
     }
     if !close_ok {
+        let _ = try std.sys.Fs.remove(part_path)
         return .None
     }
 
@@ -1898,6 +1953,7 @@ pub fn prune_obsolete_layers_preserving_links(
             }
         }
     }
+    removed += cleanup_stale_part_files(layer_dir, cur_exact, .None)
     removed
 }
 
@@ -1908,7 +1964,9 @@ pub fn prune_obsolete_layers_preserving_links(
 priv linear struct LiveHealArg {
     cfg: ServerConfig
     opts: LiveHealOptions
+    full_pick_opts: FullPickOptions
     layer_tx: std.sync.Sink<LayerTrigger>
+    settle_tx: Option<std.sync.Sink<FullSnapshotSettleJob>>
     meta_cell: evloop.PublishedCell<LiveMetaView>
     stop_flag: evloop.StopFlag
 }
@@ -1917,11 +1975,17 @@ priv fn release_live_heal_arg(move arg: LiveHealArg) {
     let LiveHealArg {
         cfg: _,
         opts: _,
+        full_pick_opts: _,
         layer_tx,
+        settle_tx,
         meta_cell,
         stop_flag,
     } = move arg
     layer_tx.release()
+    match move settle_tx {
+        .Some(stx) => stx.release(),
+        .None => {},
+    }
     meta_cell.release()
     stop_flag.release()
 }
@@ -2247,23 +2311,70 @@ priv fn preserve_passed_link(
     }
 }
 
-priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn join_active_full_pick(move ap: ActiveFullPick) {
+    let ActiveFullPick { target_slot: _, done_flag, thread } = move ap
+    let _ = thread.join()
+    std.sync.Shared.release_atomic(move done_flag)
+}
+
+priv fn active_full_pick_is_none(ap: Option<ActiveFullPick>) -> bool {
+    match ap {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+priv fn active_full_pick_is_done(ap: Option<ActiveFullPick>) -> bool {
+    match ap {
+        .Some(p) => (p.done_flag.with { a => a.load(std.sync.Ordering.Acquire) }) != 0u64,
+        .None => false,
+    }
+}
+
+priv fn share_settle_sink(
+    stx: Option<std.sync.Sink<FullSnapshotSettleJob>>,
+) -> Option<std.sync.Sink<FullSnapshotSettleJob>> {
+    match stx {
+        .Some(s) => .Some(s.share()),
+        .None => .None,
+    }
+}
+
+priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let LiveHealArg {
         cfg,
         opts,
+        full_pick_opts,
         layer_tx,
+        settle_tx,
         meta_cell,
         stop_flag,
     } = move arg
-    defer layer_tx.release()
-    defer meta_cell.release()
-    defer stop_flag.release()
+    let active_full_pick: Option<ActiveFullPick> = .None
+    let full_pick_penalized = std.sync.Shared.new_mutex(Map.new<str, u64>())
+    defer {
+        match move active_full_pick {
+            .Some(ap) => join_active_full_pick(move ap),
+            .None => {},
+        }
+        std.sync.Shared.release_mutex(move full_pick_penalized)
+        match move settle_tx {
+            .Some(stx) => stx.release(),
+            .None => {},
+        }
+        layer_tx.release()
+        meta_cell.release()
+        stop_flag.release()
+    }
 
     let layer_dir = cfg.resolved_layer_dir()
     let peers = collect_configured_peers(cfg)
     if peers.is_empty() || layer_dir.is_empty() {
         return 0u64
     }
+
+    // Remove any abandoned `.part` files left in `layers/` from a previous run or crash.
+    let _ = cleanup_stale_part_files(layer_dir, std.u64.MAX, .None)
 
     let planner = tap.HealPlanner.with_pause(opts.pause_ms)
     planner.look_ms = opts.look_ms
@@ -2277,13 +2388,38 @@ priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sy
     let last_triggered_slot: u64 = 0u64
     let last_triggered_ms: u64 = 0u64
     let startup_phase: bool = true
+    let last_full_pick_attempt_ms: u64 = 0u64
+    let last_full_pick_slot: u64 = 0u64
+    let doubt_seen_slot: u64 = 0u64
+    let doubt_seen_since_ms: u64 = 0u64
+    let full_pick_misses: u32 = 0u32
 
     loop {
         if stop_flag.is_stopped() { break }
 
+        // Reap any finished background `"full-snap-pick"` worker thread non-blockingly!
+        if active_full_pick_is_done(active_full_pick) {
+            match std.mem.replace(mut active_full_pick, .None) {
+                .Some(ap) => {
+                    join_active_full_pick(move ap)
+                    full_pick_misses = full_pick_misses.saturating_add(1u32)
+                    last_full_pick_attempt_ms = now_monotonic_ms()
+                },
+                .None => {},
+            }
+        }
+
         // 1. Snapshot lightweight state from `meta_cell` (lock-free, microseconds).
         let mv_ref = meta_cell.load()
-        let (cur_base, cur_exact, cur_tip, lost_count, exact_covers_all, has_missing, exact_starts) = mv_ref.with { mv =>
+        let (cur_base, cur_exact, cur_tip, lost_count, exact_covers_all, has_missing, exact_starts, lost_keys) = mv_ref.with { mv =>
+            let lkeys: Vec<codec.Key> = if mv.lost_count > 0u64 {
+                let pairs = mv.exact.copy_lost_entries()
+                let ks: Vec<codec.Key> = Vec.with_capacity(pairs.len())
+                for i in 0u64..pairs.len() { ks.push(pairs[i].0) }
+                move ks
+            } else {
+                []
+            }
             (
                 mv.base_slot,
                 mv.exact_slot,
@@ -2292,9 +2428,64 @@ priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sy
                 mv.exact_covers_all,
                 mv.exact_missing_block.is_some() || mv.exact.missing_block().is_some(),
                 mv.exact.link_starts(),
+                move lkeys,
             )
         }
         std.sync.Shared.release(move mv_ref)
+
+        // When accounts remain in doubt on `cur_base` (replay & engine could not settle them), launch
+        // the background streaming full snapshot picker after a grace window (so replay/engine/next
+        // layer settle fast doubts first) with exponential retry backoff if no peer hosts `cur_base`,
+        // while live layers KEEP RUNNING concurrently!
+        let now_pick_ms = now_monotonic_ms()
+        let doubt_target_slot = if cur_base > 0u64 { cur_base } else { cur_exact }
+        if lost_keys.is_empty() || doubt_target_slot == 0u64 {
+            doubt_seen_slot = 0u64
+            doubt_seen_since_ms = 0u64
+            full_pick_misses = 0u32
+        } else if doubt_target_slot != doubt_seen_slot {
+            doubt_seen_slot = doubt_target_slot
+            doubt_seen_since_ms = now_pick_ms
+            full_pick_misses = 0u32
+        }
+        let miss_shift: u32 = if full_pick_misses == 0u32 {
+            0u32
+        } else if full_pick_misses - 1u32 > 4u32 {
+            4u32
+        } else {
+            full_pick_misses - 1u32
+        }
+        let retry_base_cd = std.num.max(full_pick_opts.retry_min_cooldown_ms, opts.look_ms)
+        let retry_max_cd = std.num.max(full_pick_opts.retry_max_cooldown_ms, retry_base_cd)
+        let retry_cooldown = std.num.min(retry_base_cd.saturating_mul(1u64 << miss_shift.to_u64()), retry_max_cd)
+        let grace_elapsed = now_pick_ms.saturating_sub(doubt_seen_since_ms) >= full_pick_opts.spawn_grace_ms
+        if active_full_pick_is_none(active_full_pick)
+            && !lost_keys.is_empty()
+            && cur_base > 0u64
+            && cur_exact >= cur_base
+            && grace_elapsed
+            && (cur_base != last_full_pick_slot || now_pick_ms.saturating_sub(last_full_pick_attempt_ms) >= retry_cooldown)
+        {
+            if move share_settle_sink(settle_tx) is .Some(stx) {
+                last_full_pick_slot = cur_base
+                last_full_pick_attempt_ms = now_pick_ms
+                let spawned = spawn_full_snapshot_pick_worker(
+                    peers.view_of(),
+                    cur_base,
+                    move lost_keys,
+                    full_pick_opts,
+                    full_pick_penalized,
+                    stx,
+                    meta_cell,
+                    stop_flag,
+                )
+                stx.release()
+                match std.mem.replace(mut active_full_pick, move spawned) {
+                    .Some(prev) => join_active_full_pick(move prev),
+                    .None => {},
+                }
+            }
+        }
 
         push_unique_u64_desc(mut remembered_bases, cur_base, 8u64)
         let link_starts = merge_link_starts(exact_starts.view_of(), remembered_bases.view_of(), cur_base, cur_exact)
@@ -2662,9 +2853,55 @@ priv fn live_heal_entry(move arg: LiveHealArg) -> u64 needs { std.sys.Fs, std.sy
                     heal_sleep_ms_interruptible(sleep_ms, stop_flag)
                 }
             },
-            .RequestFullSnapshot { exact_slot: _ } => {
-                // Full snapshot replacement after 30 minutes stranded is handled separately via
-                // Manual `fastload` for now. Keep polling cleanly.
+            .RequestFullSnapshot { exact_slot } => {
+                // Launch streaming full snapshot doubt settlement in the background when peers offer
+                // the full snapshot matching `cur_base` (or the stranded `exact_slot`) and accounts are in doubt,
+                // honoring the exact same `spawn_grace_ms` and exponential `retry_cooldown` guard as the main loop.
+                if active_full_pick_is_none(active_full_pick) {
+                    let target_slot = if cur_base > 0u64 { cur_base } else { exact_slot }
+                    if target_slot > 0u64 {
+                        let mv_req = meta_cell.load()
+                        let req_wanted: Vec<codec.Key> = mv_req.with { mv =>
+                            let pairs = mv.exact.copy_lost_entries()
+                            let ks: Vec<codec.Key> = Vec.with_capacity(pairs.len())
+                            for i in 0u64..pairs.len() { ks.push(pairs[i].0) }
+                            move ks
+                        }
+                        std.sync.Shared.release(move mv_req)
+                        if !req_wanted.is_empty() {
+                            let req_now_ms = now_monotonic_ms()
+                            if target_slot != doubt_seen_slot {
+                                doubt_seen_slot = target_slot
+                                doubt_seen_since_ms = req_now_ms
+                                full_pick_misses = 0u32
+                            }
+                            let req_grace_elapsed = req_now_ms.saturating_sub(doubt_seen_since_ms) >= full_pick_opts.spawn_grace_ms
+                            let req_cooldown_ok = target_slot != last_full_pick_slot
+                                || req_now_ms.saturating_sub(last_full_pick_attempt_ms) >= retry_cooldown
+                            if req_grace_elapsed && req_cooldown_ok {
+                                if move share_settle_sink(settle_tx) is .Some(stx) {
+                                    last_full_pick_slot = target_slot
+                                    last_full_pick_attempt_ms = req_now_ms
+                                    let spawned = spawn_full_snapshot_pick_worker(
+                                        peers.view_of(),
+                                        target_slot,
+                                        move req_wanted,
+                                        full_pick_opts,
+                                        full_pick_penalized,
+                                        stx,
+                                        meta_cell,
+                                        stop_flag,
+                                    )
+                                    stx.release()
+                                    match std.mem.replace(mut active_full_pick, move spawned) {
+                                        .Some(prev) => join_active_full_pick(move prev),
+                                        .None => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 heal_sleep_ms_interruptible(opts.look_ms, stop_flag)
             },
         }
@@ -2692,22 +2929,31 @@ priv fn clone_live_heal_options(o: LiveHealOptions) -> LiveHealOptions {
     }
 }
 
-/// Starts the `"live-heal"` OS worker thread with explicit `LiveHealOptions`.
+/// Starts the `"live-heal"` OS worker thread with explicit `LiveHealOptions`, `FullPickOptions`,
+/// and an optional `settle_tx` channel for background streaming full snapshot doubt settlement.
 /// Returns `.None` ONLY if `!cfg.state_heal` or (`cfg.snapshot_peers.is_empty()` && `cfg.snapshot_url.is_empty()`).
-pub fn start_live_heal_worker_with_options(
+pub fn start_live_heal_worker_with_settlement(
     cfg: ServerConfig,
     opts: LiveHealOptions,
+    full_pick_opts: FullPickOptions,
     layer_tx: std.sync.Sink<LayerTrigger>,
+    move settle_tx: Option<std.sync.Sink<FullSnapshotSettleJob>>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
     stop_flag: evloop.StopFlag,
-) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     if !cfg.state_heal || (cfg.snapshot_peers.is_empty() && cfg.snapshot_url.is_empty()) {
+        match move settle_tx {
+            .Some(stx) => stx.release(),
+            .None => {},
+        }
         return .None
     }
     let arg = LiveHealArg {
         cfg: cfg.duplicate(),
         opts: clone_live_heal_options(opts),
+        full_pick_opts,
         layer_tx: layer_tx.share(),
+        settle_tx: move settle_tx,
         meta_cell: meta_cell.share(),
         stop_flag: stop_flag.share(),
     }
@@ -2724,6 +2970,26 @@ pub fn start_live_heal_worker_with_options(
     }
 }
 
+/// Starts the `"live-heal"` OS worker thread with explicit `LiveHealOptions`.
+/// Returns `.None` ONLY if `!cfg.state_heal` or (`cfg.snapshot_peers.is_empty()` && `cfg.snapshot_url.is_empty()`).
+pub fn start_live_heal_worker_with_options(
+    cfg: ServerConfig,
+    opts: LiveHealOptions,
+    layer_tx: std.sync.Sink<LayerTrigger>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    start_live_heal_worker_with_settlement(
+        cfg,
+        opts,
+        FullPickOptions.production(),
+        layer_tx,
+        .None,
+        meta_cell,
+        stop_flag,
+    )
+}
+
 /// Starts the dedicated `"live-heal"` OS worker thread using production settings from `cfg`.
 /// Returns `.None` ONLY if `!cfg.state_heal` or (`cfg.snapshot_peers.is_empty()` && `cfg.snapshot_url.is_empty()`).
 pub fn start_live_heal_worker(
@@ -2731,7 +2997,7 @@ pub fn start_live_heal_worker(
     layer_tx: std.sync.Sink<LayerTrigger>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
     stop_flag: evloop.StopFlag,
-) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } {
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     start_live_heal_worker_with_options(
         cfg,
         LiveHealOptions.from_config(cfg),

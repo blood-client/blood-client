@@ -171,6 +171,7 @@ pub fn ExactState.clone_state(e: ExactState) -> ExactState {
         chain_blocks: move cb_out,
         chain_children: move cc_out,
         chain_reached: move cr_out,
+        chain_newest: e.chain_newest,
         runtime: clone_key_bool_map(e.runtime),
         account_owners: move owners_out,
         account_slot: clone_key_u64_map(e.account_slot),

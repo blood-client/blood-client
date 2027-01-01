@@ -13,24 +13,28 @@ priv const INDEX_MOST_ROUNDS: u64 = 8
 priv linear struct IndexWorkerArg {
     stop_flag: evloop.StopFlag
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
 }
 
 priv fn release_index_worker_arg(move arg: IndexWorkerArg) {
-    let IndexWorkerArg { stop_flag, hist_lock, hist_write_lock } = move arg
+    let IndexWorkerArg { stop_flag, hist_lock, hist_append_lock, hist_write_lock } = move arg
     stop_flag.release()
     std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_append_lock)
     std.sync.Shared.release_mutex(move hist_write_lock)
 }
 
 priv fn start_index_worker(
     stop_flag: evloop.StopFlag,
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
 ) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let arg = IndexWorkerArg {
         stop_flag: stop_flag.share(),
         hist_lock: hist_lock.share(),
+        hist_append_lock: hist_append_lock.share(),
         hist_write_lock: hist_write_lock.share(),
     }
     match std.sys.Thread.spawn(
@@ -47,16 +51,38 @@ priv fn start_index_worker(
 }
 
 priv fn index_worker_entry(move arg: IndexWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let IndexWorkerArg { stop_flag, hist_lock, hist_write_lock } = move arg
+    let IndexWorkerArg { stop_flag, hist_lock, hist_append_lock, hist_write_lock } = move arg
     defer stop_flag.release()
     defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_append_lock)
     defer std.sync.Shared.release_mutex(move hist_write_lock)
 
     let runs: u64 = 0u64
     while !stop_flag.is_stopped() {
-        let asked = hist_lock.with_mutex { mut hist => hist.next_index_run() }
+        let (asked, need_meta_flush, seal_job): (Option<history.IndexRun>, bool, Option<history.VolumeSealJob>) =
+            hist_lock.with_mutex { mut hist =>
+                if hist.next_index_run() is .Some(run) {
+                    (.Some(move run), false, .None)
+                } else {
+                    // Drain any remaining delta logs on older unsealed volumes (e.g. after restart
+                    // or late backfill) before compacting them into one sealed file off-lock.
+                    hist.ask_for_full_volumes()
+                    if hist.next_index_run() is .Some(run2) {
+                        (.Some(move run2), false, .None)
+                    } else if hist.has_unpersisted_slot_gens() && hist.has_unsealed_full_volume() {
+                        (.None, true, .None)
+                    } else {
+                        (.None, false, hist.next_volume_to_seal())
+                    }
+                }
+            }
         if move asked is .Some(run) {
-            sort_beside_the_writer(run, hist_lock, hist_write_lock)
+            sort_beside_the_writer(run, hist_lock, hist_append_lock, hist_write_lock)
+            runs += 1u64
+        } else if need_meta_flush {
+            let _ = flush_batched_history_sync_meta(hist_lock, hist_write_lock)
+        } else if move seal_job is .Some(job) {
+            seal_volume_beside_the_writer(job, hist_lock, hist_append_lock, hist_write_lock)
             runs += 1u64
         } else {
             sleep_ns_interruptible(INDEX_LOOK_EVERY_NS, stop_flag)
@@ -65,10 +91,77 @@ priv fn index_worker_entry(move arg: IndexWorkerArg) -> u64 needs { std.sys.Fs, 
     runs
 }
 
+/// K-way merges a finished older volume's runs into one sealed `sigs.bsgi`/`lists.bsli`/
+/// `effects.bsei` 100% OFF `hist_lock`, commits `vol.desc` under writer locks only, swaps RAM
+/// under a sub-millisecond `hist_lock`, and removes old run files off all locks.
+priv fn seal_volume_beside_the_writer(
+    job: history.VolumeSealJob,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let began = std.sys.Clock.now()
+    let held_ms: u64 = 0u64
+    let vol_from = job.vol_from()
+    let root = job.root()
+    let sealed_res = try history.build_sealed_volume_offlock(job)
+    let sealed = match move sealed_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            hist_lock.with_mutex { mut hist => hist.give_up_volume_seal(vol_from) }
+            std.sys.Stdio.eprintln("vol_${vol_from} could not be sealed off-lock: ${e}")
+            return
+        },
+    }
+
+    let commit_out: Result<Option<(Vec<str>, history.DroppedActiveMaps)>, history.HistoryError> =
+        hist_append_lock.with_mutex { _ =>
+            hist_write_lock.with_mutex { _ =>
+                let held = std.sys.Clock.now()
+                let now_opt = hist_lock.with_mutex { hist => hist.prepare_seal_commit(job) }
+                let out: Result<Option<(Vec<str>, history.DroppedActiveMaps)>, history.HistoryError> = match now_opt {
+                    .Some(now) => match try sealed.commit_desc_offlock(now) {
+                        .Ok(()) => {
+                            let swapped = hist_lock.with_mutex { mut hist => hist.take_sealed_volume(move sealed) }
+                            .Ok(.Some(move swapped))
+                        },
+                        .Err(e) => {
+                            hist_lock.with_mutex { mut hist => hist.give_up_volume_seal(vol_from) }
+                            .Err(move e)
+                        },
+                    },
+                    .None => {
+                        history.remove_uncommitted_seal_files(move sealed)
+                        hist_lock.with_mutex { mut hist => hist.give_up_volume_seal(vol_from) }
+                        .Ok(.None)
+                    },
+                }
+                held_ms = millis_since(held)
+                move out
+            }
+        }
+
+    match move commit_out {
+        .Ok(.Some((old_files, dropped))) => {
+            let _ = move dropped
+            history.remove_sealed_old_files_offlock(root, vol_from, old_files.view_of())
+            let took_ms = millis_since(began)
+            std.sys.Stdio.eprintln("vol_${vol_from} is sealed off-lock: took_ms=${took_ms} writer_waited_ms=${held_ms}")
+        },
+        .Ok(.None) => {
+            std.sys.Stdio.eprintln("vol_${vol_from} seal deferred after late write; will retry once drained")
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vol_${vol_from} seal commit failed: ${e}")
+        },
+    }
+}
+
 /// Sorts one run, puts it in its place and says how long the writer had to wait for that.
 priv fn sort_beside_the_writer(
     run: history.IndexRun,
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let began = std.sys.Clock.now()
@@ -77,11 +170,13 @@ priv fn sort_beside_the_writer(
     let why: Option<history.HistoryError> = try {
         let files = history.sort_index_run(run)?
         follow_the_writer(mut files, vol_from, hist_lock)?
-        let changed = hist_write_lock.with_mutex { _ =>
-            let held = std.sys.Clock.now()
-            let res = try change_the_logs(move files, vol_from, hist_lock)
-            held_ms = millis_since(held)
-            move res
+        let changed = hist_append_lock.with_mutex { _ =>
+            hist_write_lock.with_mutex { _ =>
+                let held = std.sys.Clock.now()
+                let res = try change_the_logs(move files, vol_from, hist_lock)
+                held_ms = millis_since(held)
+                move res
+            }
         }
         match move changed {
             // The old index in memory is thrown away here, where nobody waits for it.

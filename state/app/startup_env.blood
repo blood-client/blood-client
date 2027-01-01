@@ -19,7 +19,7 @@ pub const SERVER_MAX_MEMORY_MB: u64 = 65_536u64       // 64 GiB server process m
 pub const MAX_HOT_CACHE_MB: u64 = 32_768u64           // 32 GiB max hot-account RAM tier inside 64 GiB budget
 pub const MAX_SHREDSTREAM_SUBS: u64 = 65_536u64
 pub const MAX_VERIFY_WORKERS_ALLOWED: u64 = 64u64
-pub const STARTUP_ENV_VAR_COUNT: u64 = 25u64
+pub const STARTUP_ENV_VAR_COUNT: u64 = 27u64
 
 @derive(Eq)
 pub enum EnvVarKind {
@@ -1089,6 +1089,32 @@ pub fn validate_and_describe_startup_env(
         is_set: raw_older is .Some(_),
         effective: if eff_older.is_empty() { "(unset)" } else { move eff_older },
         notice: move older_notice,
+    })
+
+    // 26. SUMMARY_MOST_GB (Active — caps total persistent summary-row bytes on disk, default 600 GiB)
+    let raw_summary_gb = raw_env_opt("SUMMARY_MOST_GB")
+    let eff_summary_gb = match raw_summary_gb {
+        .Some(rs) => parse_strict_u64("SUMMARY_MOST_GB", rs, 0u64, MAX_SUMMARY_MOST_GB)?,
+        .None => {
+            if cfg.summary_most_gb > MAX_SUMMARY_MOST_GB {
+                fail AppError.Config {
+                    msg: "invalid SUMMARY_MOST_GB: value ${cfg.summary_most_gb} exceeds 0..=${MAX_SUMMARY_MOST_GB}",
+                }
+            }
+            cfg.summary_most_gb
+        },
+    }
+    let summary_eff: str = if eff_summary_gb == 0u64 {
+        "0 GiB (unlimited)"
+    } else {
+        "${eff_summary_gb} GiB"
+    }
+    entries.push(StartupEnvEntry {
+        name: "SUMMARY_MOST_GB",
+        kind: .Active,
+        is_set: raw_summary_gb is .Some(_),
+        effective: move summary_eff,
+        notice: "",
     })
 
     StartupEnvReport {

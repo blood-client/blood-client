@@ -306,7 +306,7 @@ priv fn reader_worker(move arg: M7ReaderArg) -> u64 needs { std.sys.Fs } {
         let view_ref = cell.load()
         let res: Result<PlainReadResult, AccountsError> = view_ref.with { v =>
             if v.slot() == 0u64 {
-                Result.Ok(PlainReadResult { slot: 0u64, accounts: [], absent_corrected: 0u64, warnings: [] })
+                Result.Ok(PlainReadResult { slot: 0u64, accounts: [], changed_slots: [], absent_corrected: 0u64, warnings: [] })
             } else {
                 try v.get_many_verified(keys.view_of(), v.slot(), 0u64, .None)
             }

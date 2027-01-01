@@ -372,6 +372,7 @@ pub fn ExactState.new(exact_slot: u64, base_slot: u64) -> ExactState {
         chain_blocks: Map.new(),
         chain_children: Map.new(),
         chain_reached: Map.new(),
+        chain_newest: 0u64,
         runtime: Map.new(),
         account_owners: Map.new(),
         account_slot: Map.new(),
@@ -602,6 +603,9 @@ priv fn chain_add(mut e: ExactState, slot: u64, parent: u64, blockhash: codec.Ke
     }
     existing.push(ChainBlock { parent, blockhash, complete, keys: move keys })
     e.chain_blocks.insert(slot, move existing)
+    if slot > e.chain_newest {
+        e.chain_newest = slot
+    }
 
     let edges = e.chain_children.get_cloned(parent) ?? []
     edges.push(ChainEdge { slot, complete })
@@ -613,6 +617,12 @@ priv fn chain_add(mut e: ExactState, slot: u64, parent: u64, blockhash: codec.Ke
 }
 
 priv fn chain_newest_slot(e: ExactState) -> Option<u64> {
+    if e.chain_blocks.is_empty() {
+        return .None
+    }
+    if e.chain_newest > 0u64 && e.chain_blocks.contains(e.chain_newest) {
+        return .Some(e.chain_newest)
+    }
     let best: u64 = 0
     let found = false
     for s in e.chain_blocks.keys_view() {
@@ -708,6 +718,7 @@ priv fn chain_restart(mut e: ExactState, new_from: u64) {
     e.chain_blocks.clear()
     e.chain_children.clear()
     e.chain_reached.clear()
+    e.chain_newest = 0u64
     e.exact_slot = new_from
     for pair in old_blocks {
         for blk in pair.1 {
@@ -818,6 +829,7 @@ pub fn ExactState.rewind_fork(mut e: ExactState, canonical_slot: u64) {
     e.chain_blocks.clear()
     e.chain_children.clear()
     e.chain_reached.clear()
+    e.chain_newest = 0u64
     for idx in 0..TOUCH_SHARDS {
         e.touch_shards[idx].clear()
     }
@@ -1598,6 +1610,9 @@ pub fn ExactState.set_lost_entry(mut e: ExactState, key: codec.Key, since: u64) 
 
 /// Clears all doubt entries from `e`.
 pub fn ExactState.clear_lost_entries(mut e: ExactState) {
+    if !e.lost.is_empty() || !e.last_layer.lost.is_empty() {
+        e.last_step_delta = .None
+    }
     e.lost.clear()
     e.last_layer.lost.clear()
 }
@@ -1944,6 +1959,7 @@ priv fn step_layer_exact_core(
 
     let old_x = e.exact_slot
     let prev_base = e.base_slot
+    e.last_step_delta = .None
     let last_is_known = e.last_layer.slot == old_x
     let told = !e.touch_full && chain_connects(e, slot)
     let can_follow = e.follows(base_slot, told) && (told || base_slot == old_x || last_is_known)
@@ -2277,11 +2293,18 @@ priv fn step_layer_exact_core(
             drop_opened.push(k)
         }
     }
+    let track_same_base_delta = prev_base == base_slot
+    let mut_opened: Map<codec.Key, bool> = Map.new()
+    let mut_acct: Map<codec.Key, bool> = Map.new()
+    let mut_closed: Map<codec.Key, bool> = Map.new()
+
     for k in drop_opened {
         let _ = e.opened.remove(k)
+        if track_same_base_delta { mut_opened.insert(k, true) }
     }
     for pair in newly_opened {
         e.opened.insert(pair.0, pair.1)
+        if track_same_base_delta { mut_opened.insert(pair.0, true) }
     }
 
     // =========================================================================
@@ -2336,11 +2359,21 @@ priv fn step_layer_exact_core(
         let _ = e.account_slot.remove(k)
         let _ = e.opened.remove(k)
         e.closed_accounts.insert(k, true)
+        if track_same_base_delta {
+            mut_acct.insert(k, true)
+            mut_opened.insert(k, true)
+            mut_closed.insert(k, true)
+        }
     }
     for k in explicit_closed_set.keys_view() {
         let _ = e.account_slot.remove(k)
         let _ = e.opened.remove(k)
         e.closed_accounts.insert(k, true)
+        if track_same_base_delta {
+            mut_acct.insert(k, true)
+            mut_opened.insert(k, true)
+            mut_closed.insert(k, true)
+        }
     }
 
     if prev_base != base_slot && last_is_known {
@@ -2362,14 +2395,21 @@ priv fn step_layer_exact_core(
         if live_set.contains(k) && !explicit_closed_set.contains(k) {
             e.account_slot.insert(k, slot)
             let _ = e.closed_accounts.remove(k)
+            if track_same_base_delta {
+                mut_acct.insert(k, true)
+                mut_closed.insert(k, true)
+            }
         }
     }
     for k in live_set.keys_view() {
         if !e.account_slot.contains(k) {
             let init_slot = pre_live_slots.get_cloned(k) ?? slot
             e.account_slot.insert(k, init_slot)
+            if track_same_base_delta { mut_acct.insert(k, true) }
         }
-        let _ = e.closed_accounts.remove(k)
+        if e.closed_accounts.remove(k).is_some() {
+            if track_same_base_delta { mut_closed.insert(k, true) }
+        }
     }
 
     // Settle unfinished layers whose slot <= this committed layer's slot.
@@ -2390,6 +2430,52 @@ priv fn step_layer_exact_core(
         for uk in drop_uk {
             let _ = e.unfinished_keys.remove(uk)
         }
+    }
+
+    if track_same_base_delta {
+        let last_keys_add: Vec<codec.Key> = []
+        for k in listed_set.keys_view() {
+            if !e.last_layer.keys.contains(k) { last_keys_add.push(k) }
+        }
+        let last_keys_del: Vec<codec.Key> = []
+        for k in e.last_layer.keys.keys_view() {
+            if !listed_set.contains(k) { last_keys_del.push(k) }
+        }
+        let account_slot_set: Vec<(codec.Key, u64)> = []
+        let account_slot_del: Vec<codec.Key> = []
+        for k in mut_acct.keys_view() {
+            match e.account_slot.get_cloned(k) {
+                .Some(v) => account_slot_set.push((k, v)),
+                .None => account_slot_del.push(k),
+            }
+        }
+        let closed_set: Vec<codec.Key> = []
+        let closed_del: Vec<codec.Key> = []
+        for k in mut_closed.keys_view() {
+            if e.closed_accounts.contains(k) { closed_set.push(k) } else { closed_del.push(k) }
+        }
+        let opened_set: Vec<(codec.Key, u64)> = []
+        let opened_del: Vec<codec.Key> = []
+        for k in mut_opened.keys_view() {
+            match e.opened.get_cloned(k) {
+                .Some(v) => opened_set.push((k, v)),
+                .None => opened_del.push(k),
+            }
+        }
+        e.last_step_delta = .Some(ExactStepDelta {
+            prev_exact_slot: old_x,
+            prev_base_slot: prev_base,
+            new_exact_slot: slot,
+            new_base_slot: base_slot,
+            account_slot_set: move account_slot_set,
+            account_slot_del: move account_slot_del,
+            closed_set: move closed_set,
+            closed_del: move closed_del,
+            opened_set: move opened_set,
+            opened_del: move opened_del,
+            last_keys_add: move last_keys_add,
+            last_keys_del: move last_keys_del,
+        })
     }
 
     e.last_layer = LastLayer {
@@ -2461,7 +2547,61 @@ pub fn ExactState.settle_doubts(
         }
     }
     e.last_layer.lost = clone_key_u64_map(e.lost)
+    if settled > 0u64 { e.last_step_delta = .None }
     .Some(settled)
+}
+
+/// Returns true if `settle_proven_doubts(snapshot_slot, ...)` will accept and settle doubts
+/// at `snapshot_slot` once full-store SIMD-0215 `LtHash` is cryptographically verified.
+pub fn ExactState.can_settle_proven_doubts(e: ExactState, snapshot_slot: u64) -> bool {
+    snapshot_slot > 0u64
+        && snapshot_slot < std.u64.MAX
+        && e.exact_slot > 0u64
+        && (snapshot_slot == e.base_slot || snapshot_slot == e.exact_slot)
+}
+
+/// Settles accounts in doubt after full-store SIMD-0215 `LtHash` over the entire `AccountStore`
+/// has been cryptographically verified against the chain's authoritative `accounts_lthash` at `exact_slot`.
+/// Unlike `settle_doubts`, this ALSO succeeds when `!e.covers_all()` (e.g., after an incremental-only
+/// start or `start_over`): proving the full-store `LtHash` at `exact_slot` cryptographically proves
+/// every account in the store is exact, so `full_slot` / `first_slot` are anchored at `snapshot_slot`,
+/// settled keys are updated in `account_slot` / `closed_accounts`, and all remaining entries in `lost`
+/// are cleared atomically.
+pub fn ExactState.settle_proven_doubts(
+    mut e: ExactState,
+    snapshot_slot: u64,
+    present_keys: [codec.Key],
+    closed_keys: [codec.Key],
+) -> Option<u64> {
+    if !e.can_settle_proven_doubts(snapshot_slot) {
+        return .None
+    }
+    if !e.covers_all() {
+        e.full_slot = snapshot_slot
+        e.first_slot = snapshot_slot.saturating_add(1u64)
+        if !exact_fits(e, snapshot_slot) {
+            push_step_bounded(mut e, Step { base: snapshot_slot, slot: e.exact_slot })
+        }
+    }
+    let settled: u64 = 0u64
+    for k in present_keys {
+        if e.lost.remove(k) is .Some(_) {
+            e.account_slot.insert(k, snapshot_slot)
+            let _ = e.closed_accounts.remove(k)
+            settled += 1u64
+        }
+    }
+    for k in closed_keys {
+        if e.lost.remove(k) is .Some(_) {
+            let _ = e.account_slot.remove(k)
+            e.closed_accounts.insert(k, true)
+            settled += 1u64
+        }
+    }
+    let extra_cleared = e.lost.len()
+    e.lost.clear()
+    e.last_layer.lost.clear()
+    .Some(settled + extra_cleared)
 }
 
 /// Settles accounts in doubt using a link layer `(link_base, link_slot]` ending at `e.base_slot`.
@@ -2478,6 +2618,7 @@ pub fn ExactState.settle_by_link(
     if !e.covers_all() || link_slot != e.base_slot {
         return .None
     }
+    e.last_step_delta = .None
     let listed_map: Map<codec.Key, bool> = Map.with_capacity(link_listed.len())
     for k in link_listed { listed_map.insert(k, true) }
     let closed_map: Map<codec.Key, bool> = Map.with_capacity(link_closed.len())
@@ -2597,6 +2738,7 @@ pub fn ExactState.settle_by_link(
         }
     }
     e.last_layer.lost = clone_key_u64_map(e.lost)
+    if settled > 0u64 { e.last_step_delta = .None }
     .Some(settled)
 }
 
@@ -2810,6 +2952,7 @@ pub fn ExactState.decode_meta(raw: [u8]) -> Option<ExactState> {
         chain_blocks: Map.new(),
         chain_children: Map.new(),
         chain_reached: Map.new(),
+        chain_newest: 0u64,
         runtime: move runtime,
         account_owners: Map.new(),
         account_slot: move account_slot,
@@ -2836,11 +2979,28 @@ pub fn ExactState.decode_meta(raw: [u8]) -> Option<ExactState> {
 }
 
 /// Atomically persists pre-encoded `EXS1` `ExactState` bytes to `<dir>/exact_state.bin`
-/// Completely off `chain_lock`.
+/// completely off `chain_lock`, and durably removes any superseded `<dir>/exact_state.delta`.
 pub fn save_exact_meta_bytes(dir: str, encoded: [u8]) needs { std.sys.Fs } fails { safe.SafeError } {
     if dir.is_empty() { return }
     let path = std.path.join(dir, EXACT_META_FILE)
     safe.write_atomic_durable(path, encoded)?
+    let delta_path = std.path.join(dir, EXACT_DELTA_FILE)
+    let rm_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(delta_path)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match rm_res {
+        .Ok(()) => {
+            let _ = try safe.sync_dir(dir)
+        },
+        .Err(e) => {
+            if !(e.kind is std.sys.IoKind.NotFound) {
+                let _ = try safe.truncate_log_tail(delta_path, 0u64)
+            }
+        },
+    }
 }
 
 /// Atomically persists `ExactState` metadata to `<dir>/exact_state.bin`.
@@ -2850,7 +3010,8 @@ pub fn save_exact_meta(dir: str, e: ExactState) needs { std.sys.Fs } fails { saf
     save_exact_meta_bytes(dir, encoded.view_of())?
 }
 
-/// Loads `<dir>/exact_state.bin` if present and valid, runs the one-time `58cdf0d` migration
+/// Loads `<dir>/exact_state.bin` if present and valid, replays any valid chained `EXD1` frames
+/// from `<dir>/exact_state.delta`, runs the one-time `58cdf0d` migration
 /// (`doubt_what_silence_has_closed`), and re-persists if any silenced accounts entered doubt.
 pub fn load_exact_meta(dir: str) -> Option<ExactState> needs { std.sys.Fs } {
     if dir.is_empty() { return .None }
@@ -2862,6 +3023,7 @@ pub fn load_exact_meta(dir: str) -> Option<ExactState> needs { std.sys.Fs } {
     }
     let .Some(raw) = move raw_opt else { return .None }
     let .Some(ex) = ExactState.decode_meta(raw.view_of()) else { return .None }
+    let _ = replay_exact_delta_file(dir, mut ex)
     let need_save = !ex.silenced_checked
     let _ = ex.doubt_what_silence_has_closed()
     if need_save {

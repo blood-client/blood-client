@@ -1,0 +1,587 @@
+/// Real Solana mainnet 10-volume end-to-end proof, crash-at-every-step resilience proof,
+/// and real mainnet bytes-per-transaction measurement for Package 1 (summary rows that
+/// outlive their blocks).
+///
+/// Fixture `pkg/rpc-chain/fixtures/mainnet_summary_blocks.jsonl` contains 11 real consecutive
+/// finalized Solana mainnet blocks (slots 488517457..488517467) with real base64 wire
+/// transactions (Legacy, V0, V1), real fees, real custom instruction errors, real lamport
+/// balances, and real SPL/Token-2022 token balances fetched read-only from mainnet RPC.
+namespace rpc_chain
+
+priv struct MainnetTxBaseline {
+    sig: codec.Signature
+    slot: u64
+    place: u32
+    block_time: Option<i64>
+    payer: Option<codec.Key>
+    gt_fee: Option<u64>
+    gt_err: codec.JsonValue
+    has_effects: bool
+}
+
+priv fn mn_at(v: codec.JsonValue, idx: u64) -> codec.JsonValue {
+    json_at_cloned(v, idx) ?? .Null
+}
+
+priv fn mn_parse_u64_arr(v: codec.JsonValue) -> Vec<u64> {
+    match v {
+        .Array(xs) => {
+            let out: Vec<u64> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push(xs[i].as_u64() ?? 0u64)
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn mn_json_to_str(v: codec.JsonValue) -> str {
+    let buf = std.bytes.Bytes.new()
+    codec.json_write(v, mut buf)
+    std.bytes.Bytes.into_str(move buf) ?? "null"
+}
+
+priv fn mn_confirm_two_peers(
+    mut h: history.HistoryStore,
+    slot: u64,
+    bh: codec.Key,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let pfx: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pfx[i] = sig.bytes[i] }
+    let e2: Option<str> = match err_json { .Some(s) => .Some(s.clone()), .None => .None }
+    h.record_peer_result("mainnet-peer-1", slot, bh, pfx, err_json)
+    h.record_peer_result("mainnet-peer-2", slot, bh, pfx, e2)
+}
+
+priv fn mn_split_lines(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if raw[i] == '\n' {
+            let end = if i > start && raw[i - 1u64] == '\r' { i - 1u64 } else { i }
+            if end > start {
+                if (try std.bytes.to_str(raw[start..end])) is .Ok(line) {
+                    out.push(move line)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        if (try std.bytes.to_str(raw[start..n])) is .Ok(line) {
+            out.push(move line)
+        }
+    }
+    out
+}
+
+priv fn mn_ingest_block_json(
+    mut hist: history.HistoryStore,
+    line: str,
+    skip_effect_rank_mod: u64,
+    mut loaded_sigs: Vec<(codec.Signature, u64, u32, Option<i64>, Option<codec.Key>, bool)>,
+) -> u64 needs { std.sys.Fs } {
+    let .Ok(obj) = try codec.json_parse(std.bytes.of_str(line).view_of()) else {
+        assert false
+        return 0u64
+    }
+    let slot = json_field(obj, "slot").as_u64() ?? 0u64
+    let parent_slot = json_field(obj, "parentSlot").as_u64() ?? slot.saturating_sub(1u64)
+    let bh = match json_field(obj, "blockhash").as_str() {
+        .Some(s) => match try codec.key_from_base58(s) { .Ok(k) => k, .Err(_) => test_hash(slot) },
+        .None => test_hash(slot),
+    }
+    let pbh = match json_field(obj, "parentBlockhash").as_str() {
+        .Some(s) => match try codec.key_from_base58(s) { .Ok(k) => k, .Err(_) => test_hash(parent_slot) },
+        .None => test_hash(parent_slot),
+    }
+    let block_time: Option<i64> = match json_field(obj, "blockTime") {
+        .Int(t) => .Some(t),
+        .Uint(u) => .Some(u.cast_signed()),
+        _ => .None,
+    }
+    let block_height = json_field(obj, "blockHeight").as_u64() ?? slot
+    let total_tx_count = (json_field(obj, "totalTxCount").as_u64() ?? 0u64).to_u32()
+
+    let txs_val = json_field(obj, "txs")
+    let tx_count = json_array_len(txs_val) ?? 0u64
+
+    let stored_txs: Vec<history.StoredTxRecord> = Vec.with_capacity(tx_count)
+    let addr_ranks: std.Map<codec.Key, Vec<u32>> = std.Map.new<codec.Key, Vec<u32>>()
+    let pending_effs: Vec<(u32, codec.Signature, Option<str>, Option<history.TxEffect>)> = Vec.with_capacity(tx_count)
+
+    for ti in 0u64..tx_count {
+        let txo = mn_at(txs_val, ti)
+        let rank = (json_field(txo, "rank").as_u64() ?? ti).to_u32()
+        let raw_b64 = json_field(txo, "rawBase64").as_str() ?? ""
+        let .Ok(raw_bytes) = try codec.base64_decode(raw_b64) else { continue }
+        let .Ok(ptx) = try codec.parse_transaction(raw_bytes.view_of()) else { continue }
+        if ptx.signatures.is_empty() || codec.tx_is_vote(ptx) {
+            continue
+        }
+        let sig = ptx.signatures[0]
+        let payer_opt: Option<codec.Key> = if !ptx.account_keys.is_empty() {
+            .Some(ptx.account_keys[0])
+        } else {
+            .None
+        }
+        for ki in 0u64..ptx.account_keys.len() {
+            let k = ptx.account_keys[ki]
+            let idx_slot = addr_ranks.ensure(k, [])
+            addr_ranks.with_value_mut(idx_slot, { mut v => v.push(rank) })
+        }
+
+        let err_v = json_field(txo, "err")
+        let err_opt: Option<str> = if err_v is .Null { .None } else { .Some(mn_json_to_str(err_v)) }
+        let fee = json_field(txo, "fee").as_u64() ?? 5_000u64
+        let skip_eff = skip_effect_rank_mod > 0u64 && (ti % skip_effect_rank_mod == skip_effect_rank_mod - 1u64)
+
+        let eff_opt: Option<history.TxEffect> = if skip_eff {
+            .None
+        } else {
+            let pre_b = mn_parse_u64_arr(json_field(txo, "preBalances"))
+            let post_b = mn_parse_u64_arr(json_field(txo, "postBalances"))
+            let pre_tb = mn_json_to_str(json_field(txo, "preTokenBalances"))
+            let post_tb = mn_json_to_str(json_field(txo, "postTokenBalances"))
+            .Some(history.TxEffect {
+                fee,
+                err_json: match err_opt { .Some(s) => .Some(s.clone()), .None => .None },
+                pre_balances: move pre_b,
+                post_balances: move post_b,
+                pre_token_balances_json: move pre_tb,
+                post_token_balances_json: move post_tb,
+                log_messages: .None,
+                inner_instructions_json: .None,
+                compute_units: .None,
+                return_data_json: .None,
+                verified: true,
+            })
+        }
+
+        stored_txs.push(history.StoredTxRecord {
+            rank,
+            signature: sig,
+            raw_tx: move raw_bytes,
+            has_memo: false,
+        })
+        pending_effs.push((rank, sig, move err_opt, move eff_opt))
+        loaded_sigs.push((sig, slot, rank, block_time, payer_opt, !skip_eff))
+    }
+
+    let touched: Vec<(codec.Key, Vec<u32>)> = []
+    let akeys = addr_ranks.keys()
+    for i in 0u64..akeys.len() {
+        let k = akeys[i]
+        if addr_ranks.get_cloned(k) is .Some(rs) {
+            touched.push((k, move rs))
+        }
+    }
+
+    let blk = history.StoredBlockRecord {
+        slot,
+        parent_slot,
+        blockhash: bh,
+        parent_blockhash: pbh,
+        block_time,
+        block_height,
+        total_tx_count,
+        generation: 1u32,
+        txs: move stored_txs,
+    }
+    match try hist.put_block(blk, touched) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let eff_batch: Vec<(u32, history.TxEffect)> = Vec.with_capacity(pending_effs.len())
+    for i in 0u64..pending_effs.len() {
+        let rank = pending_effs[i].0
+        let sig = pending_effs[i].1
+        let err_c: Option<str> = match pending_effs[i].2 { .Some(s) => .Some(s.clone()), .None => .None }
+        mn_confirm_two_peers(mut hist, slot, bh, sig, err_c)
+        if pending_effs[i].3 is .Some(eff) {
+            eff_batch.push((rank, eff.clone()))
+        }
+    }
+    if !eff_batch.is_empty() {
+        match try hist.put_block_effects_batch(slot, eff_batch.view_of()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+    }
+    slot
+}
+
+test "mainnet proof: 10 real mainnet volumes summarized, dropped, and every non-vote tx verified against pre-drop getTransaction" {
+    provide { std.sys.Host } {
+    let fixture_path = "pkg/rpc-chain/fixtures/mainnet_summary_blocks.jsonl"
+    let raw_bytes = std.sys.Fs.read_regular_bounded(fixture_path, 4_194_304u64)?
+    let lines = mn_split_lines(raw_bytes.view_of())
+    assert lines.len() == 11u64
+
+    let tmp = std.r#test.TempDir.with_prefix("mainnet-10vol-")?
+    defer tmp.close_quiet()
+
+    let store = accounts.AccountStore.open(std.path.join(tmp.path(), "accounts"))?
+    // 1 slot per volume -> 10 full real mainnet volumes + 1 active sentinel volume!
+    let hist = history.HistoryStore.open_with_volume_slots(std.path.join(tmp.path(), "history"), 0u64, 1u64)?
+    hist.set_require_summary_before_drop(true)
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let vol_slots: Vec<u64> = []
+    let all_loaded: Vec<(codec.Signature, u64, u32, Option<i64>, Option<codec.Key>, bool)> = []
+    for li in 0u64..lines.len() {
+        // Skip effects on 1 tx per volume (index 11) to also prove Rule 3 unknown-stays-unknown on real mainnet txs!
+        let skip_mod: u64 = if li < 10u64 { 12u64 } else { 0u64 }
+        let s = mn_ingest_block_json(mut hist, lines[li], skip_mod, mut all_loaded)
+        vol_slots.push(s)
+    }
+    let sentinel_slot = vol_slots[10]
+    let exact = tap.ExactState.new(sentinel_slot, sentinel_slot)
+
+    // 1. BEFORE dropping any of the 10 volumes, record `getTransaction` for EVERY non-vote tx in volumes 0..10!
+    let baselines: Vec<MainnetTxBaseline> = []
+    for i in 0u64..all_loaded.len() {
+        let (sig, slot, place, bt, payer, has_eff) = all_loaded[i]
+        if slot == sentinel_slot { continue }
+        let gt = dispatch_chain_method(
+            "getTransaction",
+            .Array([
+                .Str(codec.sig_to_base58(sig)),
+                .Object([("encoding", .Str("json")), ("maxSupportedTransactionVersion", .Uint(1))]),
+            ]),
+            store, mut hist, exact, bmanifest, sched,
+        )?
+        assert !(gt is .Null)
+        assert json_field(gt, "slot") == .Uint(slot)
+        let meta = json_field(gt, "meta")
+        assert !(meta is .Null)
+        let gt_fee = json_field(meta, "fee").as_u64()
+        let gt_err = json_field(meta, "err")
+        baselines.push(MainnetTxBaseline {
+            sig,
+            slot,
+            place,
+            block_time: bt,
+            payer,
+            gt_fee,
+            gt_err: move gt_err,
+            has_effects: has_eff,
+        })
+    }
+    assert baselines.len() >= 100u64
+
+    // 2. Build all 10 summary volumes (while full volumes + effects are still present!) and drop ALL 10 full volumes!
+    for vi in 0u64..10u64 {
+        let vf = vol_slots[vi]
+        assert hist.build_summary_for_volume(vf)?
+        assert hist.has_summary_for_volume(vf)
+    }
+    assert hist.summary_volume_count() == 10u64
+
+    for _ in 0u64..10u64 {
+        let dropped = hist.drop_oldest_volume()?
+        assert dropped is .Some(_)
+    }
+    assert hist.first_available_slot() == sentinel_slot
+
+    // Reopen from disk to prove 100% crash-safe persistence across restart!
+    let hist2 = history.HistoryStore.open_with_volume_slots(std.path.join(tmp.path(), "history"), 0u64, 1u64)?
+    assert hist2.summary_volume_count() == 10u64
+    assert hist2.first_available_slot() == sentinel_slot
+
+    // 3. Find EVERY SINGLE non-vote tx across all 10 dropped volumes via all 3 doors & compare EVERY field!
+    let checked_addrs: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+    for bi in 0u64..baselines.len() {
+        let b = baselines[bi]
+        let sig_b58 = codec.sig_to_base58(b.sig)
+
+        // (a) `getTransaction` MUST remain unchanged (returns null after full volumes drop)!
+        let gt_after = dispatch_chain_method(
+            "getTransaction",
+            .Array([.Str(sig_b58.clone()), .Object([("maxSupportedTransactionVersion", .Uint(1))])]),
+            store, mut hist2, exact, bmanifest, sched,
+        )?
+        assert gt_after == .Null
+
+        // (b) `GET /state/tx/<sig>` returns exact `"summary"` matching pre-drop `getTransaction`!
+        let rest_tx = format_rest_state_tx(sig_b58.clone(), mut hist2)
+        assert rest_tx.status == 200u16
+        assert json_field(rest_tx.body, "found") == .Bool(true)
+        assert json_field(rest_tx.body, "slot") == .Uint(b.slot)
+        assert json_field(rest_tx.body, "execVerified") == .Bool(true)
+        assert json_field(rest_tx.body, "err") == b.gt_err
+
+        let sum = json_field(rest_tx.body, "summary")
+        assert json_field(sum, "slot") == .Uint(b.slot)
+        assert json_field(sum, "place") == .Uint(b.place.to_u64())
+        match b.block_time {
+            .Some(t) => assert json_field(sum, "blockTime") == .Int(t),
+            .None => assert json_field(sum, "blockTime") == .Null,
+        }
+        match b.payer {
+            .Some(pk) => assert json_field(sum, "payer") == .Str(codec.key_to_base58(pk)),
+            .None => assert json_field(sum, "payer") == .Null,
+        }
+        if b.has_effects {
+            match b.gt_fee {
+                .Some(f) => assert json_field(sum, "fee") == .Uint(f),
+                .None => {},
+            }
+        } else {
+            // Rule 3: unknown balance effects MUST be null, NEVER zero and NEVER a guess!
+            assert json_field(sum, "other") == .Null
+            assert json_field(sum, "lamports") == .Null
+            assert json_field(sum, "mint") == .Null
+            assert json_field(sum, "amount") == .Null
+        }
+        assert json_field(sum, "err") == b.gt_err
+        let kind_s = json_field(sum, "kind").as_str() ?? ""
+        assert !kind_s.is_empty()
+
+        // (c) `getSignatureStatuses(searchTransactionHistory: true)` matches pre-drop slot & err exactly!
+        let st_yes = dispatch_chain_method(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(sig_b58.clone())]), .Object([("searchTransactionHistory", .Bool(true))])]),
+            store, mut hist2, exact, bmanifest, sched,
+        )?
+        let st_item = mn_at(json_field(st_yes, "value"), 0u64)
+        assert json_field(st_item, "slot") == .Uint(b.slot)
+        assert json_field(st_item, "confirmations") == .Null
+        assert json_field(st_item, "confirmationStatus") == .Str("finalized")
+        assert json_field(st_item, "err") == b.gt_err
+        if b.gt_err is .Null {
+            assert json_field(json_field(st_item, "status"), "Ok") == .Null
+        } else {
+            assert json_field(json_field(st_item, "status"), "Err") == b.gt_err
+        }
+
+        // `getSignatureStatuses` WITHOUT `searchTransactionHistory` returns null!
+        let st_no = dispatch_chain_method(
+            "getSignatureStatuses",
+            .Array([.Array([.Str(sig_b58.clone())])]),
+            store, mut hist2, exact, bmanifest, sched,
+        )?
+        assert mn_at(json_field(st_no, "value"), 0u64) == .Null
+
+        // (d) `GET /state/signatures/<payer>` finds this tx with `"older": true` and `"complete": false`!
+        if b.payer is .Some(pk) {
+            let sigs_resp = format_rest_state_signatures(codec.key_to_base58(pk), .None, .None, .Some(500u64), exact, mut hist2)
+            assert sigs_resp.status == 200u16
+            assert json_field(sigs_resp.body, "complete") == .Bool(false)
+            let arr = json_field(sigs_resp.body, "signatures")
+            let arr_len = json_array_len(arr) ?? 0u64
+            let found_sig = false
+            for ai in 0u64..arr_len {
+                let it = mn_at(arr, ai)
+                if json_field(it, "signature") == .Str(sig_b58.clone()) {
+                    assert json_field(it, "slot") == .Uint(b.slot)
+                    assert json_field(it, "older") == .Bool(true)
+                    assert json_field(it, "err") == b.gt_err
+                    found_sig = true
+                    break
+                }
+            }
+            assert found_sig
+
+            // Also check `getSignaturesForAddress` stays unchanged (does NOT include dropped summary txs)!
+            if !checked_addrs.contains(pk) {
+                checked_addrs.insert(pk, true)
+                let gsfa = dispatch_chain_method(
+                    "getSignaturesForAddress",
+                    .Array([.Str(codec.key_to_base58(pk)), .Object([("limit", .Uint(100))])]),
+                    store, mut hist2, exact, bmanifest, sched,
+                )?
+                let g_len = json_array_len(gsfa) ?? 0u64
+                for gi in 0u64..g_len {
+                    let g_slot = json_field(mn_at(gsfa, gi), "slot").as_u64() ?? 0u64
+                    assert g_slot >= sentinel_slot
+                }
+            }
+        }
+    }
+    }
+}
+
+test "mainnet crash resilience and size budget: crash at every step + real mainnet <= 100 bytes/tx" {
+    provide { std.sys.Host } {
+    // Part 1: Crash/kill resilience at EVERY step on real mainnet blocks
+    let fixture_path = "pkg/rpc-chain/fixtures/mainnet_summary_blocks.jsonl"
+    let fix_bytes = std.sys.Fs.read_regular_bounded(fixture_path, 4_194_304u64)?
+    let fix_lines = mn_split_lines(fix_bytes.view_of())
+    assert fix_lines.len() >= 3u64
+
+    let ctmp = std.r#test.TempDir.with_prefix("mainnet-crash-steps-")?
+    defer ctmp.close_quiet()
+    let chist_dir = std.path.join(ctmp.path(), "history")
+    let ch = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    ch.set_require_summary_before_drop(true)
+    let c_loaded: Vec<(codec.Signature, u64, u32, Option<i64>, Option<codec.Key>, bool)> = []
+    let s0 = mn_ingest_block_json(mut ch, fix_lines[0], 0u64, mut c_loaded)
+    let s1 = mn_ingest_block_json(mut ch, fix_lines[1], 0u64, mut c_loaded)
+    let _s2 = mn_ingest_block_json(mut ch, fix_lines[2], 0u64, mut c_loaded)
+    let sig_s0 = c_loaded[0].0
+
+    let sum_dir = std.path.join(chist_dir, "summaries")
+    std.sys.Fs.make_dir_all(sum_dir)?
+
+    // Step 1: Crash leaving half-written temp file before atomic rename -> cleaned on reopen, vol NOT dropped!
+    let tmp_orphan = std.path.join(sum_dir, "vol_${s0}.bsum.tmp")
+    let partial: [u8; 16] = [66u8, 83u8, 85u8, 77u8, 1u8, 0u8, 0u8, 0u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8]
+    std.sys.Fs.write(tmp_orphan, partial[0..16].to_vec())?
+    let ch1 = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    ch1.set_require_summary_before_drop(true)
+    assert (try std.sys.Fs.exists(tmp_orphan)) == .Ok(false)
+    assert !ch1.has_summary_for_volume(s0)
+    assert ch1.drop_oldest_volume()? == .None
+
+    // Step 2: Crash right AFTER atomic `.bsum` rename BEFORE full volume drop -> reopen sees valid summary & allows drop!
+    assert ch1.build_summary_for_volume(s0)?
+    let bsum_path = std.path.join(sum_dir, "vol_${s0}.bsum")
+    let valid_bsum = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(bsum_path, 67_108_864u64)?)
+    let ch2 = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    ch2.set_require_summary_before_drop(true)
+    assert ch2.has_summary_for_volume(s0)
+    assert ch2.get_tx_summary(sig_s0)? is .Some(_)
+
+    // Step 3: Truncation at 10%, 50%, and `len - 1` bytes -> rejected cleanly on reopen, full volume protected!
+    let cuts: [u64; 3] = [valid_bsum.len() / 10u64, valid_bsum.len() / 2u64, valid_bsum.len() - 1u64]
+    for ci in 0u64..3u64 {
+        std.sys.Fs.write(bsum_path, valid_bsum.view_of()[0u64..cuts[ci]].to_vec())?
+        let ch_cut = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+        ch_cut.set_require_summary_before_drop(true)
+        assert !ch_cut.has_summary_for_volume(s0)
+        assert ch_cut.drop_oldest_volume()? == .None
+    }
+
+    // Step 4: 1-bit flip in footer CRC -> rejected on open; 1-bit flip in sig page -> rejected on lookup!
+    let bad_foot = valid_bsum.clone()
+    let fidx = bad_foot.len() - 6u64
+    bad_foot[fidx] = bad_foot[fidx] ^ 0x80u8
+    std.sys.Fs.write(bsum_path, bad_foot)?
+    let ch_bf = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    assert !ch_bf.has_summary_for_volume(s0)
+
+    let bad_sig = valid_bsum.clone()
+    bad_sig[30] = bad_sig[30] ^ 0x04u8
+    std.sys.Fs.write(bsum_path, bad_sig)?
+    let ch_bs = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    assert (try ch_bs.get_tx_summary(sig_s0)) is .Err(_)
+
+    // Step 5: Clean rebuild after corruption, then drop vol s0 -> summary answers exact row!
+    let _ = try std.sys.Fs.remove(bsum_path)
+    let ch_ok = history.HistoryStore.open_with_volume_slots(chist_dir, 0u64, 1u64)?
+    ch_ok.set_require_summary_before_drop(true)
+    assert ch_ok.build_summary_for_volume(s0)?
+    assert ch_ok.drop_oldest_volume()? == .Some(s1)
+    assert ch_ok.get_tx_summary(sig_s0)? is .Some(_)
+
+    // Part 2: Optional real mainnet multi-block size budget measurement (<= 100 bytes/tx
+    // including ALL indexes & tables) when BLOOD_MAINNET_50_FIXTURE is set in the environment.
+    let full_50_path = match std.sys.Env.var("BLOOD_MAINNET_50_FIXTURE") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if full_50_path.is_empty() || (try std.sys.Fs.exists(full_50_path)) != .Ok(true) {
+        return
+    }
+
+    let full_mode = match std.sys.Env.var("BLOOD_MAINNET_FULL50") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let t0 = std.perf.now_ns()
+    let raw_bytes = std.sys.Fs.read_regular_bounded(full_50_path, 134_217_728u64)?
+    let lines = mn_split_lines(raw_bytes.view_of())
+    let use_blocks: u64 = if full_mode { lines.len() } else { std.num.min(lines.len(), 8u64) }
+    let vol_span: u64 = if full_mode { 5u64 } else { 4u64 }
+
+    // Measure multi-volume + 1 combined volume!
+    let tmp10 = std.r#test.TempDir.with_prefix("mainnet-budget-")?
+    defer tmp10.close_quiet()
+    let h10 = history.HistoryStore.open_with_volume_slots(tmp10.path(), 0u64, vol_span)?
+    let all_sigs: Vec<(codec.Signature, u64, u32, Option<i64>, Option<codec.Key>, bool)> = []
+    let first_slot: u64 = 0u64
+    for li in 0u64..use_blocks {
+        let s = mn_ingest_block_json(mut h10, lines[li], 0u64, mut all_sigs)
+        if li == 0u64 { first_slot = s }
+    }
+    let t1 = std.perf.now_ns()
+    let vfrom_start = (first_slot / vol_span) * vol_span
+    let max_vols = (use_blocks / vol_span) + 2u64
+    let built_vols: u64 = 0u64
+    for vi in 0u64..max_vols {
+        let vf = vfrom_start + vi * vol_span
+        if h10.build_summary_for_volume(vf)? {
+            built_vols += 1u64
+        }
+    }
+    let t2 = std.perf.now_ns()
+    let total_rows = all_sigs.len()
+    let total_bytes_multi = h10.summary_total_bytes()
+    assert total_rows > 0u64
+    assert built_vols >= 2u64
+    // Hard size budget: <= 100.00 bytes/tx!
+    assert total_bytes_multi <= total_rows * 100u64
+
+    // Combine into 1 volume and inspect exact per-section byte breakdown from real Blood `SummaryVolumeMeta`!
+    let combined_rows: Vec<history.TxSummaryRow> = Vec.with_capacity(total_rows)
+    let empty_alts: std.Map<codec.Key, Vec<codec.Key>> = std.Map.new<codec.Key, Vec<codec.Key>>()
+    for vi in 0u64..max_vols {
+        let vf = vfrom_start + vi * vol_span
+        if h10.prepare_volume_summary_job(vf) is .Some(job) {
+            let blks = history.unpack_summary_job_range_offlock(job, 0u64, job.rows.len())?
+            history.summarize_unpacked_blocks_into(job, blks.view_of(), empty_alts, mut combined_rows)
+        }
+    }
+    assert combined_rows.len() == total_rows
+    let tmp1 = std.r#test.TempDir.with_prefix("mainnet-1vol-meta-")?
+    defer tmp1.close_quiet()
+    let m1 = history.write_summary_volume_atomic(tmp1.path(), vfrom_start, move combined_rows, true)?
+    let t3 = std.perf.now_ns()
+    assert m1.file_len <= total_rows * 100u64
+
+    if full_mode {
+        let sigs_b = m1.sig_idx_offset - m1.sigs_offset
+        let sidx_b = m1.bloom_offset - m1.sig_idx_offset
+        let bloom_b = m1.bloom_len
+        let addrs_b = m1.mints_offset - m1.addrs_offset
+        let mints_b = m1.errs_offset - m1.mints_offset
+        let errs_b = m1.errs_len
+        let rows_b = m1.postings_offset - m1.rows_offset
+        let post_dir_foot_b = m1.file_len - m1.postings_offset
+        let hdr_b = m1.sigs_offset
+
+        let multi_bpt100 = (total_bytes_multi * 100u64) / total_rows
+        let one_bpt100 = (m1.file_len * 100u64) / total_rows
+        let rb = std.bytes.Bytes.new()
+        rb.push_str("REAL BLOOD BSUM v1 MEASUREMENT OVER ${use_blocks} REAL MAINNET BLOCKS\n")
+        rb.push_str("Non-vote transactions: ${total_rows}\n")
+        rb.push_str("10-volume mode (${built_vols} tiny 5-block volumes): total_bytes=${total_bytes_multi}, avg=${multi_bpt100 / 100u64}.${multi_bpt100 % 100u64} bytes/tx\n")
+        rb.push_str("1-volume mode (50-block volume): total_bytes=${m1.file_len}, avg=${one_bpt100 / 100u64}.${one_bpt100 % 100u64} bytes/tx\n")
+        rb.push_str("Tables: unique_addrs=${m1.addr_count}, unique_mints=${m1.mint_count}, unique_errs=${m1.err_count}\n")
+        rb.push_str("Section breakdown (1-volume mode):\n")
+        rb.push_str("  header: ${hdr_b} B\n")
+        rb.push_str("  sigs (64B + page CRCs): ${sigs_b} B (${(sigs_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  sig_idx (sorted prefix4 + delta row_id): ${sidx_b} B (${(sidx_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  sig_bloom (10-bit/key): ${bloom_b} B (${(bloom_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  addrs (32B sorted): ${addrs_b} B (${(addrs_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  mints (32B sorted): ${mints_b} B (${(mints_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  errs (zstd exact JSON): ${errs_b} B (${(errs_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  rows (512-row columnar zstd): ${rows_b} B (${(rows_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("  postings + addr_bloom + dir + footer: ${post_dir_foot_b} B (${(post_dir_foot_b * 100u64) / total_rows} / 100 B/tx)\n")
+        rb.push_str("Timing (debug build): ingest_ms=${(t1 - t0) / 1_000_000u64}, build_10vol_ms=${(t2 - t1) / 1_000_000u64}, encode_1vol_ms=${(t3 - t2) / 1_000_000u64}\n")
+        let rpt_path = match std.sys.Env.var("BLOOD_MAINNET_REPORT_OUT") {
+            .Some(v) => v.trim().clone(),
+            .None => "",
+        }
+        if !rpt_path.is_empty() {
+            std.sys.Fs.write(rpt_path, std.bytes.Bytes.into_vec(move rb))?
+        }
+    }
+    }
+}

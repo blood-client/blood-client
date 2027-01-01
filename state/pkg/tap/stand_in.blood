@@ -33,6 +33,7 @@ pub fn ExactState.stand_in(e: ExactState) -> ExactState {
         if e.chain_children.get_cloned(parent) is .Some(edges) { s.chain_children.insert(parent, move edges) }
     }
     for at in e.chain_reached.keys_view() { s.chain_reached.insert(at, true) }
+    s.chain_newest = e.chain_newest
     for table in e.appended_tables.keys_view() {
         if e.appended_tables.get_cloned(table) is .Some(entries) { s.appended_tables.insert(table, move entries) }
     }

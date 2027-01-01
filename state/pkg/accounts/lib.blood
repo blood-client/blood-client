@@ -109,6 +109,12 @@ pub struct AccountStore {
     priv views_since: u64 = 1u64
     priv shard_versions: Vec<u64> = []
     priv log_changes: Vec<(u64, codec.Key)> = []
+    // O(1) per-shard dirty & per-segment pinning tracking + persisted compaction state (`compaction.blood`).
+    priv shard_dirty_keys: Vec<u64> = []
+    priv shard_dirty_bytes: Vec<u64> = []
+    priv seg_shard_live_bytes: Map<u64, Vec<u64>> = Map.new()
+    priv compact_state: AccountCompactState = AccountCompactState.empty()
+    priv persist_fingerprints_per_layer: bool = true
 }
 
 pub fn io_to_accounts_error(op: str, e: std.sys.IoError) -> AccountsError {
@@ -395,6 +401,166 @@ priv fn option_account_norm_eq(a: Option<codec.StoredAccount>, b: Option<codec.S
         },
         .None => false,
     }
+}
+
+priv fn read_account_from_committed_with_slot(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    key: codec.Key,
+) -> (Option<codec.StoredAccount>, Option<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    if log_index.get_cloned(key) is .Some(loc) {
+        if loc.closed {
+            return (.None, .Some(loc.slot))
+        }
+        return (read_log_record_at(dir, loc)?, .Some(loc.slot))
+    }
+    let sh: u64 = key_shard(key)
+    match shards[sh] {
+        .Some(meta) => base_shard_get_with_slot(dir, meta, key)?,
+        .None => (.None, .None),
+    }
+}
+
+priv fn read_account_with_front_and_slot(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    key: codec.Key,
+) -> (Option<codec.StoredAccount>, Option<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    if layer_front is .Some(lf) {
+        if lf.overlay.get_view(key) is .Some(acc_opt) {
+            return (clone_option_account_normalized(acc_opt), .Some(lf.slot))
+        }
+    }
+    read_account_from_committed_with_slot(dir, shards, log_index, key)?
+}
+
+priv fn read_many_with_front_and_slots(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    keys: [codec.Key],
+) -> (Vec<Option<codec.StoredAccount>>, Vec<Option<u64>>) needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = keys.len()
+    let out: Vec<Option<codec.StoredAccount>> = Vec.with_capacity<Option<codec.StoredAccount>>(n)
+    let out_slots: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    if n == 0u64 {
+        return (move out, move out_slots)
+    }
+    if n == 1u64 {
+        let (acc, sl) = read_account_with_front_and_slot(dir, shards, log_index, layer_front, keys[0])?
+        out.push(move acc)
+        out_slots.push(sl)
+        return (move out, move out_slots)
+    }
+
+    let log_reqs: Vec<BatchLogReq> = Vec.new<BatchLogReq>()
+    let base_reqs: Vec<BatchBaseReq> = Vec.new<BatchBaseReq>()
+    let i: u64 = 0u64
+    while i < n {
+        let k: codec.Key = keys[i]
+        let resolved: bool = false
+        if layer_front is .Some(lf) {
+            if lf.overlay.get_view(k) is .Some(acc_opt) {
+                out.push(clone_option_account_normalized(acc_opt))
+                out_slots.push(.Some(lf.slot))
+                resolved = true
+            }
+        }
+        if !resolved {
+            out.push(.None)
+            if log_index.get_cloned(k) is .Some(loc) {
+                out_slots.push(.Some(loc.slot))
+                if !loc.closed {
+                    log_reqs.push(BatchLogReq {
+                        segment: loc.segment,
+                        offset: loc.offset,
+                        len: loc.len,
+                        out_idx: i,
+                    })
+                }
+            } else {
+                out_slots.push(.None)
+                let sh: u64 = key_shard(k)
+                if shards[sh] is .Some(_) {
+                    base_reqs.push(BatchBaseReq {
+                        shard: sh,
+                        key: k,
+                        out_idx: i,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 1. Batch-read Change Log entries grouped by `(segment, offset)` (one open per segment).
+    if log_reqs.len() > 0u64 {
+        log_reqs.sort_by { a, b =>
+            if a.segment < b.segment { std.Ordering.Less }
+            else if a.segment > b.segment { std.Ordering.Greater }
+            else if a.offset < b.offset { std.Ordering.Less }
+            else if a.offset > b.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let li: u64 = 0u64
+        let ln: u64 = log_reqs.len()
+        while li < ln {
+            let seg: u64 = log_reqs[li].segment
+            let run_end: u64 = li + 1u64
+            while run_end < ln && log_reqs[run_end].segment == seg {
+                run_end += 1u64
+            }
+            let locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(run_end - li)
+            let k: u64 = li
+            while k < run_end {
+                locs.push((log_reqs[k].offset, log_reqs[k].len))
+                k += 1u64
+            }
+            let decoded: Vec<Option<codec.StoredAccount>> =
+                read_log_records_in_segment(dir, seg, locs.view_of())?
+            let d: u64 = 0u64
+            for acc_opt in move decoded {
+                let target_idx: u64 = log_reqs[li + d].out_idx
+                out[target_idx] = move acc_opt
+                d += 1u64
+            }
+            li = run_end
+        }
+    }
+
+    // 2. Batch-read Base shard entries & write slots grouped by `(shard, key)`.
+    if base_reqs.len() > 0u64 {
+        base_reqs.sort_by { a, b =>
+            if a.shard < b.shard { std.Ordering.Less }
+            else if a.shard > b.shard { std.Ordering.Greater }
+            else { compare_keys(a.key, b.key) }
+        }
+        let bi: u64 = 0u64
+        let bn: u64 = base_reqs.len()
+        while bi < bn {
+            let sh: u64 = base_reqs[bi].shard
+            let run_end: u64 = bi + 1u64
+            while run_end < bn && base_reqs[run_end].shard == sh {
+                run_end += 1u64
+            }
+            if shards[sh] is .Some(meta) {
+                let shard_keys: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(run_end - bi)
+                let k: u64 = bi
+                while k < run_end {
+                    shard_keys.push((base_reqs[k].key, base_reqs[k].out_idx))
+                    k += 1u64
+                }
+                base_shard_get_many_keys_with_slots(dir, meta, shard_keys.view_of(), mut out, mut out_slots)?
+            }
+            bi = run_end
+        }
+    }
+
+    (move out, move out_slots)
 }
 
 priv fn read_account_with_front(
@@ -1056,6 +1222,11 @@ pub fn AccountStore.empty(dir: str) -> AccountStore {
         overlooked_key: .None,
         prints_sealed: false,
         reclaimer: evloop.EpochReclaimer.new(),
+        shard_dirty_keys: make_zero_gens(),
+        shard_dirty_bytes: make_zero_gens(),
+        seg_shard_live_bytes: Map.new<u64, Vec<u64>>(),
+        compact_state: AccountCompactState.empty(),
+        persist_fingerprints_per_layer: true,
     }
 }
 
@@ -1187,6 +1358,11 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                 overlooked_key: .None,
                 prints_sealed: false,
                 reclaimer: evloop.EpochReclaimer.new(),
+                shard_dirty_keys: make_zero_gens(),
+                shard_dirty_bytes: make_zero_gens(),
+                seg_shard_live_bytes: Map.new<u64, Vec<u64>>(),
+                compact_state: load_acct_compact_state(dir) ?? AccountCompactState.empty(),
+                persist_fingerprints_per_layer: true,
             }
         },
         .Some(desc) => {
@@ -1213,6 +1389,10 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                         fail AccountsError.Corrupt { msg: "duplicate base shard entry in descriptor (${entry.name})" }
                     }
                     let meta: BaseShardMeta = load_base_shard_index(dir, sh, gen, entry)?
+                    let (skind, suniform, sidx) = load_base_shard_slot_sidecar(dir, meta, desc.base_slot)
+                    meta.slot_sidecar_kind = skind
+                    meta.slot_uniform = suniform
+                    meta.slot_index_offset = sidx
                     shards[sh] = .Some(move meta)
                     if gen > shard_gens[sh] {
                         shard_gens[sh] = gen
@@ -1224,11 +1404,6 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                     if sealed_log_files.contains(seg) {
                         fail AccountsError.Corrupt { msg: "duplicate sealed log segment in descriptor (${entry.name})" }
                     }
-                    // Verify sealed log segment integrity (length, CRC32C, BLAKE3).
-                    let verified: safe.FileChecksumEntry = checksum_log_segment(dir, seg, entry.len)?
-                    if verified.crc32c != entry.crc32c || !std.bytes.eq(verified.blake3, entry.blake3) {
-                        fail AccountsError.Corrupt { msg: "sealed log segment checksum mismatch (${entry.name})" }
-                    }
                     sealed_log_files.insert(seg, clone_checksum_entry(entry))
                     sealed_seg_ids.push(seg)
                 } else {
@@ -1237,7 +1412,20 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                 i += 1u64
             }
 
-            // 2. Crash-recovery truncation of active log segment to exact `desc.log_end_offset`.
+            // 2. Single-pass verify (length, CRC32C, BLAKE3) + replay of sealed log segments in
+            //    ascending ID order BEFORE touching the active segment on disk!
+            sealed_seg_ids.sort_u64()
+            let s_idx: u64 = 0u64
+            while s_idx < sealed_seg_ids.len() {
+                let seg: u64 = sealed_seg_ids[s_idx]
+                if sealed_log_files.get_view(seg) is .Some(entry) {
+                    replay_and_verify_sealed_log_segment(dir, seg, entry, shards.view_of(), mut log_index, mut log_segments)?
+                }
+                s_idx += 1u64
+            }
+
+            // 3. Crash-recovery truncation of active log segment to exact `desc.log_end_offset`,
+            //    then replay active segment up to `active_end`.
             let active_seg: u64 = desc.log_segment
             let active_end: u64 = desc.log_end_offset
             let active_path: str = std.path.join(dir, log_segment_filename(active_seg))
@@ -1258,17 +1446,6 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
             if active_seg < std.u64.MAX {
                 cleanup_orphan_log_segments(dir, active_seg + 1u64)
             }
-
-            // 3. Replay sealed segments in ascending ID order, then the active segment up to `active_end`.
-            sealed_seg_ids.sort_u64()
-            let s_idx: u64 = 0u64
-            while s_idx < sealed_seg_ids.len() {
-                let seg: u64 = sealed_seg_ids[s_idx]
-                if sealed_log_files.get_view(seg) is .Some(entry) {
-                    replay_log_segment(dir, seg, entry.len, shards.view_of(), mut log_index, mut log_segments)?
-                }
-                s_idx += 1u64
-            }
             if active_end > 0u64 {
                 replay_log_segment(dir, active_seg, active_end, shards.view_of(), mut log_index, mut log_segments)?
             }
@@ -1279,6 +1456,10 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                 .Some(c) => move c,
                 .None => FingerprintCache.new(generate_fingerprint_seed(dir), desc.exact_slot),
             }
+            let (shard_dirty_keys, shard_dirty_bytes, seg_shard_live_bytes) =
+                rebuild_dirty_tracking_from_log_index(log_index)
+            let compact_state = load_acct_compact_state(dir)
+                ?? AccountCompactState.with_cursor(least_written_shard_from_gens(shard_gens.view_of()))
 
             AccountStore {
                 dir: dir.clone(),
@@ -1305,6 +1486,11 @@ pub fn AccountStore.open(dir: str) -> AccountStore needs { std.sys.Fs } fails { 
                 overlooked_key: .None,
                 prints_sealed: false,
                 reclaimer: evloop.EpochReclaimer.new(),
+                shard_dirty_keys: move shard_dirty_keys,
+                shard_dirty_bytes: move shard_dirty_bytes,
+                seg_shard_live_bytes: move seg_shard_live_bytes,
+                compact_state: move compact_state,
+                persist_fingerprints_per_layer: true,
             }
         },
     }
@@ -1448,6 +1634,13 @@ pub fn AccountSnapshotView.get(
     read_account_with_front(v.dir, v.shards.view_of(), v.log_index, v.layer_front, key)?
 }
 
+pub fn AccountSnapshotView.get_with_slot(
+    v: AccountSnapshotView,
+    key: codec.Key,
+) -> (Option<codec.StoredAccount>, Option<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    read_account_with_front_and_slot(v.dir, v.shards.view_of(), v.log_index, v.layer_front, key)?
+}
+
 pub fn AccountSnapshotView.get_many(
     v: AccountSnapshotView,
     keys: [codec.Key],
@@ -1529,6 +1722,50 @@ pub fn AccountStore.get(
     key: codec.Key,
 ) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
     read_account_with_front(s.dir, s.shards.view_of(), s.log_index, s.layer_front, key)?
+}
+
+/// Looks up one account key and its recorded write slot (`LayerFront` -> Change Log -> Base shard).
+pub fn AccountStore.get_with_slot(
+    s: AccountStore,
+    key: codec.Key,
+) -> (Option<codec.StoredAccount>, Option<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    read_account_with_front_and_slot(s.dir, s.shards.view_of(), s.log_index, s.layer_front, key)?
+}
+
+/// Returns the recorded write slot for `key` across `LayerFront`, Change Log, and Base shard
+/// (`None` if nonexistent or unknown).
+pub fn AccountStore.changed_by(s: AccountStore, key: codec.Key) -> Option<u64> needs { std.sys.Fs } {
+    if s.layer_front is .Some(lf) {
+        if lf.overlay.contains(key) { return .Some(lf.slot) }
+    }
+    if s.log_index.get_cloned(key) is .Some(loc) { return .Some(loc.slot) }
+    if s.shards[key_shard(key)] is .Some(meta) {
+        if (try base_shard_get_slot(s.dir, meta, key)) is .Ok(sl) { return sl }
+    }
+    .None
+}
+
+/// Atomically reads a batch of keys AND their recorded write slots from a single consistent slot.
+pub fn AccountStore.get_many_with_slots(
+    s: AccountStore,
+    keys: [codec.Key],
+) -> (u64, Vec<Option<codec.StoredAccount>>, Vec<Option<u64>>) needs { std.sys.Fs } fails { AccountsError } {
+    let view_slot: u64 = match s.layer_front {
+        .Some(lf) => lf.slot,
+        .None => s.exact_slot,
+    }
+    let (out, out_slots) =
+        read_many_with_front_and_slots(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys)?
+    verify_absent_with_plain_reads_and_slots(
+        s.dir,
+        s.shards.view_of(),
+        s.log_index,
+        s.layer_front,
+        keys,
+        mut out,
+        mut out_slots,
+    )?
+    (view_slot, move out, move out_slots)
 }
 
 /// Atomically reads a batch of keys from a single consistent slot (`(slot, values)`),
@@ -1627,6 +1864,7 @@ pub fn AccountStore.write_base_shard(
         if s.shards[shard] is .Some(old_meta) {
             let old_path: str = std.path.join(s.dir, old_meta.file_name)
             s.reclaimer.retire(old_path)
+            s.reclaimer.retire(std.path.join(s.dir, base_shard_slot_filename(old_meta.shard, old_meta.generation)))
         }
         s.shards[shard] = move meta_opt
         note_shard_changed(mut s, shard)
@@ -1639,6 +1877,7 @@ pub fn AccountStore.write_base_shard(
         if s.staged_base[shard] is .Some(prev_staged) {
             let prev_path: str = std.path.join(s.dir, prev_staged.file_name)
             s.reclaimer.retire(prev_path)
+            s.reclaimer.retire(std.path.join(s.dir, base_shard_slot_filename(prev_staged.shard, prev_staged.generation)))
         }
         s.staged_base[shard] = move meta_opt
     }
@@ -1720,11 +1959,26 @@ pub fn AccountStore.commit_full_base(
         while sh < BASE_SHARDS {
             if s.shards[sh] is .Some(old_meta) {
                 to_retire.push(std.path.join(s.dir, old_meta.file_name))
+                to_retire.push(std.path.join(s.dir, base_shard_slot_filename(old_meta.shard, old_meta.generation)))
             }
             sh += 1u64
         }
         s.shards = std.mem.replace(mut s.staged_base, make_empty_shards())
         s.staging_new_base = false
+    }
+    if slot > 0u64 {
+        let sh_u: u64 = 0u64
+        while sh_u < BASE_SHARDS {
+            if s.shards[sh_u] is .Some(m) {
+                if m.slot_sidecar_kind == SLOT_SIDECAR_NONE && (m.compacted_slot == 0u64 || m.compacted_slot == slot) {
+                    let updated = clone_base_shard_meta(m)
+                    updated.slot_sidecar_kind = SLOT_SIDECAR_UNIFORM
+                    updated.slot_uniform = slot
+                    s.shards[sh_u] = .Some(move updated)
+                }
+            }
+            sh_u += 1u64
+        }
     }
     note_all_changed(mut s)
     let old_sealed_ids: Vec<u64> = s.sealed_log_files.keys()
@@ -1744,6 +1998,9 @@ pub fn AccountStore.commit_full_base(
     s.log_prefix_index.clear()
     s.log_segments.clear()
     s.sealed_log_files.clear()
+    s.shard_dirty_keys = make_zero_gens()
+    s.shard_dirty_bytes = make_zero_gens()
+    s.seg_shard_live_bytes.clear()
     s.active_log_segment = next_log_seg
     s.active_log_offset = 0u64
     cleanup_orphan_log_segments(s.dir, next_log_seg)
@@ -1753,19 +2010,33 @@ pub fn AccountStore.commit_full_base(
 
     // Best-effort clear/update persisted fingerprint cache for the new base slot;
     // if writing fails, unlink any old cache file so a prior base's cache at the same slot is never loaded.
-    let fp_ok: bool = try {
-        save_fingerprint_cache(s.dir, s.fp_cache)?
-        true
-    } catch {
-        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
-            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
-    }
-    if !fp_ok {
-        let _rm_fp: bool = try {
+    if s.persist_fingerprints_per_layer {
+        let fp_ok: bool = try {
+            save_fingerprint_cache(s.dir, s.fp_cache)?
+            true
+        } catch {
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+                | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        if !fp_ok {
+            let _rm_fp: bool = try {
+                std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        // Even when per-layer fingerprint persistence is disabled, unlink any pre-existing
+        // `fingerprints.bsfp` so a prior base's cache at the same slot is never loaded on reopen.
+        let rm_fp: bool = try {
             std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
             true
         } catch {
             std.sys.IoError { .. } => false,
+        }
+        if rm_fp {
+            let _ = try safe.sync_dir(s.dir)
         }
     }
 
@@ -1845,6 +2116,7 @@ pub fn AccountStore.install_prebuilt_base(
         if s.shards[sh] is .Some(old_meta) {
             if old_meta.file_name != new_name {
                 to_retire.push(std.path.join(s.dir, old_meta.file_name))
+                to_retire.push(std.path.join(s.dir, base_shard_slot_filename(old_meta.shard, old_meta.generation)))
             }
         }
         if s.staging_new_base {
@@ -1855,6 +2127,7 @@ pub fn AccountStore.install_prebuilt_base(
                 }
                 if !same_as_old && staged_meta.file_name != new_name {
                     to_retire.push(std.path.join(s.dir, staged_meta.file_name))
+                    to_retire.push(std.path.join(s.dir, base_shard_slot_filename(staged_meta.shard, staged_meta.generation)))
                 }
             }
         }
@@ -1880,6 +2153,20 @@ pub fn AccountStore.install_prebuilt_base(
         s.staging_new_base = false
     }
     s.shards = move shards
+    if slot > 0u64 {
+        let sh_u: u64 = 0u64
+        while sh_u < BASE_SHARDS {
+            if s.shards[sh_u] is .Some(m) {
+                if m.slot_sidecar_kind == SLOT_SIDECAR_NONE && (m.compacted_slot == 0u64 || m.compacted_slot == slot) {
+                    let updated = clone_base_shard_meta(m)
+                    updated.slot_sidecar_kind = SLOT_SIDECAR_UNIFORM
+                    updated.slot_uniform = slot
+                    s.shards[sh_u] = .Some(move updated)
+                }
+            }
+            sh_u += 1u64
+        }
+    }
     note_all_changed(mut s)
     s.base_slot = slot
     s.exact_slot = slot
@@ -1888,6 +2175,9 @@ pub fn AccountStore.install_prebuilt_base(
     s.log_prefix_index.clear()
     s.log_segments.clear()
     s.sealed_log_files.clear()
+    s.shard_dirty_keys = make_zero_gens()
+    s.shard_dirty_bytes = make_zero_gens()
+    s.seg_shard_live_bytes.clear()
     s.active_log_segment = next_log_seg
     s.active_log_offset = 0u64
     cleanup_orphan_log_segments(s.dir, next_log_seg)
@@ -1895,19 +2185,31 @@ pub fn AccountStore.install_prebuilt_base(
     s.fp_cache = FingerprintCache.new(generate_fingerprint_seed(s.dir), slot)
     s.last_layer_base_slot = slot
 
-    let fp_ok: bool = try {
-        save_fingerprint_cache(s.dir, s.fp_cache)?
-        true
-    } catch {
-        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
-            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
-    }
-    if !fp_ok {
-        let _rm_fp: bool = try {
+    if s.persist_fingerprints_per_layer {
+        let fp_ok: bool = try {
+            save_fingerprint_cache(s.dir, s.fp_cache)?
+            true
+        } catch {
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+                | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
+        if !fp_ok {
+            let _rm_fp: bool = try {
+                std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        let rm_fp: bool = try {
             std.sys.Fs.remove(std.path.join(s.dir, FINGERPRINT_FILE))?
             true
         } catch {
             std.sys.IoError { .. } => false,
+        }
+        if rm_fp {
+            let _ = try safe.sync_dir(s.dir)
         }
     }
 
@@ -2262,6 +2564,92 @@ pub fn prepare_layer_against_view_parallel(
     )?
 }
 
+/// Prepares and cryptographically verifies a same-slot doubt-settlement batch against `view`
+/// (`batch.slot == view.slot`, `batch.expected_lthash` MANDATORY).
+///
+/// Unlike `prepare_layer_against_view_parallel`, this settles accounts in doubt AT the current
+/// `exact_slot` without advancing `exact_slot` and NEVER skips fingerprint matches (every settled
+/// account's true prior value is read so `store.lthash() - old + new == expected_lthash` is exact).
+/// Fails closed with `AccountsError.LtHashMismatch` if even 1 bit differs from the chain's sum.
+pub fn prepare_settle_doubts_against_view_parallel(
+    view: AccountSnapshotView,
+    fp_seed: [u8; 16],
+    fp_slot: u64,
+    fp_entries: Map<codec.Key, u64>,
+    batch: LayerBatch,
+    max_threads: u64,
+) -> PreparedLayer needs { std.sys.Fs, std.sys.Threads } fails { AccountsError } {
+    let _ = fp_slot
+    let _ = fp_entries
+    if view.slot == 0u64 || batch.slot == 0u64 || batch.slot != view.slot || batch.base_slot > batch.slot {
+        fail AccountsError.StaleLayer { base: batch.base_slot, slot: batch.slot }
+    }
+    if batch.expected_lthash is .None {
+        fail AccountsError.Corrupt { msg: "prepare_settle_doubts_against_view_parallel: expected_lthash is required" }
+    }
+    let raw_count: u64 = batch.changes.len()
+    let ci: u64 = 0u64
+    while ci < raw_count {
+        if batch.changes[ci].account is .Some(acc) {
+            if acc.data.len() > codec.MAX_ACCOUNT_DATA_LEN {
+                fail AccountsError.Corrupt { msg: "prepare_settle_doubts_against_view_parallel: account data exceeds 10 MiB limit" }
+            }
+        }
+        ci += 1u64
+    }
+
+    let last_pos: Map<codec.Key, u64> = Map.with_capacity<codec.Key, u64>(raw_count)
+    let unique_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(raw_count)
+    let d_idx: u64 = 0u64
+    while d_idx < raw_count {
+        let k: codec.Key = batch.changes[d_idx].key
+        if !last_pos.contains(k) {
+            unique_keys.push(k)
+        }
+        last_pos.insert(k, d_idx)
+        d_idx += 1u64
+    }
+
+    let next_fps: Vec<(codec.Key, u64)> = Vec.with_capacity<(codec.Key, u64)>(unique_keys.len())
+    let check_keys: Vec<codec.Key> = Vec.with_capacity<codec.Key>(unique_keys.len())
+    let check_positions: Vec<u64> = Vec.with_capacity<u64>(unique_keys.len())
+    let u_idx: u64 = 0u64
+    while u_idx < unique_keys.len() {
+        let key: codec.Key = unique_keys[u_idx]
+        let pos: u64 = last_pos.get_cloned(key) ?? 0u64
+        let new_fp: u64 = compute_account_fingerprint(fp_seed, key, batch.changes[pos].account)
+        next_fps.push((key, new_fp))
+        check_keys.push(key)
+        check_positions.push(pos)
+        u_idx += 1u64
+    }
+
+    let old_accs: Vec<Option<codec.StoredAccount>> = read_many_with_front_parallel_inner(
+        view.dir,
+        view.shards.view_of(),
+        view.log_index,
+        view.layer_front,
+        check_keys.view_of(),
+        max_threads,
+        PARALLEL_SHARD_READ_MIN_KEYS,
+    )?
+
+    prepare_layer_finalize(
+        view.slot,
+        view.base_slot,
+        view.lthash,
+        fp_seed,
+        batch,
+        true,
+        "prepare_settle_doubts_against_view_parallel",
+        move next_fps,
+        move check_keys,
+        move check_positions,
+        0u64,
+        move old_accs,
+    )?
+}
+
 /// Immediately installs a verified `LayerFront` overlay (with `front_prefix_index`) so readers
 /// observe the new slot while durable log append & descriptor commit run.
 pub fn AccountStore.publish_layer_front(
@@ -2307,6 +2695,24 @@ pub fn AccountStore.commit_prepared_layer(
     mut s: AccountStore,
     move prep: PreparedLayer,
 ) -> LayerApplyReport needs { std.sys.Fs } fails { AccountsError } {
+    s.commit_prepared_inner(move prep, false)?
+}
+
+/// Durably commits a verified same-slot doubt-settlement `PreparedLayer` (produced by
+/// `prepare_settle_doubts_against_view_parallel`) at `s.exact_slot` without advancing `exact_slot`.
+/// Enforces exact view-binding (`source_slot`, `source_base_slot`, `source_lthash_checksum`).
+pub fn AccountStore.commit_prepared_settlement(
+    mut s: AccountStore,
+    move prep: PreparedLayer,
+) -> LayerApplyReport needs { std.sys.Fs } fails { AccountsError } {
+    s.commit_prepared_inner(move prep, true)?
+}
+
+priv fn AccountStore.commit_prepared_inner(
+    mut s: AccountStore,
+    move prep: PreparedLayer,
+    is_settlement: bool,
+) -> LayerApplyReport needs { std.sys.Fs } fails { AccountsError } {
     if s.prints_sealed {
         if s.layer_front is .Some(lf) {
             if lf.slot == prep.slot {
@@ -2323,21 +2729,27 @@ pub fn AccountStore.commit_prepared_layer(
         }
         fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
     }
-    if s.exact_slot > 0u64 && prep.slot <= s.exact_slot {
-        if s.layer_front is .Some(lf) {
-            if lf.slot == prep.slot {
-                s.layer_front = .None
-            }
+    if is_settlement {
+        if s.exact_slot == 0u64 || prep.slot != s.exact_slot {
+            fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
         }
-        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
-    }
-    if s.base_slot > 0u64 && prep.base_slot < s.base_slot {
-        if s.layer_front is .Some(lf) {
-            if lf.slot == prep.slot {
-                s.layer_front = .None
+    } else {
+        if s.exact_slot > 0u64 && prep.slot <= s.exact_slot {
+            if s.layer_front is .Some(lf) {
+                if lf.slot == prep.slot {
+                    s.layer_front = .None
+                }
             }
+            fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
         }
-        fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+        if s.base_slot > 0u64 && prep.base_slot < s.base_slot {
+            if s.layer_front is .Some(lf) {
+                if lf.slot == prep.slot {
+                    s.layer_front = .None
+                }
+            }
+            fail AccountsError.StaleLayer { base: prep.base_slot, slot: prep.slot }
+        }
     }
     // Enforce exact view-binding: refuse stale prepared layers if the store advanced or rebased
     // after `prepare_layer_against_view` captured its snapshot view.
@@ -2504,7 +2916,7 @@ pub fn AccountStore.commit_prepared_layer(
             closed: pe.closed,
             slot: prep.slot,
         }
-        index_insert_log_loc(mut s.log_index, mut s.log_segments, pe.key, loc, true)
+        track_insert_log_loc(mut s, pe.key, loc, true)
         prefix_index_add(mut s.log_prefix_index, pe.key)
         note_log_key_changed(mut s, pe.key)
         p_idx += 1u64
@@ -2521,10 +2933,15 @@ pub fn AccountStore.commit_prepared_layer(
         // Never insert fingerprints hashed under a foreign seed into `s.fp_cache`.
         s.fp_cache.entries.clear()
     } else {
-        if s.fp_cache.slot != prep.source_slot
-            || prep.base_slot != s.last_layer_base_slot
-            || s.fp_cache.entries.len() + prep.next_fps.len() > MAX_FINGERPRINT_ENTRIES
-        {
+        let should_clear_fps: bool = if is_settlement {
+            s.fp_cache.slot != prep.source_slot
+                || s.fp_cache.entries.len() + prep.next_fps.len() > MAX_FINGERPRINT_ENTRIES
+        } else {
+            s.fp_cache.slot != prep.source_slot
+                || prep.base_slot != s.last_layer_base_slot
+                || s.fp_cache.entries.len() + prep.next_fps.len() > MAX_FINGERPRINT_ENTRIES
+        }
+        if should_clear_fps {
             s.fp_cache.entries.clear()
         }
         let f_idx: u64 = 0u64
@@ -2534,14 +2951,18 @@ pub fn AccountStore.commit_prepared_layer(
         }
     }
     s.fp_cache.slot = prep.slot
-    s.last_layer_base_slot = prep.base_slot
+    if !is_settlement {
+        s.last_layer_base_slot = prep.base_slot
+    }
 
-    let _fp_saved: bool = try {
-        save_fingerprint_cache(s.dir, s.fp_cache)?
-        true
-    } catch {
-        AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
-            | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+    if s.persist_fingerprints_per_layer {
+        let _fp_saved: bool = try {
+            save_fingerprint_cache(s.dir, s.fp_cache)?
+            true
+        } catch {
+            AccountsError.NotYet { .. } | AccountsError.Io { .. } | AccountsError.Corrupt { .. }
+                | AccountsError.LtHashMismatch { .. } | AccountsError.StaleLayer { .. } => false,
+        }
     }
 
     LayerApplyReport {
@@ -2751,7 +3172,7 @@ pub fn AccountStore.compact_shard(
     let ln: u64 = shard_logs.len()
     let merge_err: Option<AccountsError> = try {
         if s.shards[shard] is .Some(old_meta) {
-            base_shard_for_each_owned(s.dir, old_meta) { bk, move bacc =>
+            base_shard_for_each_owned_with_slot(s.dir, old_meta) { bk, move bacc, old_slot =>
                 // Emit any sorted log entries strictly before `bk`.
                 while li < ln && (compare_keys(shard_logs[li].0, bk) is std.Ordering.Less) {
                     let lk: codec.Key = shard_logs[li].0
@@ -2759,7 +3180,7 @@ pub fn AccountStore.compact_shard(
                     if !loc.closed {
                         if read_log_record_at(s.dir, loc)? is .Some(lacc) {
                             if lacc.lamports > 0u64 {
-                                writer.push_row(lk, move lacc)?
+                                writer.push_row_with_slot(lk, move lacc, loc.slot)?
                             }
                         }
                     }
@@ -2772,13 +3193,13 @@ pub fn AccountStore.compact_shard(
                     if !loc.closed {
                         if read_log_record_at(s.dir, loc)? is .Some(lacc) {
                             if lacc.lamports > 0u64 {
-                                writer.push_row(lk, move lacc)?
+                                writer.push_row_with_slot(lk, move lacc, loc.slot)?
                             }
                         }
                     }
                     li += 1u64
                 } else if bacc.lamports > 0u64 {
-                    writer.push_row(bk, move bacc)?
+                    writer.push_row_with_slot(bk, move bacc, old_slot)?
                 }
             }?
         }
@@ -2790,7 +3211,7 @@ pub fn AccountStore.compact_shard(
             if !loc.closed {
                 if read_log_record_at(s.dir, loc)? is .Some(lacc) {
                     if lacc.lamports > 0u64 {
-                        writer.push_row(lk, move lacc)?
+                        writer.push_row_with_slot(lk, move lacc, loc.slot)?
                     }
                 }
             }
@@ -2851,13 +3272,17 @@ pub fn AccountStore.compact_shard(
     if desc_err is .Some(err) {
         if new_meta_opt is .Some(nm) {
             let _rm: bool = remove_quiet(std.path.join(s.dir, nm.file_name))
+            let _rm_s: bool = remove_quiet(std.path.join(s.dir, base_shard_slot_filename(nm.shard, nm.generation)))
         }
         fail err
     }
 
-    // Swap in new shard metadata, retire old shard file, and drop compacted keys from log indexes.
-    let old_path_opt: Option<str> = match s.shards[shard] {
-        .Some(old_meta) => .Some(std.path.join(s.dir, old_meta.file_name)),
+    // Swap in new shard metadata, retire old shard file & slot sidecar, and drop compacted keys from log indexes.
+    let old_paths_opt: Option<(str, str)> = match s.shards[shard] {
+        .Some(old_meta) => .Some((
+            std.path.join(s.dir, old_meta.file_name),
+            std.path.join(s.dir, base_shard_slot_filename(old_meta.shard, old_meta.generation)),
+        )),
         .None => .None,
     }
     s.shards[shard] = move new_meta_opt
@@ -2867,15 +3292,23 @@ pub fn AccountStore.compact_shard(
     let r_i: u64 = 0u64
     while r_i < shard_logs.len() {
         let rk: codec.Key = shard_logs[r_i].0
-        index_remove_log_key(mut s.log_index, mut s.log_segments, rk)
+        track_remove_log_key(mut s, rk)
         prefix_index_remove(mut s.log_prefix_index, rk)
         note_log_key_changed(mut s, rk)
         r_i += 1u64
     }
     forget_old_log_changes(mut s, LOG_CHANGES_KEPT)
 
-    if old_path_opt is .Some(old_path) {
+    let written_bytes: u64 = match s.shards[shard] {
+        .Some(m) => m.file_len,
+        .None => 0u64,
+    }
+    s.compact_state.record_fold(shard, s.exact_slot, written_bytes)
+    let _ = save_acct_compact_state(s.dir, s.compact_state)
+
+    if old_paths_opt is .Some((old_path, old_slot_path)) {
         s.reclaimer.retire(old_path)
+        s.reclaimer.retire(old_slot_path)
         let _reclaimed: u64 = s.reclaim_retired_files()
     }
 }
@@ -2921,17 +3354,32 @@ pub fn AccountStore.gc_log_segments_with_threshold(
                 k_i += 1u64
             }
 
-            // Re-append surviving live rows verbatim into the active segment (rotating if needed).
-            let reappend_buf = std.bytes.Bytes.new()
-            let moved_entries: Vec<(codec.Key, u64, u32, bool, u64)> = Vec.with_capacity<(codec.Key, u64, u32, bool, u64)>(to_move.len())
+            // Sort surviving rows by offset ASC and read them through ONE open FD (zero LZ4 decompression).
+            if to_move.len() > 1u64 {
+                to_move.sort_by { a, b =>
+                    if a.1.offset < b.1.offset { std.Ordering.Less }
+                    else if a.1.offset > b.1.offset { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                }
+            }
+            let move_locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(to_move.len())
+            let li: u64 = 0u64
+            while li < to_move.len() {
+                move_locs.push((to_move[li].1.offset, to_move[li].1.len))
+                li += 1u64
+            }
+            let (raw_all, rel_offs) = read_log_records_raw_in_segment(s.dir, seg, move_locs.view_of())?
+            let reappend_buf = std.bytes.Bytes.with_capacity(raw_all.len())
+            if raw_all.len() > 0u64 {
+                reappend_buf.push_bytes(raw_all.view_of())
+            }
+            let moved_entries: Vec<(codec.Key, u64, u32, bool, u64)> =
+                Vec.with_capacity<(codec.Key, u64, u32, bool, u64)>(to_move.len())
             let m_i: u64 = 0u64
             while m_i < to_move.len() {
                 let mk: codec.Key = to_move[m_i].0
                 let mloc: LogLoc = to_move[m_i].1
-                let raw_rec: Vec<u8> = read_log_record_raw(s.dir, mloc)?
-                let rel_off: u64 = reappend_buf.len()
-                reappend_buf.push_bytes(raw_rec.view_of())
-                moved_entries.push((mk, rel_off, raw_rec.len().to_u32(), mloc.closed, mloc.slot))
+                moved_entries.push((mk, rel_offs[m_i], mloc.len, mloc.closed, mloc.slot))
                 m_i += 1u64
             }
 
@@ -3070,13 +3518,14 @@ pub fn AccountStore.gc_log_segments_with_threshold(
                     closed,
                     slot: rec_slot,
                 }
-                index_insert_log_loc(mut s.log_index, mut s.log_segments, mk, new_loc, true)
+                track_insert_log_loc(mut s, mk, new_loc, true)
                 note_log_key_changed(mut s, mk)
                 u_i += 1u64
             }
 
             let _rm_sealed = s.sealed_log_files.remove(seg)
             let _rm_stats = s.log_segments.remove(seg)
+            let _rm_seg_sh = s.seg_shard_live_bytes.remove(seg)
             s.reclaimer.retire(std.path.join(s.dir, log_segment_filename(seg)))
             retired_count += 1u64
         }
@@ -3110,6 +3559,7 @@ pub fn AccountStore.gc_log_segments_with_threshold(
             s.active_log_segment = next_seg
             s.active_log_offset = 0u64
             let _rm = s.log_segments.remove(old_active_seg)
+            let _rm_seg_sh = s.seg_shard_live_bytes.remove(old_active_seg)
             s.reclaimer.retire(std.path.join(s.dir, log_segment_filename(old_active_seg)))
             retired_count += 1u64
         }

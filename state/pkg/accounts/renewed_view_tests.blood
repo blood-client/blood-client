@@ -149,7 +149,8 @@ test "recent reads: a row is there as long as the account stands where it was re
         assert first.get_recent(nobody, mut recent)?.is_none()
         // That there is no such account is kept too.
         assert recent.new_rows.contains(small) && recent.new_rows.contains(nobody) && !recent.new_rows.contains(large)
-        assert first.changed_by(small) is .None
+        assert first.changed_by(small) == .Some(100u64)
+        assert first.changed_by(nobody) is .None
 
         let _ = store.apply_layer(LayerBatch {
             base_slot: 100u64,
@@ -174,6 +175,7 @@ test "recent reads: a row is there as long as the account stands where it was re
         let third = store.view()
         assert third.get_recent(small, mut recent)?.is_none()
         assert third.changed_by(small) == .Some(102u64)
+        assert third.changed_by(nobody) == .Some(101u64)
         assert option_account_norm_eq(third.get_recent(nobody, mut recent)?, store.get(nobody)?)
     }
 }

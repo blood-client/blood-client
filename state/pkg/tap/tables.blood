@@ -156,3 +156,39 @@ pub fn ExactState.name_open_blocks(
     }
     out
 }
+
+/// Clones all currently open (unresolved-ALT) blocks above `exact_slot` for boot checkpointing.
+pub fn ExactState.copy_open_blocks(e: ExactState) -> Vec<OpenBlock> {
+    let out: Vec<OpenBlock> = Vec.with_capacity(e.open_blocks.len())
+    for i in 0u64..e.open_blocks.len() {
+        let b = e.open_blocks[i]
+        let lkps: Vec<OpenLookup> = Vec.with_capacity(b.lookups.len())
+        for j in 0u64..b.lookups.len() {
+            lkps.push(OpenLookup {
+                table: b.lookups[j].table,
+                indexes: b.lookups[j].indexes.view_of().to_vec(),
+            })
+        }
+        out.push(OpenBlock {
+            slot: b.slot,
+            parent_slot: b.parent_slot,
+            blockhash: b.blockhash,
+            lookups: move lkps,
+            keys: b.keys.view_of().to_vec(),
+        })
+    }
+    out
+}
+
+/// Clones all recorded post-`exact_slot` ALT address appends for boot checkpointing.
+pub fn ExactState.copy_appended_tables(e: ExactState) -> Vec<(codec.Key, Vec<(u64, codec.Key)>)> {
+    let out: Vec<(codec.Key, Vec<(u64, codec.Key)>)> = Vec.with_capacity(e.appended_tables.len())
+    e.appended_tables.for_each { tbl, entries =>
+        let copy: Vec<(u64, codec.Key)> = Vec.with_capacity(entries.len())
+        for i in 0u64..entries.len() {
+            copy.push(entries[i])
+        }
+        out.push((tbl, move copy))
+    }
+    out
+}

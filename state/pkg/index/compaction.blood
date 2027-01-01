@@ -1,0 +1,714 @@
+/// Incremental index delta log shortening, cost-aware size-weighted shard selection
+/// (protecting giant shards like the 7.2 GB SPL Token Program shard), and optional
+/// persisted compaction state (`compact_state.bin`, NOT listed in `index.desc` -> Rule 1 safe).
+namespace index
+
+/// Optional sidecar file storing index compaction progress across restarts (NOT listed in `index.desc`).
+pub const IDX_COMPACT_STATE_FILE: str = "compact_state.bin"
+/// Total `(family, shard)` slots across all 5 families x 64 shards = 320.
+pub const IDX_TOTAL_SHARDS: u64 = INDEX_FAMILY_COUNT * INDEX_SHARDS
+
+priv const IDX_COMPACT_MAGIC: [u8; 4] = [66u8, 73u8, 67u8, 83u8] // "BICS"
+priv const IDX_COMPACT_VERSION: u32 = 1u32
+priv const IDX_COMPACT_MAX_BYTES: u64 = 65_536u64
+priv const IDX_SCORE_SCALE: u64 = 1_048_576u64
+priv const IDX_SCORE_SMOOTH_BYTES: u64 = 4_194_304u64 // 4 MiB smoothing denominator
+
+/// Per-segment frame sequence summary for incremental sealed `idx_log_<seg>.bin` retirement.
+/// `shard_max_seq[fi * INDEX_SHARDS + sh]` stores the highest `frame_seq` of any op targeting `(fi, sh)`
+/// inside `segment` (0 if that shard had no ops in this segment).
+pub struct IdxLogSegmentMeta {
+    pub segment: u64
+    pub max_seq: u32
+    pub shard_max_seq: Vec<u32>
+}
+
+pub fn IdxLogSegmentMeta.empty(segment: u64) -> IdxLogSegmentMeta {
+    IdxLogSegmentMeta {
+        segment,
+        max_seq: 0u32,
+        shard_max_seq: Vec.filled(IDX_TOTAL_SHARDS, 0u32),
+    }
+}
+
+pub fn clone_idx_log_seg_meta(m: IdxLogSegmentMeta) -> IdxLogSegmentMeta {
+    IdxLogSegmentMeta {
+        segment: m.segment,
+        max_seq: m.max_seq,
+        shard_max_seq: std.slice.to_vec(m.shard_max_seq.view_of()),
+    }
+}
+
+pub fn IdxLogSegmentMeta.record_frame(mut m: IdxLogSegmentMeta, frame_seq: u32, ops: [DeltaLogOp]) {
+    if m.shard_max_seq.len() != IDX_TOTAL_SHARDS {
+        m.shard_max_seq = Vec.filled(IDX_TOTAL_SHARDS, 0u32)
+    }
+    if frame_seq > m.max_seq {
+        m.max_seq = frame_seq
+    }
+    for op in ops {
+        let fi = op.family.to_u64()
+        if fi < INDEX_FAMILY_COUNT {
+            let sh = index_shard_of_key(op.list_key)
+            let slot_i = fi * INDEX_SHARDS + sh
+            if frame_seq > m.shard_max_seq[slot_i] {
+                m.shard_max_seq[slot_i] = frame_seq
+            }
+        }
+    }
+}
+
+/// Records companion `BSOL` mint-owner ops (including pure `SetAuthority` ops where family-3
+/// amount deltas cancelled to 0) so their sealed segment is never retired before the target
+/// mint shard folds past `frame_seq`.
+pub fn IdxLogSegmentMeta.record_mint_owner_frame(mut m: IdxLogSegmentMeta, frame_seq: u32, ops: [MintOwnerDeltaOp]) {
+    if m.shard_max_seq.len() != IDX_TOTAL_SHARDS {
+        m.shard_max_seq = Vec.filled(IDX_TOTAL_SHARDS, 0u32)
+    }
+    if frame_seq > m.max_seq {
+        m.max_seq = frame_seq
+    }
+    let fm = INDEX_FAMILY_MINT.to_u64()
+    for op in ops {
+        let sh = index_shard_of_key(op.mint)
+        let slot_i = fm * INDEX_SHARDS + sh
+        if frame_seq > m.shard_max_seq[slot_i] {
+            m.shard_max_seq[slot_i] = frame_seq
+        }
+    }
+}
+
+/// Persisted index compaction progress across restarts.
+pub struct IndexCompactState {
+    pub last_family: u8
+    pub last_shard: u64
+    pub cursor: u64
+    pub total_folds: u64
+    pub total_bytes_written: u64
+    pub total_logs_retired: u64
+    pub last_fold_slot: u64
+    pub shard_last_fold_slot: Vec<u64>
+}
+
+pub fn IndexCompactState.empty() -> IndexCompactState {
+    IndexCompactState {
+        last_family: 0u8,
+        last_shard: 0u64,
+        cursor: 0u64,
+        total_folds: 0u64,
+        total_bytes_written: 0u64,
+        total_logs_retired: 0u64,
+        last_fold_slot: 0u64,
+        shard_last_fold_slot: Vec.filled(IDX_TOTAL_SHARDS, 0u64),
+    }
+}
+
+pub fn clone_index_compact_state(st: IndexCompactState) -> IndexCompactState {
+    IndexCompactState {
+        last_family: st.last_family,
+        last_shard: st.last_shard,
+        cursor: st.cursor,
+        total_folds: st.total_folds,
+        total_bytes_written: st.total_bytes_written,
+        total_logs_retired: st.total_logs_retired,
+        last_fold_slot: st.last_fold_slot,
+        shard_last_fold_slot: std.slice.to_vec(st.shard_last_fold_slot.view_of()),
+    }
+}
+
+pub fn IndexCompactState.record_fold(
+    mut st: IndexCompactState,
+    family: u8,
+    shard: u64,
+    slot: u64,
+    written_bytes: u64,
+    logs_retired: u64,
+) {
+    let fi = family.to_u64()
+    if fi >= INDEX_FAMILY_COUNT || shard >= INDEX_SHARDS { return }
+    if st.shard_last_fold_slot.len() != IDX_TOTAL_SHARDS {
+        st.shard_last_fold_slot = Vec.filled(IDX_TOTAL_SHARDS, 0u64)
+    }
+    let flat = fi * INDEX_SHARDS + shard
+    st.last_family = family
+    st.last_shard = shard
+    st.cursor = (flat + 1u64) % IDX_TOTAL_SHARDS
+    st.total_folds = st.total_folds.saturating_add(1u64)
+    st.total_bytes_written = st.total_bytes_written.saturating_add(written_bytes)
+    st.total_logs_retired = st.total_logs_retired.saturating_add(logs_retired)
+    st.last_fold_slot = slot
+    st.shard_last_fold_slot[flat] = slot
+}
+
+/// Encodes `IndexCompactState` into a CRC32C-verified `BICS` v1 binary envelope.
+pub fn encode_index_compact_state(st: IndexCompactState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + IDX_TOTAL_SHARDS * 8u64 + 4u64)
+    out.push_bytes(IDX_COMPACT_MAGIC)
+    out.push_u32_le(IDX_COMPACT_VERSION)
+    out.push_u64_le(st.last_family.to_u64())
+    out.push_u64_le(st.last_shard)
+    out.push_u64_le(st.cursor)
+    out.push_u64_le(st.total_folds)
+    out.push_u64_le(st.total_bytes_written)
+    out.push_u64_le(st.total_logs_retired)
+    out.push_u64_le(st.last_fold_slot)
+    for i in 0u64..IDX_TOTAL_SHARDS {
+        let v: u64 = if i < st.shard_last_fold_slot.len() { st.shard_last_fold_slot[i] } else { 0u64 }
+        out.push_u64_le(v)
+    }
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and CRC32C-verifies a `BICS` v1 blob. Returns `.None` if malformed/corrupt.
+pub fn decode_index_compact_state(raw: [u8]) -> Option<IndexCompactState> {
+    let expected_len: u64 = 64u64 + IDX_TOTAL_SHARDS * 8u64 + 4u64
+    if raw.len() != expected_len { return .None }
+    if raw[0] != IDX_COMPACT_MAGIC[0]
+        || raw[1] != IDX_COMPACT_MAGIC[1]
+        || raw[2] != IDX_COMPACT_MAGIC[2]
+        || raw[3] != IDX_COMPACT_MAGIC[3]
+    {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != IDX_COMPACT_VERSION { return .None }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc { return .None }
+
+    let last_fam_u64 = std.bytes.load_u64_le(raw, 8u64)
+    let last_shard = std.bytes.load_u64_le(raw, 16u64)
+    let cursor = std.bytes.load_u64_le(raw, 24u64)
+    if last_fam_u64 >= INDEX_FAMILY_COUNT || last_shard >= INDEX_SHARDS || cursor >= IDX_TOTAL_SHARDS {
+        return .None
+    }
+    let total_folds = std.bytes.load_u64_le(raw, 32u64)
+    let total_bytes_written = std.bytes.load_u64_le(raw, 40u64)
+    let total_logs_retired = std.bytes.load_u64_le(raw, 48u64)
+    let last_fold_slot = std.bytes.load_u64_le(raw, 56u64)
+    let slots: Vec<u64> = Vec.with_capacity<u64>(IDX_TOTAL_SHARDS)
+    for i in 0u64..IDX_TOTAL_SHARDS {
+        slots.push(std.bytes.load_u64_le(raw, 64u64 + i * 8u64))
+    }
+    .Some(IndexCompactState {
+        last_family: last_fam_u64.to_u8(),
+        last_shard,
+        cursor,
+        total_folds,
+        total_bytes_written,
+        total_logs_retired,
+        last_fold_slot,
+        shard_last_fold_slot: move slots,
+    })
+}
+
+/// Best-effort durable persistence of `<dir>/compact_state.bin`.
+pub fn save_index_compact_state(dir: str, st: IndexCompactState) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let encoded = encode_index_compact_state(st)
+    let path = std.path.join(dir, IDX_COMPACT_STATE_FILE)
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Loads optional `<dir>/compact_state.bin`, returning `.None` if absent or corrupt.
+pub fn load_index_compact_state(dir: str) -> Option<IndexCompactState> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let path = std.path.join(dir, IDX_COMPACT_STATE_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, IDX_COMPACT_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move raw_opt {
+        .Some(b) => decode_index_compact_state(b.view_of()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Incremental Sealed Delta Log Retirement Theorem (Rule 1 / f4ca2d8 Safe)
+// ============================================================================
+
+priv fn effective_compacted_seq(
+    cur_cseq: [Vec<u32>],
+    override_fi: u64,
+    override_sh: u64,
+    override_seq: u32,
+    has_override: bool,
+    fi: u64,
+    sh: u64,
+) -> u32 {
+    let base = cur_cseq[fi][sh]
+    if has_override && fi == override_fi && sh == override_sh {
+        if override_seq > base { override_seq } else { base }
+    } else {
+        base
+    }
+}
+
+/// Computes the exact sorted list of sealed `idx_log_<seg>.bin` segment IDs that are 100% covered
+/// by persisted `BSIX` v2 shard watermarks and can be safely removed from `index.desc` and deleted
+/// on disk while keeping `IndexStore.open()` (both current and unmodified `f4ca2d8` baseline binary)
+/// 100% bit-for-bit exact!
+pub fn compute_retireable_sealed_segments(
+    sealed_log_files: Map<u64, safe.FileChecksumEntry>,
+    sealed_log_meta: Map<u64, IdxLogSegmentMeta>,
+    active_log_offset: u64,
+    active_log_meta: IdxLogSegmentMeta,
+    shard_compacted_seq: [Vec<u32>],
+    override_fi: u64,
+    override_sh: u64,
+    override_seq: u32,
+    has_override: bool,
+) -> Vec<u64> {
+    let seg_ids = sealed_log_files.keys()
+    if seg_ids.is_empty() { return [] }
+    seg_ids.sort_u64()
+
+    // Pass 1: find all sealed segments where EVERY touched `(family, shard)` has watermark >= segment's max_seq for that shard.
+    let cand_covered: Vec<bool> = Vec.with_capacity(seg_ids.len())
+    for seg in seg_ids {
+        let covered: bool = match sealed_log_meta.get_view(seg) {
+            .None => false,
+            .Some(meta) => {
+                if meta.shard_max_seq.len() != IDX_TOTAL_SHARDS {
+                    false
+                } else {
+                    let ok = true
+                    for flat in 0u64..IDX_TOTAL_SHARDS {
+                        let req = meta.shard_max_seq[flat]
+                        if req > 0u32 {
+                            let fi = flat / INDEX_SHARDS
+                            let sh = flat % INDEX_SHARDS
+                            let cseq = effective_compacted_seq(
+                                shard_compacted_seq,
+                                override_fi,
+                                override_sh,
+                                override_seq,
+                                has_override,
+                                fi,
+                                sh,
+                            )
+                            if cseq < req {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    ok
+                }
+            },
+        }
+        cand_covered.push(covered)
+    }
+
+    // Pass 2: verify surviving `max_seq` monotonic floor so `next_frame_seq` on reopen never goes backwards
+    // even for hypothetical empty frames.
+    let max_surviving_seq: u32 = if active_log_offset > 0u64 { active_log_meta.max_seq } else { 0u32 }
+    for fi in 0u64..INDEX_FAMILY_COUNT {
+        for sh in 0u64..INDEX_SHARDS {
+            let cseq = effective_compacted_seq(
+                shard_compacted_seq,
+                override_fi,
+                override_sh,
+                override_seq,
+                has_override,
+                fi,
+                sh,
+            )
+            if cseq > max_surviving_seq { max_surviving_seq = cseq }
+        }
+    }
+    for i in 0u64..seg_ids.len() {
+        if !cand_covered[i] {
+            if sealed_log_meta.get_view(seg_ids[i]) is .Some(meta) {
+                if meta.max_seq > max_surviving_seq { max_surviving_seq = meta.max_seq }
+            }
+        }
+    }
+
+    let retireable: Vec<u64> = []
+    for i in 0u64..seg_ids.len() {
+        if cand_covered[i] {
+            if sealed_log_meta.get_view(seg_ids[i]) is .Some(meta) {
+                if max_surviving_seq >= meta.max_seq {
+                    retireable.push(seg_ids[i])
+                }
+            }
+        }
+    }
+    retireable
+}
+
+// ============================================================================
+// Cost-Aware Size-Weighted Index Shard Folding Policy
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct IndexFoldPolicy {
+    /// Minimum dirty entries to fold a small/new shard in normal mode (default 64).
+    pub min_dirty_entries_small: u64
+    /// Shard bytes per required dirty entry in normal mode (default 16 KiB -> ~6,400 ops for 100 MB, ~450k for 7.2 GB).
+    pub bytes_per_required_entry: u64
+    /// Upper cap on required dirty entries in normal mode so even a 7.2 GB shard folds on huge dirty accumulation (default 250k).
+    pub max_required_entries: u64
+    /// Shards at or above this size (default 1 GiB, e.g., 7.2 GB Token Program shard) are folded LAST among
+    /// oldest-segment pinners so one single fold unpins and retires a whole batch of sealed delta logs at once.
+    pub giant_shard_bytes: u64
+    /// Total sealed `idx_log` bytes threshold that triggers oldest-segment reclamation (default 2 GiB).
+    pub max_healthy_sealed_bytes: u64
+    /// Sealed `idx_log` segment count threshold that triggers oldest-segment reclamation (default 32).
+    pub max_healthy_sealed_segments: u64
+}
+
+pub fn IndexFoldPolicy.default() -> IndexFoldPolicy {
+    IndexFoldPolicy {
+        min_dirty_entries_small: 64u64,
+        bytes_per_required_entry: 16_384u64,
+        max_required_entries: 250_000u64,
+        giant_shard_bytes: 1_073_741_824u64,       // 1 GiB
+        max_healthy_sealed_bytes: 3_221_225_472u64, // 3 GiB (replays in < 2s; ~3 sweeps/day)
+        max_healthy_sealed_segments: 48u64,         // 48 x 64 MiB = 3 GiB
+    }
+}
+
+@derive(Copy, Eq)
+pub enum IndexFoldReason {
+    Idle
+    MostChanged
+    ReclaimOldestLog
+}
+
+@derive(Copy, Eq)
+pub struct IndexFoldDecision {
+    pub reason: IndexFoldReason
+    pub family: u8
+    pub shard: u64
+    pub dirty_entries: u64
+    pub total_dirty_entries: u64
+    pub shard_bytes: u64
+    pub allow_empty_watermark: bool
+}
+
+// ============================================================================
+// IndexStore Accessors & Smart Shard Selection
+// ============================================================================
+
+pub fn IndexStore.set_log_segment_cap(mut idx: IndexStore, cap_bytes: u64) {
+    if cap_bytes > 0u64 {
+        idx.log_segment_cap = cap_bytes
+    }
+}
+
+pub fn IndexStore.sealed_log_count(idx: IndexStore) -> u64 {
+    idx.sealed_log_files.len()
+}
+
+pub fn IndexStore.sealed_log_bytes(idx: IndexStore) -> u64 {
+    let sum: u64 = 0u64
+    let vals = idx.sealed_log_files.values_view()
+    for i in 0u64..vals.len() {
+        sum = sum.saturating_add(vals[i].len)
+    }
+    sum
+}
+
+pub fn IndexStore.log_bytes(idx: IndexStore) -> u64 {
+    idx.sealed_log_bytes().saturating_add(idx.active_log_offset)
+}
+
+pub fn IndexStore.oldest_sealed_log_segment(idx: IndexStore) -> Option<u64> {
+    let ks = idx.sealed_log_files.keys_view()
+    if ks.is_empty() { return .None }
+    let min_seg = ks[0]
+    for i in 1u64..ks.len() {
+        if ks[i] < min_seg { min_seg = ks[i] }
+    }
+    .Some(min_seg)
+}
+
+pub fn IndexStore.shard_file_bytes(idx: IndexStore, family: u8, shard: u64) -> u64 {
+    let fi = family.to_u64()
+    if fi >= INDEX_FAMILY_COUNT || shard >= INDEX_SHARDS { return 0u64 }
+    match idx.shards[fi][shard] {
+        .Some(m) => m.file_len,
+        .None => 0u64,
+    }
+}
+
+pub fn IndexStore.total_shard_bytes(idx: IndexStore) -> u64 {
+    let sum: u64 = 0u64
+    for fi in 0u64..INDEX_FAMILY_COUNT {
+        for sh in 0u64..INDEX_SHARDS {
+            if idx.shards[fi][sh] is .Some(m) {
+                sum = sum.saturating_add(m.file_len)
+            }
+        }
+    }
+    sum
+}
+
+pub fn IndexStore.compact_state_snapshot(idx: IndexStore) -> IndexCompactState {
+    clone_index_compact_state(idx.compact_state)
+}
+
+priv fn idx_yield_score(entries: u64, shard_bytes: u64) -> u64 {
+    let denom = shard_bytes.saturating_add(IDX_SCORE_SMOOTH_BYTES)
+    let scaled = if entries > std.u64.MAX / IDX_SCORE_SCALE {
+        std.u64.MAX
+    } else {
+        entries * IDX_SCORE_SCALE
+    }
+    scaled / denom
+}
+
+priv fn idx_cyclic_dist(flat: u64, cursor: u64) -> u64 {
+    (flat + IDX_TOTAL_SHARDS - (cursor % IDX_TOTAL_SHARDS)) % IDX_TOTAL_SHARDS
+}
+
+/// Selects the next index shard to fold:
+/// 1. Under sealed delta-log pressure (`sealed_count >= max_healthy_sealed_segments` or
+///    `sealed_bytes >= max_healthy_sealed_bytes`): picks a shard pinning the oldest sealed segment,
+///    folding non-giant shards (`< giant_shard_bytes`) FIRST so giant shards like the 7.2 GB
+///    Token Program shard fold LAST and retire a whole batch of sealed delta logs in one write.
+///    Handles cross-segment `+1/-1` cancellation pinners via `allow_empty_watermark = true`.
+/// 2. In normal mode: picks the highest dirty-entries-per-MB shard that meets its size-scaled
+///    minimum dirty threshold, returning `Idle` when no shard is worth rewriting yet.
+pub fn IndexStore.pick_shard_to_fold(idx: IndexStore, policy: IndexFoldPolicy) -> IndexFoldDecision {
+    let counts = waiting_entries(idx)
+    let total_dirty: u64 = 0u64
+    for c in counts { total_dirty += c }
+    let cursor = idx.compact_state.cursor % IDX_TOTAL_SHARDS
+
+    let sealed_count = idx.sealed_log_count()
+    let sealed_bytes = idx.sealed_log_bytes()
+    let under_pressure = sealed_count >= policy.max_healthy_sealed_segments
+        || sealed_bytes >= policy.max_healthy_sealed_bytes
+
+    if under_pressure {
+        if idx.oldest_sealed_log_segment() is .Some(old_seg) {
+            if idx.sealed_log_meta.get_view(old_seg) is .Some(meta) {
+                if meta.shard_max_seq.len() == IDX_TOTAL_SHARDS {
+                    // Two-tier selection among pinners of `old_seg`: prefer non-giant pinners first!
+                    let best_small: Option<u64> = .None
+                    let best_small_score: u64 = 0u64
+                    let best_small_cnt: u64 = 0u64
+                    let best_small_bytes: u64 = 0u64
+
+                    let best_giant: Option<u64> = .None
+                    let best_giant_score: u64 = 0u64
+                    let best_giant_cnt: u64 = 0u64
+                    let best_giant_bytes: u64 = 0u64
+
+                    for flat in 0u64..IDX_TOTAL_SHARDS {
+                        let req = meta.shard_max_seq[flat]
+                        if req == 0u32 { continue }
+                        let fi = flat / INDEX_SHARDS
+                        let sh = flat % INDEX_SHARDS
+                        if idx.shard_compacted_seq[fi][sh] >= req { continue }
+
+                        let sb: u64 = match idx.shards[fi][sh] {
+                            .Some(m) => m.file_len,
+                            .None => 0u64,
+                        }
+                        let cnt = counts[flat]
+                        let eff_cnt = if cnt > 0u64 { cnt } else { 1u64 }
+                        let score = idx_yield_score(eff_cnt, sb)
+
+                        let is_giant = policy.giant_shard_bytes > 0u64 && sb >= policy.giant_shard_bytes
+                        if !is_giant {
+                            let better: bool = match best_small {
+                                .None => true,
+                                .Some(prev) => {
+                                    if score != best_small_score { score > best_small_score }
+                                    else if cnt != best_small_cnt { cnt > best_small_cnt }
+                                    else if sb != best_small_bytes { sb < best_small_bytes }
+                                    else { idx_cyclic_dist(flat, cursor) < idx_cyclic_dist(prev, cursor) }
+                                },
+                            }
+                            if better {
+                                best_small = .Some(flat)
+                                best_small_score = score
+                                best_small_cnt = cnt
+                                best_small_bytes = sb
+                            }
+                        } else {
+                            let better: bool = match best_giant {
+                                .None => true,
+                                .Some(prev) => {
+                                    if score != best_giant_score { score > best_giant_score }
+                                    else if cnt != best_giant_cnt { cnt > best_giant_cnt }
+                                    else { idx_cyclic_dist(flat, cursor) < idx_cyclic_dist(prev, cursor) }
+                                },
+                            }
+                            if better {
+                                best_giant = .Some(flat)
+                                best_giant_score = score
+                                best_giant_cnt = cnt
+                                best_giant_bytes = sb
+                            }
+                        }
+                    }
+
+                    let picked_opt: Option<(u64, u64, u64)> = match best_small {
+                        .Some(flat) => .Some((flat, best_small_cnt, best_small_bytes)),
+                        .None => match best_giant {
+                            .Some(flat) => .Some((flat, best_giant_cnt, best_giant_bytes)),
+                            .None => .None,
+                        },
+                    }
+                    if picked_opt is .Some((flat, cnt, sb)) {
+                        return IndexFoldDecision {
+                            reason: IndexFoldReason.ReclaimOldestLog,
+                            family: (flat / INDEX_SHARDS).to_u8(),
+                            shard: flat % INDEX_SHARDS,
+                            dirty_entries: cnt,
+                            total_dirty_entries: total_dirty,
+                            shard_bytes: sb,
+                            allow_empty_watermark: cnt == 0u64,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Normal mode: most-changed per MB among shards exceeding their size-scaled minimum dirty threshold.
+    let best: Option<u64> = .None
+    let best_score: u64 = 0u64
+    let best_cnt: u64 = 0u64
+    let best_bytes: u64 = 0u64
+
+    for flat in 0u64..IDX_TOTAL_SHARDS {
+        let cnt = counts[flat]
+        if cnt == 0u64 { continue }
+        let fi = flat / INDEX_SHARDS
+        let sh = flat % INDEX_SHARDS
+        let sb: u64 = match idx.shards[fi][sh] {
+            .Some(m) => m.file_len,
+            .None => 0u64,
+        }
+        let by_size: u64 = if policy.bytes_per_required_entry > 0u64 {
+            sb / policy.bytes_per_required_entry
+        } else {
+            0u64
+        }
+        let floored = std.num.max(policy.min_dirty_entries_small, by_size)
+        let req = std.num.min(policy.max_required_entries, floored)
+        if cnt < req { continue }
+
+        let score = idx_yield_score(cnt, sb)
+        let better: bool = match best {
+            .None => true,
+            .Some(prev) => {
+                if score != best_score { score > best_score }
+                else if cnt != best_cnt { cnt > best_cnt }
+                else { idx_cyclic_dist(flat, cursor) < idx_cyclic_dist(prev, cursor) }
+            },
+        }
+        if better {
+            best = .Some(flat)
+            best_score = score
+            best_cnt = cnt
+            best_bytes = sb
+        }
+    }
+
+    match best {
+        .Some(flat) => IndexFoldDecision {
+            reason: IndexFoldReason.MostChanged,
+            family: (flat / INDEX_SHARDS).to_u8(),
+            shard: flat % INDEX_SHARDS,
+            dirty_entries: best_cnt,
+            total_dirty_entries: total_dirty,
+            shard_bytes: best_bytes,
+            allow_empty_watermark: false,
+        },
+        .None => IndexFoldDecision {
+            reason: IndexFoldReason.Idle,
+            family: 0u8,
+            shard: 0u64,
+            dirty_entries: 0u64,
+            total_dirty_entries: total_dirty,
+            shard_bytes: 0u64,
+            allow_empty_watermark: false,
+        },
+    }
+}
+
+/// Immediately retires any already-covered sealed `idx_log_<seg>.bin` segments from `index.desc`
+/// without needing to rewrite another shard. Flushes any pending `unflushed_ops` first so
+/// `index.desc` never advances `exact_slot` ahead of durable `idx_log` bytes.
+/// Returns paths of retired log files ready for safe unlink.
+pub fn IndexStore.retire_covered_sealed_logs(mut idx: IndexStore) -> Vec<str> needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.is_empty() || idx.is_legacy_v1 || idx.needs_log_reset || idx.sealed_log_files.is_empty() {
+        return []
+    }
+    if !idx.unflushed_ops.is_empty() || !idx.unflushed_mint_owner_ops.is_empty() || !idx.has_persisted_desc {
+        flush_deltas_impl(mut idx)?
+    }
+    if idx.sealed_log_files.is_empty() {
+        return []
+    }
+    let to_retire = compute_retireable_sealed_segments(
+        idx.sealed_log_files,
+        idx.sealed_log_meta,
+        idx.active_log_offset,
+        idx.active_log_meta,
+        idx.shard_compacted_seq.view_of(),
+        0u64,
+        0u64,
+        0u32,
+        false,
+    )
+    if to_retire.is_empty() { return [] }
+
+    let retire_set: Set<u64> = Set.new()
+    for seg in to_retire { let _ = retire_set.insert(seg) }
+
+    let kept_sealed: Map<u64, safe.FileChecksumEntry> = Map.new()
+    let skeys = idx.sealed_log_files.keys_view()
+    let svals = idx.sealed_log_files.values_view()
+    for i in 0u64..skeys.len() {
+        if !retire_set.contains(skeys[i]) {
+            kept_sealed.insert(skeys[i], clone_checksum_entry(svals[i]))
+        }
+    }
+
+    let desc_files = build_v2_descriptor_files(idx.shards.view_of(), kept_sealed)
+    let desc = make_v2_descriptor(
+        idx.slot,
+        idx.base_slot,
+        idx.active_log_segment,
+        idx.active_log_offset,
+        idx.total_supply,
+        move desc_files,
+    )
+    try {
+        safe.save_descriptor(idx.dir, INDEX_DESC_FILE, desc)?
+    } catch {
+        e => fail safe_err_to_index_err("IndexStore.retire_covered_sealed_logs save_descriptor", e),
+    }
+
+    save_mint_owner_state(idx.dir, desc, idx.mint_owner_incomplete.view_of())
+    idx.persisted_slot = idx.slot
+    idx.persisted_total_supply = idx.total_supply
+    idx.has_persisted_desc = true
+
+    let retired_paths: Vec<str> = []
+    for seg in to_retire {
+        let _ = idx.sealed_log_files.remove(seg)
+        let _ = idx.sealed_log_meta.remove(seg)
+        retired_paths.push(std.path.join(idx.dir, idx_log_filename(seg)))
+        retired_paths.push(std.path.join(idx.dir, idx_olog_filename(seg)))
+    }
+    idx.compact_state.total_logs_retired = idx.compact_state.total_logs_retired.saturating_add(to_retire.len())
+    let _ = save_index_compact_state(idx.dir, idx.compact_state)
+    retired_paths
+}

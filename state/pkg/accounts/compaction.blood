@@ -1,0 +1,828 @@
+/// Smart write-amplification-aware account shard compaction, O(1) per-shard dirty/pinning tracking,
+/// log-reclamation balance, and optional persisted compaction cursor (`compact_state.bin`, Rule 1 safe).
+namespace accounts
+
+/// Optional sidecar file storing compaction progress across restarts (NOT listed in `accounts.desc`,
+/// ignored by older binaries -> 100% Rule 1 rollback-safe).
+pub const ACCT_COMPACT_STATE_FILE: str = "compact_state.bin"
+priv const ACCT_COMPACT_MAGIC: [u8; 4] = [66u8, 65u8, 67u8, 83u8] // "BACS"
+priv const ACCT_COMPACT_VERSION: u32 = 1u32
+priv const ACCT_COMPACT_MAX_BYTES: u64 = 65_536u64
+priv const ACCT_SCORE_SCALE: u64 = 1_048_576u64
+
+/// Policy parameters governing when and which account shard to fold vs reclaim via sparse log GC.
+@derive(Copy, Eq)
+pub struct AccountFoldPolicy {
+    /// Cap on required dirty bytes in normal mode (default 16 MiB for ~164 MiB mainnet shards).
+    pub min_dirty_bytes: u64
+    /// Minimum dirty-to-base ratio in basis points (1/10000) in normal mode (default 800 = 8%).
+    pub min_dirty_bps: u64
+    /// Minimum dirty bytes floor for small/test shards (default 4 KiB).
+    pub small_shard_floor_bytes: u64
+    /// Sealed 1 GiB log segment count that triggers oldest-segment reclamation mode (default 8).
+    pub max_healthy_sealed_segments: u64
+    /// Total log bytes that triggers oldest-segment reclamation mode (default 8 GiB).
+    pub max_healthy_log_bytes: u64
+    /// Max live-byte percentage (0..100) for cheap sparse-segment GC re-append (default 15%).
+    pub sparse_gc_max_live_pct: u64
+    /// Minimum dirty keys to materialize an empty/unwritten shard in normal mode (default 1).
+    pub min_dirty_keys_new_shard: u64
+}
+
+pub fn AccountFoldPolicy.default() -> AccountFoldPolicy {
+    AccountFoldPolicy {
+        min_dirty_bytes: 16_777_216u64,        // 16 MiB
+        min_dirty_bps: 800u64,                 // 8.0% of base shard size (~13 MiB on 164 MiB shard)
+        small_shard_floor_bytes: 4_096u64,     // 4 KiB floor for small shards
+        max_healthy_sealed_segments: 12u64,    // 12 x 1 GiB = 12 GiB sealed log target (~4s NVMe replay)
+        max_healthy_log_bytes: 12_884_901_888u64, // 12 GiB total log target
+        sparse_gc_max_live_pct: 15u64,         // GC re-append if <= 15% live and cheaper than folding pinners
+        min_dirty_keys_new_shard: 1u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AccountFoldReason {
+    MostChanged
+    ReclaimOldestSegment
+}
+
+@derive(Copy, Eq)
+pub enum AccountFoldAction {
+    Idle
+    GcDeadSegments
+    GcSparseSegments { max_live_pct: u64 }
+    FoldShard { shard: u64, reason: AccountFoldReason, dirty_bytes: u64, base_bytes: u64 }
+}
+
+/// Persisted compaction progress so restarts resume smoothly without resetting to shard 0.
+pub struct AccountCompactState {
+    pub last_shard: u64
+    pub cursor: u64
+    pub total_folds: u64
+    pub total_bytes_written: u64
+    pub last_fold_slot: u64
+    pub shard_last_fold_slot: Vec<u64>
+}
+
+pub fn AccountCompactState.empty() -> AccountCompactState {
+    AccountCompactState {
+        last_shard: 0u64,
+        cursor: 0u64,
+        total_folds: 0u64,
+        total_bytes_written: 0u64,
+        last_fold_slot: 0u64,
+        shard_last_fold_slot: make_zero_gens(),
+    }
+}
+
+pub fn AccountCompactState.with_cursor(cursor: u64) -> AccountCompactState {
+    let st = AccountCompactState.empty()
+    st.cursor = cursor % BASE_SHARDS
+    st
+}
+
+pub fn clone_acct_compact_state(st: AccountCompactState) -> AccountCompactState {
+    AccountCompactState {
+        last_shard: st.last_shard,
+        cursor: st.cursor,
+        total_folds: st.total_folds,
+        total_bytes_written: st.total_bytes_written,
+        last_fold_slot: st.last_fold_slot,
+        shard_last_fold_slot: std.slice.to_vec(st.shard_last_fold_slot.view_of()),
+    }
+}
+
+pub fn AccountCompactState.record_fold(mut st: AccountCompactState, shard: u64, slot: u64, written_bytes: u64) {
+    if shard >= BASE_SHARDS { return }
+    if st.shard_last_fold_slot.len() != BASE_SHARDS {
+        st.shard_last_fold_slot = make_zero_gens()
+    }
+    st.last_shard = shard
+    st.cursor = (shard + 1u64) % BASE_SHARDS
+    st.total_folds = st.total_folds.saturating_add(1u64)
+    st.total_bytes_written = st.total_bytes_written.saturating_add(written_bytes)
+    st.last_fold_slot = slot
+    st.shard_last_fold_slot[shard] = slot
+}
+
+/// Encodes `AccountCompactState` into a CRC32C-verified `BACS` v1 binary envelope.
+pub fn encode_acct_compact_state(st: AccountCompactState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64 + BASE_SHARDS * 8u64 + 4u64)
+    out.push_bytes(ACCT_COMPACT_MAGIC)
+    out.push_u32_le(ACCT_COMPACT_VERSION)
+    out.push_u64_le(st.last_shard)
+    out.push_u64_le(st.cursor)
+    out.push_u64_le(st.total_folds)
+    out.push_u64_le(st.total_bytes_written)
+    out.push_u64_le(st.last_fold_slot)
+    for sh in 0u64..BASE_SHARDS {
+        let v: u64 = if sh < st.shard_last_fold_slot.len() { st.shard_last_fold_slot[sh] } else { 0u64 }
+        out.push_u64_le(v)
+    }
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and CRC32C-verifies a `BACS` v1 compaction state blob. Returns `.None` if malformed/corrupt.
+pub fn decode_acct_compact_state(raw: [u8]) -> Option<AccountCompactState> {
+    let expected_len: u64 = 48u64 + BASE_SHARDS * 8u64 + 4u64
+    if raw.len() != expected_len { return .None }
+    if raw[0] != ACCT_COMPACT_MAGIC[0]
+        || raw[1] != ACCT_COMPACT_MAGIC[1]
+        || raw[2] != ACCT_COMPACT_MAGIC[2]
+        || raw[3] != ACCT_COMPACT_MAGIC[3]
+    {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != ACCT_COMPACT_VERSION { return .None }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc { return .None }
+
+    let last_shard = std.bytes.load_u64_le(raw, 8u64)
+    let cursor = std.bytes.load_u64_le(raw, 16u64)
+    if last_shard >= BASE_SHARDS || cursor >= BASE_SHARDS { return .None }
+    let total_folds = std.bytes.load_u64_le(raw, 24u64)
+    let total_bytes_written = std.bytes.load_u64_le(raw, 32u64)
+    let last_fold_slot = std.bytes.load_u64_le(raw, 40u64)
+    let slots: Vec<u64> = Vec.with_capacity<u64>(BASE_SHARDS)
+    for sh in 0u64..BASE_SHARDS {
+        slots.push(std.bytes.load_u64_le(raw, 48u64 + sh * 8u64))
+    }
+    .Some(AccountCompactState {
+        last_shard,
+        cursor,
+        total_folds,
+        total_bytes_written,
+        last_fold_slot,
+        shard_last_fold_slot: move slots,
+    })
+}
+
+/// Best-effort durable persistence of `<dir>/compact_state.bin` (never fails a committed compaction).
+pub fn save_acct_compact_state(dir: str, st: AccountCompactState) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let encoded = encode_acct_compact_state(st)
+    let path = std.path.join(dir, ACCT_COMPACT_STATE_FILE)
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Loads optional `<dir>/compact_state.bin`, returning `.None` if absent or corrupt.
+pub fn load_acct_compact_state(dir: str) -> Option<AccountCompactState> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let path = std.path.join(dir, ACCT_COMPACT_STATE_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, ACCT_COMPACT_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move raw_opt {
+        .Some(b) => decode_acct_compact_state(b.view_of()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// O(1) Per-Shard & Per-Segment Live-Byte Tracking
+// ============================================================================
+
+priv fn seg_shard_add(mut seg_map: Map<u64, Vec<u64>>, seg: u64, sh: u64, bytes: u64) {
+    if sh >= BASE_SHARDS || bytes == 0u64 { return }
+    if seg_map.index_of_opt(seg) is .Some(idx) {
+        seg_map.with_value_mut(idx) { arr =>
+            arr[sh] = arr[sh].saturating_add(bytes)
+        }
+    } else {
+        let arr = make_zero_gens()
+        arr[sh] = bytes
+        seg_map.insert(seg, move arr)
+    }
+}
+
+priv fn seg_shard_sub(mut seg_map: Map<u64, Vec<u64>>, seg: u64, sh: u64, bytes: u64) {
+    if sh >= BASE_SHARDS || bytes == 0u64 { return }
+    if seg_map.index_of_opt(seg) is .Some(idx) {
+        seg_map.with_value_mut(idx) { arr =>
+            arr[sh] = arr[sh].saturating_sub(bytes)
+        }
+    }
+}
+
+priv fn rebuild_dirty_tracking_from_log_index(
+    log_index: Map<codec.Key, LogLoc>,
+) -> (Vec<u64>, Vec<u64>, Map<u64, Vec<u64>>) {
+    let dirty_keys = make_zero_gens()
+    let dirty_bytes = make_zero_gens()
+    let seg_shards: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    let ks = log_index.keys_view()
+    let vs = log_index.values_view()
+    for i in 0u64..ks.len() {
+        let sh = key_shard(ks[i])
+        let loc = vs[i]
+        let blen = loc.len.to_u64()
+        dirty_keys[sh] += 1u64
+        dirty_bytes[sh] = dirty_bytes[sh].saturating_add(blen)
+        seg_shard_add(mut seg_shards, loc.segment, sh, blen)
+    }
+    (move dirty_keys, move dirty_bytes, move seg_shards)
+}
+
+priv fn track_insert_log_loc(
+    mut s: AccountStore,
+    key: codec.Key,
+    loc: LogLoc,
+    add_to_total: bool,
+) {
+    let sh = key_shard(key)
+    let prev_opt = s.log_index.get_cloned(key)
+    index_insert_log_loc(mut s.log_index, mut s.log_segments, key, loc, add_to_total)
+    if s.shard_dirty_keys.len() != BASE_SHARDS { s.shard_dirty_keys = make_zero_gens() }
+    if s.shard_dirty_bytes.len() != BASE_SHARDS { s.shard_dirty_bytes = make_zero_gens() }
+    match prev_opt {
+        .Some(prev) => {
+            let plen = prev.len.to_u64()
+            s.shard_dirty_bytes[sh] = s.shard_dirty_bytes[sh].saturating_sub(plen)
+            seg_shard_sub(mut s.seg_shard_live_bytes, prev.segment, sh, plen)
+        },
+        .None => {
+            s.shard_dirty_keys[sh] += 1u64
+        },
+    }
+    let nlen = loc.len.to_u64()
+    s.shard_dirty_bytes[sh] = s.shard_dirty_bytes[sh].saturating_add(nlen)
+    seg_shard_add(mut s.seg_shard_live_bytes, loc.segment, sh, nlen)
+}
+
+priv fn track_remove_log_key(mut s: AccountStore, key: codec.Key) {
+    let sh = key_shard(key)
+    let prev_opt = s.log_index.get_cloned(key)
+    index_remove_log_key(mut s.log_index, mut s.log_segments, key)
+    if s.shard_dirty_keys.len() != BASE_SHARDS || s.shard_dirty_bytes.len() != BASE_SHARDS {
+        return
+    }
+    if prev_opt is .Some(prev) {
+        let plen = prev.len.to_u64()
+        s.shard_dirty_keys[sh] = s.shard_dirty_keys[sh].saturating_sub(1u64)
+        s.shard_dirty_bytes[sh] = s.shard_dirty_bytes[sh].saturating_sub(plen)
+        seg_shard_sub(mut s.seg_shard_live_bytes, prev.segment, sh, plen)
+    }
+}
+
+priv fn least_written_shard_from_gens(gens: [u64]) -> u64 {
+    let best = 0u64
+    for sh in 1u64..gens.len() {
+        if gens[sh] < gens[best] { best = sh }
+    }
+    best
+}
+
+// ============================================================================
+// Inspection & Smart Most-Changed-First / Log-Reclamation Selection
+// ============================================================================
+
+pub fn AccountStore.shard_dirty_keys(s: AccountStore, shard: u64) -> u64 {
+    if shard >= s.shard_dirty_keys.len() { 0u64 } else { s.shard_dirty_keys[shard] }
+}
+
+pub fn AccountStore.shard_dirty_bytes(s: AccountStore, shard: u64) -> u64 {
+    if shard >= s.shard_dirty_bytes.len() { 0u64 } else { s.shard_dirty_bytes[shard] }
+}
+
+pub fn AccountStore.shard_base_bytes(s: AccountStore, shard: u64) -> u64 {
+    if shard >= s.shards.len() { return 0u64 }
+    match s.shards[shard] {
+        .Some(m) => m.file_len,
+        .None => 0u64,
+    }
+}
+
+pub fn AccountStore.total_base_bytes(s: AccountStore) -> u64 {
+    let sum: u64 = 0u64
+    for sh in 0u64..s.shards.len() {
+        if s.shards[sh] is .Some(m) {
+            sum = sum.saturating_add(m.file_len)
+        }
+    }
+    sum
+}
+
+pub fn AccountStore.sealed_log_count(s: AccountStore) -> u64 {
+    s.sealed_log_files.len()
+}
+
+pub fn AccountStore.oldest_sealed_segment(s: AccountStore) -> Option<u64> {
+    let ks = s.sealed_log_files.keys_view()
+    if ks.is_empty() { return .None }
+    let min_seg = ks[0]
+    for i in 1u64..ks.len() {
+        if ks[i] < min_seg { min_seg = ks[i] }
+    }
+    .Some(min_seg)
+}
+
+pub fn AccountStore.segment_shard_live_bytes(s: AccountStore, segment: u64, shard: u64) -> u64 {
+    if shard >= BASE_SHARDS { return 0u64 }
+    match s.seg_shard_live_bytes.get_view(segment) {
+        .Some(arr) => if shard < arr.len() { arr[shard] } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+pub fn AccountStore.compact_state_snapshot(s: AccountStore) -> AccountCompactState {
+    clone_acct_compact_state(s.compact_state)
+}
+
+pub fn AccountStore.set_persist_fingerprints_per_layer(mut s: AccountStore, enabled: bool) {
+    s.persist_fingerprints_per_layer = enabled
+}
+
+priv fn acct_yield_score(numerator_bytes: u64, base_bytes: u64) -> u64 {
+    let denom = base_bytes.saturating_add(ACCT_SCORE_SCALE)
+    let scaled = if numerator_bytes > std.u64.MAX / ACCT_SCORE_SCALE {
+        std.u64.MAX
+    } else {
+        numerator_bytes * ACCT_SCORE_SCALE
+    }
+    scaled / denom
+}
+
+priv fn cyclic_dist(sh: u64, cursor: u64, count: u64) -> u64 {
+    (sh + count - (cursor % count)) % count
+}
+
+/// Picks the next compaction/reclamation action in O(1024):
+/// 1. Under sealed-log pressure (`sealed_count >= max_healthy_sealed_segments` or `log_bytes >= max_healthy_log_bytes`):
+///    - Drops 0-live dead segments immediately (free).
+///    - Uses cheap sparse-segment GC re-append when oldest sealed segment has `<= sparse_gc_max_live_pct`% live
+///      bytes AND re-appending is strictly cheaper than rewriting all pinning base shards.
+///    - Otherwise folds the highest-yield shard pinning the oldest sealed segment!
+/// 2. In normal mode:
+///    - Folds the highest dirty-to-shard-size yield shard that meets the minimum dirty threshold
+///      (skipping barely-dirty ~165 MiB base shards so overwrites coalesce in the change log!).
+///    - If no shard crosses the threshold, still drops any 0-live dead sealed segments, else returns `Idle`.
+pub fn AccountStore.pick_fold_action(s: AccountStore, policy: AccountFoldPolicy) -> AccountFoldAction {
+    let sealed_count = s.sealed_log_files.len()
+    let total_log_bytes = s.log_bytes()
+    let oldest_opt = s.oldest_sealed_segment()
+    let cursor = s.compact_state.cursor % BASE_SHARDS
+
+    let any_dead_sealed = false
+    for seg in s.sealed_log_files.keys_view() {
+        let live = match s.log_segments.get_cloned(seg) {
+            .Some(st) => st.live_bytes,
+            .None => 0u64,
+        }
+        if live == 0u64 {
+            any_dead_sealed = true
+            break
+        }
+    }
+    if any_dead_sealed {
+        return AccountFoldAction.GcDeadSegments
+    }
+
+    let under_pressure = sealed_count >= policy.max_healthy_sealed_segments
+        || total_log_bytes >= policy.max_healthy_log_bytes
+
+    if under_pressure {
+        if oldest_opt is .Some(old_seg) {
+            let old_stats = s.log_segments.get_cloned(old_seg)
+            let old_live: u64 = match old_stats {
+                .Some(st) => st.live_bytes,
+                .None => 0u64,
+            }
+            let old_total: u64 = match old_stats {
+                .Some(st) => st.total_bytes,
+                .None => 0u64,
+            }
+            if old_live == 0u64 {
+                return AccountFoldAction.GcDeadSegments
+            }
+
+            let pinner_base_sum: u64 = 0u64
+            let best_sh: Option<u64> = .None
+            let best_score: u64 = 0u64
+            let best_seg_live: u64 = 0u64
+            let best_dirty: u64 = 0u64
+            let best_base: u64 = 0u64
+
+            for sh in 0u64..BASE_SHARDS {
+                let seg_live = s.segment_shard_live_bytes(old_seg, sh)
+                if seg_live == 0u64 { continue }
+                let base_b = s.shard_base_bytes(sh)
+                let dirty_b = s.shard_dirty_bytes(sh)
+                pinner_base_sum = pinner_base_sum.saturating_add(base_b)
+                let weighted = seg_live.saturating_mul(2u64).saturating_add(dirty_b)
+                let score = acct_yield_score(weighted, base_b)
+                let better: bool = match best_sh {
+                    .None => true,
+                    .Some(prev_sh) => {
+                        if score != best_score {
+                            score > best_score
+                        } else if seg_live != best_seg_live {
+                            seg_live > best_seg_live
+                        } else if dirty_b != best_dirty {
+                            dirty_b > best_dirty
+                        } else {
+                            cyclic_dist(sh, cursor, BASE_SHARDS) < cyclic_dist(prev_sh, cursor, BASE_SHARDS)
+                        }
+                    },
+                }
+                if better {
+                    best_sh = .Some(sh)
+                    best_score = score
+                    best_seg_live = seg_live
+                    best_dirty = dirty_b
+                    best_base = base_b
+                }
+            }
+
+            // If oldest sealed segment is sparse (`<= sparse_gc_max_live_pct`%) AND re-appending its
+            // surviving rows is strictly cheaper than rewriting the pinning base shards, use cheap GC!
+            let pct_cap = if policy.sparse_gc_max_live_pct > 100u64 { 100u64 } else { policy.sparse_gc_max_live_pct }
+            if pct_cap > 0u64
+                && old_total > 0u64
+                && old_live.saturating_mul(100u64) <= old_total.saturating_mul(pct_cap)
+                && (pinner_base_sum == 0u64 || old_live < pinner_base_sum)
+            {
+                return AccountFoldAction.GcSparseSegments { max_live_pct: pct_cap }
+            }
+
+            if best_sh is .Some(sh) {
+                return AccountFoldAction.FoldShard {
+                    shard: sh,
+                    reason: AccountFoldReason.ReclaimOldestSegment,
+                    dirty_bytes: best_dirty,
+                    base_bytes: best_base,
+                }
+            }
+        }
+    }
+
+    // Normal mode: pick highest dirty-to-shard-size yield among shards meeting the minimum dirty threshold.
+    let best_sh: Option<u64> = .None
+    let best_score: u64 = 0u64
+    let best_dirty: u64 = 0u64
+    let best_keys: u64 = 0u64
+    let best_base: u64 = 0u64
+
+    for sh in 0u64..BASE_SHARDS {
+        let dkeys = s.shard_dirty_keys(sh)
+        if dkeys == 0u64 { continue }
+        let dbytes = s.shard_dirty_bytes(sh)
+        let base_b = s.shard_base_bytes(sh)
+
+        let eligible: bool = if base_b == 0u64 {
+            dkeys >= policy.min_dirty_keys_new_shard || dbytes >= policy.small_shard_floor_bytes
+        } else {
+            let ratio_need = base_b.saturating_mul(policy.min_dirty_bps) / 10_000u64
+            let floored = std.num.max(policy.small_shard_floor_bytes, ratio_need)
+            let need = std.num.min(policy.min_dirty_bytes, floored)
+            dbytes >= need
+        }
+        if !eligible { continue }
+
+        let score = acct_yield_score(dbytes, base_b)
+        let better: bool = match best_sh {
+            .None => true,
+            .Some(prev_sh) => {
+                if score != best_score {
+                    score > best_score
+                } else if dbytes != best_dirty {
+                    dbytes > best_dirty
+                } else if dkeys != best_keys {
+                    dkeys > best_keys
+                } else {
+                    cyclic_dist(sh, cursor, BASE_SHARDS) < cyclic_dist(prev_sh, cursor, BASE_SHARDS)
+                }
+            },
+        }
+        if better {
+            best_sh = .Some(sh)
+            best_score = score
+            best_dirty = dbytes
+            best_keys = dkeys
+            best_base = base_b
+        }
+    }
+
+    match best_sh {
+        .Some(sh) => AccountFoldAction.FoldShard {
+            shard: sh,
+            reason: AccountFoldReason.MostChanged,
+            dirty_bytes: best_dirty,
+            base_bytes: best_base,
+        },
+        .None => AccountFoldAction.Idle,
+    }
+}
+
+// ============================================================================
+// 3-Step Off-Lock Sparse Change-Log GC (1 Sealed Segment per Tick, 1 FD Open)
+// ============================================================================
+
+/// Step 1 output: live `(key, LogLoc)` snapshot of ONE sealed segment sorted by offset ASC.
+pub struct AccountLogGcPlan {
+    pub dir: str
+    pub segment: u64
+    pub items: Vec<(codec.Key, LogLoc)>
+}
+
+/// Step 2 output: raw validated `BSCL` record bytes read off-lock through a single open FD.
+pub struct AccountLogGcRead {
+    pub dir: str
+    pub segment: u64
+    pub items: Vec<(codec.Key, LogLoc, u64)>
+    pub raw: Vec<u8>
+}
+
+/// Step 1 (brief lock): selects at most ONE oldest eligible sealed change-log segment whose
+/// `live_bytes == 0` or `live_bytes / total_bytes <= max_live_pct / 100`, snapshots its live
+/// `(key, LogLoc)` rows sorted by `offset` ASC (O(1) with empty `items` for 0-live dead segments).
+pub fn AccountStore.begin_gc_oldest_sealed(s: AccountStore, max_live_pct: u64) -> Option<AccountLogGcPlan> {
+    let pct: u64 = if max_live_pct > 100u64 { 100u64 } else { max_live_pct }
+    let sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+    sealed_ids.sort_u64()
+
+    let chosen_opt: Option<(u64, u64)> = .None
+    for i in 0u64..sealed_ids.len() {
+        let seg = sealed_ids[i]
+        let (eligible, live_entries): (bool, u64) = match s.log_segments.get_cloned(seg) {
+            .Some(st) => {
+                let ok = st.live_bytes == 0u64
+                    || (pct > 0u64 && st.total_bytes > 0u64 && st.live_bytes.saturating_mul(100u64) <= st.total_bytes.saturating_mul(pct))
+                (ok, st.live_entries)
+            },
+            .None => (true, 0u64),
+        }
+        if eligible {
+            chosen_opt = .Some((seg, live_entries))
+            break
+        }
+    }
+    let .Some((seg, live_entries)) = chosen_opt else { return .None }
+
+    if live_entries == 0u64 {
+        return .Some(AccountLogGcPlan {
+            dir: s.dir.clone(),
+            segment: seg,
+            items: Vec.new<(codec.Key, LogLoc)>(),
+        })
+    }
+
+    let all_keys: [codec.Key] = s.log_index.keys_view()
+    let all_locs: [LogLoc] = s.log_index.values_view()
+    let items: Vec<(codec.Key, LogLoc)> = Vec.with_capacity<(codec.Key, LogLoc)>(live_entries)
+    let k_i: u64 = 0u64
+    while k_i < all_keys.len() {
+        if all_locs[k_i].segment == seg {
+            items.push((all_keys[k_i], all_locs[k_i]))
+        }
+        k_i += 1u64
+    }
+    if items.len() > 1u64 {
+        items.sort_by { a, b =>
+            if a.1.offset < b.1.offset { std.Ordering.Less }
+            else if a.1.offset > b.1.offset { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+    }
+    .Some(AccountLogGcPlan {
+        dir: s.dir.clone(),
+        segment: seg,
+        items: move items,
+    })
+}
+
+/// Step 2 (OFF-LOCK): opens `log_<seg>.bin` ONCE, sequentially reads and CRC32C-validates all
+/// planned live records (zero LZ4 decompression), returning contiguous raw bytes ready for commit.
+pub fn AccountLogGcPlan.read_offlock(
+    move plan: AccountLogGcPlan,
+) -> AccountLogGcRead needs { std.sys.Fs } fails { AccountsError } {
+    if plan.items.is_empty() {
+        return AccountLogGcRead {
+            dir: move plan.dir,
+            segment: plan.segment,
+            items: Vec.new<(codec.Key, LogLoc, u64)>(),
+            raw: Vec.new<u8>(),
+        }
+    }
+    let locs: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(plan.items.len())
+    for i in 0u64..plan.items.len() {
+        locs.push((plan.items[i].1.offset, plan.items[i].1.len))
+    }
+    let (raw, rel_offs) = read_log_records_raw_in_segment(plan.dir, plan.segment, locs.view_of())?
+    let out_items: Vec<(codec.Key, LogLoc, u64)> = Vec.with_capacity<(codec.Key, LogLoc, u64)>(plan.items.len())
+    for i in 0u64..plan.items.len() {
+        out_items.push((plan.items[i].0, plan.items[i].1, rel_offs[i]))
+    }
+    AccountLogGcRead {
+        dir: move plan.dir,
+        segment: plan.segment,
+        items: move out_items,
+        raw: move raw,
+    }
+}
+
+/// Step 3 (brief lock): re-checks every planned key against current `s.log_index` (skipping any
+/// key overwritten or compacted while Step 2 ran off-lock so stale rows are NEVER resurrected),
+/// appends surviving raw bytes to the active log segment, commits `accounts.desc` excluding
+/// `pre.segment`, and retires `log_<seg>.bin` via `EpochReclaimer`.
+/// Returns `true` if `pre.segment` was retired, `false` if skipped (rebased/already retired/stale).
+pub fn AccountStore.finish_gc_segment(
+    mut s: AccountStore,
+    move pre: AccountLogGcRead,
+) -> bool needs { std.sys.Fs } fails { AccountsError } {
+    if s.dir != pre.dir || !s.sealed_log_files.contains(pre.segment) {
+        return false
+    }
+    let seg: u64 = pre.segment
+    let raw_view: [u8] = pre.raw.view_of()
+
+    // Re-filter against current `s.log_index`: sealed segments are immutable so live entries can only
+    // shrink concurrently (overwritten by a newer layer or folded by `compact_shard`).
+    let reappend_buf = std.bytes.Bytes.new()
+    let moved_entries: Vec<(codec.Key, u64, u32, bool, u64)> =
+        Vec.with_capacity<(codec.Key, u64, u32, bool, u64)>(pre.items.len())
+    let i: u64 = 0u64
+    while i < pre.items.len() {
+        let (mk, orig_loc, src_off): (codec.Key, LogLoc, u64) = pre.items[i]
+        if s.log_index.get_cloned(mk) == .Some(orig_loc) {
+            let rlen: u64 = orig_loc.len.to_u64()
+            if src_off > raw_view.len() || rlen > raw_view.len() - src_off {
+                return false
+            }
+            let rel_off: u64 = reappend_buf.len()
+            reappend_buf.push_bytes(raw_view[src_off..(src_off + rlen)])
+            moved_entries.push((mk, rel_off, orig_loc.len, orig_loc.closed, orig_loc.slot))
+        }
+        i += 1u64
+    }
+
+    // Defensive completeness guard: never retire `seg` unless EVERY live entry currently pinned in
+    // `seg` is accounted for in `moved_entries`.
+    let current_live_entries: u64 = match s.log_segments.get_cloned(seg) {
+        .Some(st) => st.live_entries,
+        .None => 0u64,
+    }
+    if moved_entries.len() != current_live_entries {
+        return false
+    }
+
+    let target_seg: u64 = s.active_log_segment
+    let target_start_off: u64 = s.active_log_offset
+    let new_end_off: u64 = s.active_log_offset
+    let rotated: bool = false
+    let newly_sealed: Option<safe.FileChecksumEntry> = .None
+    let wrote_gc_log: bool = false
+    let gc_target_path: str = ""
+
+    if reappend_buf.len() > 0u64 {
+        if target_start_off > 0u64 && target_start_off + reappend_buf.len() > s.log_segment_cap {
+            let sealed_active: safe.FileChecksumEntry =
+                checksum_log_segment(s.dir, target_seg, target_start_off)?
+            newly_sealed = .Some(move sealed_active)
+            target_seg = target_seg + 1u64
+            target_start_off = 0u64
+            rotated = true
+        }
+        let target_path: str = std.path.join(s.dir, log_segment_filename(target_seg))
+        truncate_stale_log_tail_if_needed(target_path, target_start_off, "finish_gc_segment")?
+        let written_end: u64 = try {
+            safe.append_and_sync(target_path, reappend_buf.view_of())?
+        } catch {
+            e => {
+                let _rb = try {
+                    if rotated && target_start_off == 0u64 {
+                        std.sys.Fs.remove(target_path)?
+                    } else {
+                        safe.truncate_log_tail(target_path, target_start_off)?
+                    }
+                    true
+                } catch {
+                    _ => false,
+                }
+                fail safe_to_accounts_error("finish_gc_segment append_and_sync", e)
+            },
+        }
+        wrote_gc_log = true
+        gc_target_path = target_path.clone()
+        if written_end != target_start_off + reappend_buf.len() {
+            let _rb = try {
+                if rotated && target_start_off == 0u64 {
+                    std.sys.Fs.remove(gc_target_path)?
+                } else {
+                    safe.truncate_log_tail(gc_target_path, target_start_off)?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            fail AccountsError.Corrupt { msg: "finish_gc_segment: unexpected log end offset" }
+        }
+        new_end_off = written_end
+    }
+
+    // Build updated StoreDescriptor excluding `seg` (and adding `newly_sealed` if rotated).
+    let desc_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
+    let sh_i: u64 = 0u64
+    while sh_i < BASE_SHARDS {
+        if s.shards[sh_i] is .Some(meta) {
+            desc_files.push(clone_checksum_entry(meta.checksum))
+        }
+        sh_i += 1u64
+    }
+    let cur_sealed_ids: Vec<u64> = s.sealed_log_files.keys()
+    cur_sealed_ids.sort_u64()
+    let cs_i: u64 = 0u64
+    while cs_i < cur_sealed_ids.len() {
+        let cseg: u64 = cur_sealed_ids[cs_i]
+        if cseg != seg {
+            if s.sealed_log_files.get_view(cseg) is .Some(entry) {
+                desc_files.push(clone_checksum_entry(entry))
+            }
+        }
+        cs_i += 1u64
+    }
+    if newly_sealed is .Some(ns) {
+        desc_files.push(clone_checksum_entry(ns))
+    }
+
+    let desc: safe.StoreDescriptor = make_descriptor(
+        s.exact_slot,
+        s.base_slot,
+        target_seg,
+        new_end_off,
+        s.lthash,
+        move desc_files,
+    )
+    let gc_desc_err: Option<AccountsError> = try {
+        safe.save_descriptor(s.dir, DESCRIPTOR_FILE, desc)?
+        .None
+    } catch {
+        e => .Some(safe_to_accounts_error("finish_gc_segment save_descriptor", e)),
+    }
+    if gc_desc_err is .Some(err) {
+        if wrote_gc_log {
+            if rotated && target_start_off == 0u64 {
+                let _rm_ok: bool = try {
+                    std.sys.Fs.remove(gc_target_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            } else {
+                let _trunc_ok: bool = try {
+                    safe.truncate_log_tail(gc_target_path, target_start_off)?
+                    true
+                } catch {
+                    safe.SafeError.NotYet { .. } | safe.SafeError.Io { .. } | safe.SafeError.CorruptChecksum { .. }
+                        | safe.SafeError.TruncatedFile { .. } | safe.SafeError.DiskFull { .. } | safe.SafeError.BadMagic => false,
+                }
+            }
+        }
+        fail err
+    }
+
+    // Commit in-memory updates and retire old segment file via EpochReclaimer.
+    if rotated {
+        if newly_sealed is .Some(ns) {
+            s.sealed_log_files.insert(s.active_log_segment, move ns)
+        }
+    }
+    s.active_log_segment = target_seg
+    s.active_log_offset = new_end_off
+
+    if !moved_entries.is_empty() {
+        s.version += 1u64
+        let u_i: u64 = 0u64
+        while u_i < moved_entries.len() {
+            let (mk, rel_off, rec_len, closed, rec_slot): (codec.Key, u64, u32, bool, u64) = moved_entries[u_i]
+            let new_loc = LogLoc {
+                segment: target_seg,
+                offset: target_start_off + rel_off,
+                len: rec_len,
+                closed,
+                slot: rec_slot,
+            }
+            track_insert_log_loc(mut s, mk, new_loc, true)
+            note_log_key_changed(mut s, mk)
+            u_i += 1u64
+        }
+        forget_old_log_changes(mut s, LOG_CHANGES_KEPT)
+    }
+
+    let _rm_sealed = s.sealed_log_files.remove(seg)
+    let _rm_stats = s.log_segments.remove(seg)
+    let _rm_seg_sh = s.seg_shard_live_bytes.remove(seg)
+    s.reclaimer.retire(std.path.join(s.dir, log_segment_filename(seg)))
+    let _reclaimed: u64 = s.reclaim_retired_files()
+    true
+}

@@ -701,7 +701,24 @@ test "JSON-RPC 2.0 strictness, zstd request/response, notifications, GET params,
         let _ = s.load_snapshot_file(prf_snap)?
 
         let prf_body = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getBalance\",\"params\":[\"$prf_pk_b58\"]}"
-        let r_prf = s.handle_http_request(
+        // Without a proof signer key file/seed, NO Tier-2 proof is attached (never derived from state_dir!).
+        let r_noprf = s.handle_http_request(
+            rev_req("POST", "/rpc", "", [("x-blood-proof", "true")], std.bytes.of_str(prf_body).view_of(), "127.0.0.1"),
+            false,
+            100u64,
+            1000u64,
+        )
+        assert r_noprf.status == 200u16
+        assert r_noprf.header("x-blood-proof-tier") is .None
+
+        // With an explicit proof signer seed, `x-blood-proof: true` on `getBalance` attaches a real Tier-2 proof!
+        let tmp_prf = std.test.TempDir.with_prefix("bs_rev_rpc_prf")?
+        defer std.test.TempDir.close_quiet(move tmp_prf)
+        let cfg_prf = ServerConfig.default_with_dir(tmp_prf.path())
+        cfg_prf.proof_signing_seed = "4242424242424242424242424242424242424242424242424242424242424242"
+        let s_prf = StateServer.open(cfg_prf)?
+        let _ = s_prf.load_snapshot_file(prf_snap)?
+        let r_prf = s_prf.handle_http_request(
             rev_req("POST", "/rpc", "", [("x-blood-proof", "true")], std.bytes.of_str(prf_body).view_of(), "127.0.0.1"),
             false,
             100u64,

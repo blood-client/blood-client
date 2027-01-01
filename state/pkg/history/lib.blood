@@ -5,6 +5,7 @@ namespace history
 pub const VOLUME_SLOTS: u64 = 100_000
 pub const UNPACKED_BLOCK_CACHE_CAP: u64 = 48
 pub const CHAIN_DELTA_COMPACT_INTERVAL: u64 = 500u64
+pub const STAGED_SYNC_BATCH_BLOCKS: u64 = 16u64
 
 priv const META_MAGIC: [u8; 4] = [66u8, 72u8, 77u8, 84u8] // "BHMT"
 priv const META_VERSION_V1: u32 = 1u32
@@ -92,6 +93,7 @@ pub struct SignaturePage {
     pub entries: Vec<SignatureEntry>
     pub unverified_signatures: Vec<codec.Signature>
     pub unverified_signature_slots: Vec<u64> = []
+    pub unverified_total_count: u64 = 0u64
 }
 
 pub struct HistoryStore {
@@ -116,6 +118,19 @@ pub struct HistoryStore {
     priv pending_effects_meta_sync: bool
     /// Something was made ready to be written and never came back as written. The next time everything is written.
     priv sync_unfinished: bool
+    /// Number of staged blocks coalesced before triggering a batched durability barrier.
+    priv staged_sync_batch_blocks: u64 = STAGED_SYNC_BATCH_BLOCKS
+    /// Slots committed in RAM via deferred staged writes awaiting the next batched `chain_delta`/`meta` flush.
+    priv pending_delta_slots: Vec<u64> = []
+    /// Set when a deferred commit opened a new volume or otherwise requires full `meta.{a|b}.bin` persistence.
+    priv pending_meta_needed: bool = false
+    /// Monotonic dirty-generation counters so off-lock `.Meta` completion never wipes flags set concurrently.
+    priv slot_gens_dirty_gen: u64 = 0u64
+    priv effects_meta_dirty_gen: u64 = 0u64
+    priv meta_needed_gen: u64 = 0u64
+    priv sync_epoch_gen: u64 = 0u64
+    /// Monotonic generation bumped on volume seal or eviction so off-lock readers detect file layout changes.
+    priv layout_gen: u64 = 0u64
     priv volumes: Vec<VolumeState>
     /// What the writer has asked to be sorted (`index_runs.blood`).
     priv index_runs: Vec<IndexRun> = []
@@ -124,6 +139,8 @@ pub struct HistoryStore {
     priv cache: UnpackedBlockCache
     priv root_closed_alts: std.Map<codec.Key, Vec<codec.Key>>
     priv warning_log: Vec<str>
+    priv summaries: SummaryStore
+    priv require_summary_before_drop: bool = false
 }
 
 // ============================================================================
@@ -378,7 +395,71 @@ priv fn decode_results_row_v3_from(mut r: std.bytes.Reader) -> ResultsRow fails 
     }
 }
 
-priv fn encode_meta_body_with_epoch(h: HistoryStore, epoch: u64) -> Vec<u8> {
+priv fn mark_slot_gens_dirty(mut h: HistoryStore) {
+    h.has_unpersisted_slot_gens = true
+    h.slot_gens_dirty_gen = h.slot_gens_dirty_gen.saturating_add(1u64)
+}
+
+priv fn mark_effects_meta_dirty(mut h: HistoryStore) {
+    h.pending_effects_meta_sync = true
+    h.effects_meta_dirty_gen = h.effects_meta_dirty_gen.saturating_add(1u64)
+}
+
+priv fn mark_meta_needed(mut h: HistoryStore) {
+    h.pending_meta_needed = true
+    h.meta_needed_gen = h.meta_needed_gen.saturating_add(1u64)
+}
+
+pub fn HistoryStore.layout_gen(h: HistoryStore) -> u64 {
+    h.layout_gen
+}
+
+@derive(Copy, Eq)
+pub enum EvictRamAction {
+    None
+    DropEffects { vol_from: u64 }
+    DropVolume { vol_from: u64, next_from: u64 }
+}
+
+priv fn encode_meta_body_with_epoch_evicted(
+    h: HistoryStore,
+    epoch: u64,
+    evict: EvictRamAction,
+) -> (Vec<u8>, u64, u64) {
+    let eff_first_slot: u64 = h.first_slot
+    let eff_settled_slot: u64 = h.settled_slot
+    let eff_deadline_slot: u64 = h.deadline_slot
+    let eff_evicted_before: u64 = h.evicted_before
+    let eff_has_evicted: bool = h.has_evicted
+    let drop_before: u64 = 0u64
+    let drop_effects_vol: Option<u64> = .None
+    let skip_first_vol: bool = false
+
+    match evict {
+        .None => {},
+        .DropEffects { vol_from } => {
+            drop_effects_vol = .Some(vol_from)
+        },
+        .DropVolume { vol_from: _, next_from } => {
+            skip_first_vol = true
+            eff_has_evicted = true
+            if next_from > eff_evicted_before {
+                eff_evicted_before = next_from
+            }
+            drop_before = next_from
+            eff_first_slot = match h.chain.canonical_at_or_above(next_from) {
+                .Some(row) => if row.slot >= next_from { row.slot } else { next_from },
+                .None => next_from,
+            }
+            if eff_settled_slot < next_from {
+                eff_settled_slot = next_from
+            }
+            if eff_deadline_slot < next_from {
+                eff_deadline_slot = next_from
+            }
+        },
+    }
+
     let est_cap: u64 = 4096u64
         + h.chain.rows.len().saturating_mul(144u64)
         + h.chain.slot_gens.len().saturating_mul(12u64)
@@ -388,21 +469,24 @@ priv fn encode_meta_body_with_epoch(h: HistoryStore, epoch: u64) -> Vec<u8> {
     out.push_u32_le(META_VERSION)
     out.push_u64_le(epoch)
     out.push_u64_le(h.volume_slots)
-    out.push_u64_le(h.first_slot)
+    out.push_u64_le(eff_first_slot)
     out.push_u64_le(h.tip_slot)
-    out.push_u64_le(h.settled_slot)
-    out.push_u64_le(h.deadline_slot)
-    out.push_u64_le(h.evicted_before)
-    out.push_byte(if h.has_evicted { 1u8 } else { 0u8 })
+    out.push_u64_le(eff_settled_slot)
+    out.push_u64_le(eff_deadline_slot)
+    out.push_u64_le(eff_evicted_before)
+    out.push_byte(if eff_has_evicted { 1u8 } else { 0u8 })
 
     // Volumes metadata.
-    out.push_u32_le(h.volumes.len().to_u32())
-    let vi: u64 = 0u64
+    let start_vi: u64 = if skip_first_vol && !h.volumes.is_empty() { 1u64 } else { 0u64 }
+    let vol_out_count: u64 = h.volumes.len().saturating_sub(start_vi)
+    out.push_u32_le(vol_out_count.to_u32())
+    let vi: u64 = start_vi
     while vi < h.volumes.len() {
         let v: VolumeState = h.volumes[vi]
+        let is_eff_dropped: bool = v.effects_dropped || (drop_effects_vol == .Some(v.from))
         out.push_u64_le(v.from)
         out.push_byte(if v.sealed { 1u8 } else { 0u8 })
-        out.push_byte(if v.effects_dropped { 1u8 } else { 0u8 })
+        out.push_byte(if is_eff_dropped { 1u8 } else { 0u8 })
         out.push_u64_le(v.block_count)
         out.push_u64_le(v.tx_count)
         vi = vi + 1u64
@@ -417,26 +501,70 @@ priv fn encode_meta_body_with_epoch(h: HistoryStore, epoch: u64) -> Vec<u8> {
     }
 
     // Slot generation counters.
-    out.push_u32_le(h.chain.slot_gens.len().to_u32())
-    h.chain.slot_gens.for_each { k, g =>
-        out.push_u64_le(k)
-        out.push_u32_le(g)
+    if drop_before == 0u64 {
+        out.push_u32_le(h.chain.slot_gens.len().to_u32())
+        h.chain.slot_gens.for_each { k, g =>
+            out.push_u64_le(k)
+            out.push_u32_le(g)
+        }
+    } else {
+        let kept_gens: Vec<(u64, u32)> = Vec.with_capacity(h.chain.slot_gens.len())
+        h.chain.slot_gens.for_each { k, g =>
+            if k >= drop_before {
+                kept_gens.push((k, g))
+            }
+        }
+        out.push_u32_le(kept_gens.len().to_u32())
+        for gi in 0u64..kept_gens.len() {
+            out.push_u64_le(kept_gens[gi].0)
+            out.push_u32_le(kept_gens[gi].1)
+        }
     }
 
-    // Chain rows (streamed directly from BTreeMap with zero intermediate Vec clone!).
-    out.push_u32_le(h.chain.rows.len().to_u32())
-    h.chain.rows.for_each { _, crow =>
-        encode_chain_row_into(mut out, crow)
+    // Chain rows.
+    if drop_before == 0u64 {
+        out.push_u32_le(h.chain.rows.len().to_u32())
+        h.chain.rows.for_each { _, crow =>
+            encode_chain_row_into(mut out, crow)
+        }
+    } else {
+        let kept_rows: u64 = 0u64
+        h.chain.rows.for_each { sl, _ =>
+            if sl >= drop_before { kept_rows += 1u64 }
+        }
+        out.push_u32_le(kept_rows.to_u32())
+        h.chain.rows.for_each { sl, crow =>
+            if sl >= drop_before {
+                encode_chain_row_into(mut out, crow)
+            }
+        }
     }
 
     // Compact per-block results rows.
-    out.push_u32_le(h.results.rows.len().to_u32())
-    let ri: u64 = 0u64
-    while ri < h.results.rows.len() {
-        encode_results_row_into(mut out, h.results.rows[ri])
-        ri = ri + 1u64
+    if drop_before == 0u64 {
+        out.push_u32_le(h.results.rows.len().to_u32())
+        let ri: u64 = 0u64
+        while ri < h.results.rows.len() {
+            encode_results_row_into(mut out, h.results.rows[ri])
+            ri = ri + 1u64
+        }
+    } else {
+        let kept_res: u64 = 0u64
+        for ri in 0u64..h.results.rows.len() {
+            if h.results.rows[ri].slot >= drop_before { kept_res += 1u64 }
+        }
+        out.push_u32_le(kept_res.to_u32())
+        for ri in 0u64..h.results.rows.len() {
+            if h.results.rows[ri].slot >= drop_before {
+                encode_results_row_into(mut out, h.results.rows[ri])
+            }
+        }
     }
-    std.bytes.Bytes.into_vec(move out)
+    (std.bytes.Bytes.into_vec(move out), eff_first_slot, eff_settled_slot)
+}
+
+priv fn encode_meta_body_with_epoch(h: HistoryStore, epoch: u64) -> Vec<u8> {
+    encode_meta_body_with_epoch_evicted(h, epoch, EvictRamAction.None).0
 }
 
 priv fn encode_meta_with_epoch(h: HistoryStore, epoch: u64) -> Vec<u8> {
@@ -592,7 +720,14 @@ priv fn decode_meta(raw: [u8], mut h: HistoryStore) fails { HistoryError } {
 
 /// Durably commits `meta.{a|b}.bin` (alternating slot to prevent any torn overwrite)
 /// followed by `history.desc` via `safe.save_descriptor`, then truncates `chain_delta.log` to 0.
+/// First flushes any deferred dirty volume data files and `vol.desc` so volume data is ALWAYS
+/// durable before `meta.bin` references those blocks.
 priv fn persist_meta_and_descriptor(mut h: HistoryStore) needs { std.sys.Fs } fails { HistoryError } {
+    let dirty_vols = collect_pending_vol_durabilities(h)
+    if !dirty_vols.is_empty() {
+        let (flushed_vols, _) = flush_pending_vol_durabilities_offlock(move dirty_vols)?
+        apply_flushed_vol_durabilities(mut h, flushed_vols.view_of())
+    }
     let next_slot: u8 = if h.active_meta_slot == 0u8 { 1u8 } else { 0u8 }
     let next_epoch: u64 = h.meta_epoch.saturating_add(1u64)
     let meta_name: str = if next_slot == 0u8 { "meta.a.bin" } else { "meta.b.bin" }
@@ -647,6 +782,8 @@ priv fn persist_meta_and_descriptor(mut h: HistoryStore) needs { std.sys.Fs } fa
     h.meta_epoch = next_epoch
     h.has_unpersisted_slot_gens = false
     h.pending_effects_meta_sync = false
+    h.pending_meta_needed = false
+    h.pending_delta_slots.clear()
     h.sync_unfinished = false
     h.results.clear_dirty()
     h.delta_records_since_compact = 0u64
@@ -1415,6 +1552,8 @@ pub fn HistoryStore.empty(dir: str) -> HistoryStore {
         cache: UnpackedBlockCache.new(UNPACKED_BLOCK_CACHE_CAP),
         root_closed_alts: std.Map.new<codec.Key, Vec<codec.Key>>(),
         warning_log: [],
+        summaries: SummaryStore.empty(dir),
+        require_summary_before_drop: false,
     }
 }
 
@@ -1459,7 +1598,12 @@ pub fn HistoryStore.open_with_volume_slots(
         cache: UnpackedBlockCache.new(UNPACKED_BLOCK_CACHE_CAP),
         root_closed_alts: std.Map.new<codec.Key, Vec<codec.Key>>(),
         warning_log: [],
+        summaries: SummaryStore.empty(dir),
+        require_summary_before_drop: false,
     }
+
+    // Load optional sidecar summary volumes from `<dir>/summaries/` (never touches `meta.*.bin` or `history.desc`!).
+    h.summaries = open_summary_store(dir, h.summaries.max_bytes, mut h.warning_log)
 
     // Load any pre-volume root closed ALTs.
     let root_alts_path: str = std.path.join(dir, "alts_root.bin")
@@ -1540,7 +1684,9 @@ pub fn HistoryStore.open_with_volume_slots(
         .None => {},
     }
 
-    h.has_unpersisted_slot_gens = hydrate_volume_slot_gens(mut h)
+    if hydrate_volume_slot_gens(mut h) {
+        mark_slot_gens_dirty(mut h)
+    }
     hydrate_unsettled_block_sigs(mut h)
 
     let (settled, _): (u64, u64) = h.results.recompute_settled_and_deadline(
@@ -1570,6 +1716,19 @@ pub fn HistoryStore.set_chain_delta_compact_interval(mut h: HistoryStore, interv
     if interval > 0u64 {
         h.chain_delta_compact_interval = interval
     }
+}
+
+pub fn HistoryStore.set_staged_sync_batch_blocks(mut h: HistoryStore, blocks: u64) {
+    if blocks > 0u64 {
+        h.staged_sync_batch_blocks = blocks
+    }
+}
+
+pub fn HistoryStore.has_pending_staged_sync(h: HistoryStore) -> bool {
+    if h.pending_meta_needed || h.sync_unfinished || !h.pending_delta_slots.is_empty() || !h.results.dirty_slots.is_empty() {
+        return true
+    }
+    has_dirty_volumes(h)
 }
 
 pub fn HistoryStore.flush_active_volume_indexes(
@@ -2103,6 +2262,46 @@ pub fn HistoryStore.get_block(mut h: HistoryStore, slot: u64) -> Option<StoredBl
     }
     let block: StoredBlockRecord = unpack_canonical_block(mut h, row)?
     .Some(block)
+}
+
+/// Returns the signature of the lowest-rank stored non-vote transaction at `slot` without reading
+/// `bodies.bin` or running Zstd decompression! Vote-only/empty blocks return `.None` purely in RAM.
+pub fn HistoryStore.first_tx_signature_at(h: HistoryStore, slot: u64) -> Option<codec.Signature> needs { std.sys.Fs } fails { HistoryError } {
+    if h.first_slot > 0u64 && slot < h.first_slot {
+        return .None
+    }
+    let row: ChainRow = match h.chain.canonical_row(slot) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if row.stored_tx_count == 0u32 {
+        return .None
+    }
+    let vidx: u64 = match find_volume_index(h, row.vol_from) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if h.volumes[vidx].damaged {
+        return .None
+    }
+    if h.cache.peek_lowest_rank_sig(slot, row.generation) is .Some(cached_sig) {
+        return .Some(cached_sig)
+    }
+    let head: HeadRecord = read_head_for_row(h, row)?
+    if head.ranks.is_empty() {
+        return .None
+    }
+    let min_idx: u64 = 0u64
+    let min_rank: u32 = head.ranks[0]
+    let i: u64 = 1u64
+    while i < head.ranks.len() {
+        if head.ranks[i] < min_rank {
+            min_rank = head.ranks[i]
+            min_idx = i
+        }
+        i = i + 1u64
+    }
+    .Some(read_primary_sig_at(h, row.vol_from, head, min_idx)?)
 }
 
 priv fn verify_sig_candidate(
@@ -4085,6 +4284,7 @@ pub fn HistoryStore.snapshot_closed_alts(h: HistoryStore) -> std.Map<codec.Key, 
 
 /// Drops `effects.bin` and any `effects*.bsei` index files of the oldest volume older than
 /// the newest `WHOLE_EFFECT_VOLUMES` (8) volumes. Never touches packed blocks.
+/// Ensures the volume's summary rows are safely persisted on disk BEFORE dropping its effects!
 pub fn HistoryStore.drop_oldest_effects(mut h: HistoryStore) -> Option<u64> needs { std.sys.Fs } fails { HistoryError } {
     if h.volumes.len() <= WHOLE_EFFECT_VOLUMES {
         return .None
@@ -4127,6 +4327,14 @@ pub fn HistoryStore.drop_oldest_effects(mut h: HistoryStore) -> Option<u64> need
                 vi = vi + 1u64
                 continue
             }
+            // Never drop effects before this volume's summary rows are safely on disk!
+            if !h.summaries.has_volume(vfrom) {
+                if h.require_summary_before_drop {
+                    vi = vi + 1u64
+                    continue
+                }
+                let _ = h.build_summary_for_volume(vfrom)?
+            }
             h.volumes[vi].effects_dropped = true
             h.volumes[vi].effects_len = 0u64
             h.volumes[vi].effects_crc = 0u32
@@ -4150,12 +4358,20 @@ pub fn HistoryStore.drop_oldest_effects(mut h: HistoryStore) -> Option<u64> need
 
 /// Atomically drops the oldest volume (leaving at least the newest volume), advances `first_slot`,
 /// cuts chain/results below the new first volume, commits `meta` + `history.desc`, and removes the directory.
+/// Never drops an undamaged volume until its summary rows are safely fsynced on disk!
 pub fn HistoryStore.drop_oldest_volume(mut h: HistoryStore) -> Option<u64> needs { std.sys.Fs } fails { HistoryError } {
     if h.volumes.len() < 2u64 {
         return .None
     }
     let oldest_from: u64 = h.volumes[0].from
     let next_from: u64 = h.volumes[1].from
+
+    if !h.volumes[0].damaged && !h.summaries.has_volume(oldest_from) {
+        if h.require_summary_before_drop {
+            return .None
+        }
+        let _ = h.build_summary_for_volume(oldest_from)?
+    }
 
     // Remove `volumes[0]` by shifting left cleanly.
     let _removed: VolumeState = try {
@@ -4194,6 +4410,9 @@ pub fn HistoryStore.drop_oldest_volume(mut h: HistoryStore) -> Option<u64> needs
     let _ = try { std.sys.Fs.remove_tree(old_dir)? } catch { _ => {} }
     let _ = try { safe.sync_dir(h.dir)? } catch { _ => {} }
 
+    // Now that `oldest_from` is no longer live, enforce `SUMMARY_MOST_GB` over dropped summaries only.
+    let _ = h.summaries.evict_over_cap_before(h.oldest_live_volume_from())
+
     .Some(new_first)
 }
 
@@ -4201,10 +4420,14 @@ pub fn HistoryStore.drop_oldest_volume(mut h: HistoryStore) -> Option<u64> needs
 /// 1. Drops old `effects` (>24h / >8 volumes) first without rewriting blocks.
 /// 2. Checks `safe.file_link_count` on oldest volume's files before deleting (refuses if hard links pin space!).
 /// 3. Drops the entire oldest volume in one atomic descriptor update and advances `first_slot`.
+/// 4. Only if no whole volumes remain to drop, drops oldest summary volume (full volumes go first, rows last).
 pub fn HistoryStore.evict_oldest_volume_with_free_bytes(
     mut h: HistoryStore,
     free_bytes: u64,
 ) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    // Enforce `SUMMARY_MOST_GB` over dropped summaries independently even when disk still has free space.
+    let _ = h.summaries.evict_over_cap_before(h.oldest_live_volume_from())
+
     if h.free_gb_floor == 0u64 {
         return false
     }
@@ -4223,35 +4446,598 @@ pub fn HistoryStore.evict_oldest_volume_with_free_bytes(
         .None => {},
     }
 
-    // Priority 2: Evict oldest volume, checking hard links first (`docs/storage.md` Section 8).
-    if h.volumes.len() < 2u64 {
-        return false
-    }
-    let oldest_from: u64 = h.volumes[0].from
-    let (all_bytes, reclaimable_bytes): (u64, u64) = volume_reclaimable_bytes(h.dir, oldest_from)
-    if all_bytes > 0u64 && reclaimable_bytes < all_bytes / 2u64 {
-        h.warning_log.push(
-            "refusing to evict vol_${oldest_from}: hard links pin disk space (total=${all_bytes}, reclaimable=${reclaimable_bytes})",
-        )
-        return false
+    // Priority 2: Evict oldest whole volume first, checking hard links (`docs/storage.md` Section 8).
+    if h.volumes.len() >= 2u64 {
+        let oldest_from: u64 = h.volumes[0].from
+        let (all_bytes, reclaimable_bytes): (u64, u64) = volume_reclaimable_bytes(h.dir, oldest_from)
+        if all_bytes > 0u64 && reclaimable_bytes < all_bytes / 2u64 {
+            h.warning_log.push(
+                "refusing to evict vol_${oldest_from}: hard links pin disk space (total=${all_bytes}, reclaimable=${reclaimable_bytes})",
+            )
+            return false
+        }
+
+        match h.drop_oldest_volume()? {
+            .Some(_) => return true,
+            .None => return false,
+        }
     }
 
-    match h.drop_oldest_volume()? {
-        .Some(_) => true,
-        .None => false,
+    // Priority 3: Whole volumes are already down to 1 -> dropped-volume summary rows go last!
+    if h.summaries.drop_oldest_before(h.oldest_live_volume_from()) is .Some(_) {
+        return true
     }
+    false
 }
 
 pub fn HistoryStore.evict_oldest_volume_if_needed(mut h: HistoryStore) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    let dropped_over_cap = h.summaries.evict_over_cap_before(h.oldest_live_volume_from())
     if h.free_gb_floor == 0u64 {
-        return false
+        return dropped_over_cap > 0u64
     }
     let free_bytes: u64 = try {
         safe.available_bytes_for_user(h.dir)?
     } catch {
         e => fail safe_err_to_history("evict_oldest_volume_if_needed available_bytes", e),
     }
-    h.evict_oldest_volume_with_free_bytes(free_bytes)?
+    let did = h.evict_oldest_volume_with_free_bytes(free_bytes)?
+    did || dropped_over_cap > 0u64
+}
+
+// ============================================================================
+// Persistent Summary Rows (`summaries/vol_<from>.bsum`) Public API
+// ============================================================================
+
+priv const SUMMARY_EFFECTS_WAIT_SLOTS: u64 = 2_500u64
+
+priv fn HistoryStore.oldest_live_volume_from(h: HistoryStore) -> Option<u64> {
+    if h.volumes.is_empty() {
+        .None
+    } else {
+        .Some(h.volumes[0].from)
+    }
+}
+
+priv fn volume_has_any_effects(v: VolumeState) -> bool {
+    !v.effects_dropped && (v.effects_len > 0u64 || !v.effects_index.is_empty() || !v.effect_runs.is_empty())
+}
+
+priv fn HistoryStore.slot_has_any_effect_entry(h: HistoryStore, vidx: u64, slot: u64) -> bool {
+    if h.volumes[vidx].effects_dropped {
+        return true
+    }
+    let vfrom = h.volumes[vidx].from
+    if slot < vfrom || slot >= vfrom.saturating_add(h.volume_slots) {
+        return false
+    }
+    let so = (slot - vfrom).to_u32()
+    let lo_key = effect_key(so, 0u32)
+    let hi_key = effect_key(so, std.u32.MAX)
+    let found = false
+    h.volumes[vidx].effects_index.for_each { k, _ =>
+        if k >= lo_key && k <= hi_key {
+            found = true
+        }
+    }
+    if found {
+        return true
+    }
+    for ri in 0u64..h.volumes[vidx].effect_runs.len() {
+        let rm = h.volumes[vidx].effect_runs[ri]
+        if !rm.pages.is_empty() {
+            let last_fk = rm.pages[rm.pages.len() - 1u64].first_key
+            if last_fk >= lo_key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn HistoryStore.volume_effects_ready_for_bg_summary(h: HistoryStore, vi: u64, last_slot: u64) -> bool {
+    if h.volumes[vi].effects_dropped {
+        return true
+    }
+    // Check whether effects recording is active at or after this volume.
+    let any_effects_from_here = volume_has_any_effects(h.volumes[vi])
+    let newer_has_effects = false
+    for vj in (vi + 1u64)..h.volumes.len() {
+        if volume_has_any_effects(h.volumes[vj]) {
+            any_effects_from_here = true
+            newer_has_effects = true
+            break
+        }
+    }
+    // If effects are not enabled/recorded on this store (or a newer volume already received
+    // effects, proving `engine-judge` moved past `vol_end`), do not wait further.
+    if !any_effects_from_here || newer_has_effects {
+        return true
+    }
+    // Vote-only trailing block has no non-vote txs expecting effects.
+    if h.chain.canonical_row(last_slot) is .Some(crow) {
+        if crow.stored_tx_count == 0u32 {
+            return true
+        }
+    }
+    if h.slot_has_any_effect_entry(vi, last_slot) {
+        return true
+    }
+    // Bounded fallback ceiling (~16 min on mainnet) so an offline engine-judge never deadlocks.
+    h.tip_slot >= last_slot.saturating_add(SUMMARY_EFFECTS_WAIT_SLOTS)
+}
+
+pub fn HistoryStore.set_summary_most_gb(mut h: HistoryStore, gb: u64) {
+    h.summaries.max_bytes = if gb == 0u64 {
+        0u64
+    } else if gb > std.u64.MAX / GIB_BYTES {
+        std.u64.MAX
+    } else {
+        gb * GIB_BYTES
+    }
+}
+
+pub fn HistoryStore.set_summary_most_bytes(mut h: HistoryStore, max_bytes: u64) {
+    h.summaries.max_bytes = max_bytes
+}
+
+pub fn HistoryStore.set_require_summary_before_drop(mut h: HistoryStore, require: bool) {
+    h.require_summary_before_drop = require
+}
+
+pub fn HistoryStore.has_summary_for_volume(h: HistoryStore, vol_from: u64) -> bool {
+    h.summaries.has_volume(vol_from)
+}
+
+pub fn HistoryStore.summary_volume_count(h: HistoryStore) -> u64 {
+    h.summaries.volumes.len()
+}
+
+pub fn HistoryStore.summary_total_bytes(h: HistoryStore) -> u64 {
+    h.summaries.total_bytes
+}
+
+pub fn HistoryStore.oldest_summary_slot(h: HistoryStore) -> Option<u64> {
+    if h.summaries.volumes.is_empty() {
+        return .None
+    }
+    let best: Option<u64> = .None
+    for i in 0u64..h.summaries.volumes.len() {
+        if h.summaries.volumes[i].row_count > 0u64 {
+            let ms = h.summaries.volumes[i].min_slot
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, ms)),
+                .None => .Some(ms),
+            }
+        }
+    }
+    best
+}
+
+pub fn HistoryStore.evict_oldest_summary_if_needed(mut h: HistoryStore) -> u64 needs { std.sys.Fs } fails { HistoryError } {
+    h.summaries.evict_over_cap_before(h.oldest_live_volume_from())
+}
+
+/// Returns the oldest full (sealed or succeeded by a newer volume) undamaged volume that does
+/// not yet have a verified `.bsum` summary on disk.
+pub fn HistoryStore.next_volume_needing_summary(h: HistoryStore) -> Option<u64> {
+    for vi in 0u64..h.volumes.len() {
+        let is_full: bool = h.volumes[vi].sealed || (vi + 1u64 < h.volumes.len())
+        if is_full && !h.volumes[vi].damaged && !h.summaries.has_volume(h.volumes[vi].from) {
+            return .Some(h.volumes[vi].from)
+        }
+    }
+    .None
+}
+
+/// Same as `next_volume_needing_summary`, but for live background `summary-worker`:
+/// waits until a freshly rolled-over full volume has settled (`settled_slot >= last_slot` or
+/// `tip_slot >= last_slot + RESULTS_GIVEN_UP_SLOTS`) AND its `effects.bin` (when effects are
+/// active) has reached `last_slot` (or moved into a newer volume, or aged past the bounded
+/// `SUMMARY_EFFECTS_WAIT_SLOTS` ceiling). Pre-existing older backlog volumes (`vi + 2 < len`)
+/// are eligible immediately.
+priv fn HistoryStore.volume_results_ready_for_bg_summary(
+    h: HistoryStore,
+    vfrom: u64,
+    last_slot: u64,
+) -> bool {
+    if h.settled_slot >= last_slot || h.tip_slot >= last_slot.saturating_add(RESULTS_GIVEN_UP_SLOTS) {
+        return true
+    }
+    if h.chain.canonical_row(last_slot) is .Some(last_row) {
+        if !block_results_settled(h.results, last_row) {
+            return false
+        }
+    }
+    let scan_start = std.num.max(vfrom, h.settled_slot.saturating_add(1u64))
+    let all_settled = true
+    h.chain.rows.for_each_range(
+        std.Bound.Included { value: scan_start },
+        std.Bound.Included { value: last_slot },
+    ) { _, row =>
+        if !row.left && row.vol_from == vfrom {
+            if !block_results_settled(h.results, row) {
+                all_settled = false
+            }
+        }
+    }
+    all_settled
+}
+
+pub fn HistoryStore.next_volume_ready_for_bg_summary(h: HistoryStore) -> Option<u64> {
+    for vi in 0u64..h.volumes.len() {
+        let is_full: bool = h.volumes[vi].sealed || (vi + 1u64 < h.volumes.len())
+        if !is_full || h.volumes[vi].damaged || h.summaries.has_volume(h.volumes[vi].from) {
+            continue
+        }
+        let vfrom = h.volumes[vi].from
+        if vi + 2u64 < h.volumes.len() {
+            return .Some(vfrom)
+        }
+        let vol_end: u64 = vfrom.saturating_add(h.volume_slots - 1u64)
+        let last_slot: u64 = match h.chain.canonical_at_or_below(vol_end) {
+            .Some(row) => if row.slot >= vfrom { row.slot } else { vfrom },
+            .None => vfrom,
+        }
+        if !h.volume_results_ready_for_bg_summary(vfrom, last_slot) {
+            continue
+        }
+        if h.volume_effects_ready_for_bg_summary(vi, last_slot) {
+            return .Some(vfrom)
+        }
+    }
+    .None
+}
+
+/// Captures a self-contained `VolumeSummaryJob` under a brief RAM-only `hist_lock` (ZERO disk I/O!)
+/// so `summary_worker` can unpack blocks, resolve ALTs, summarize rows, and write `.bsum` 100% off-lock.
+pub fn HistoryStore.prepare_volume_summary_job(h: HistoryStore, vol_from: u64) -> Option<VolumeSummaryJob> {
+    let .Some(vidx) = find_volume_index(h, vol_from) else { return .None }
+    if h.volumes[vidx].damaged {
+        return .None
+    }
+    let vol_end: u64 = vol_from.saturating_add(h.volume_slots)
+    let rows: Vec<ChainRow> = []
+    let results_rows: std.Map<u64, ResultsRow> = std.Map.new<u64, ResultsRow>()
+
+    h.chain.rows.for_each_range(
+        std.Bound.Included { value: vol_from },
+        std.Bound.Excluded { value: vol_end },
+    ) { sl, row =>
+        if !row.left && row.vol_from == vol_from {
+            rows.push(row)
+            if h.results.row_index.get_cloned(sl) is .Some(ridx) {
+                if ridx < h.results.rows.len() {
+                    results_rows.insert(sl, ResultsRow.clone_row(h.results.rows[ridx]))
+                }
+            }
+        }
+    }
+
+    let eff_runs: Vec<PagedEffectIndexMeta> = Vec.with_capacity(h.volumes[vidx].effect_runs.len())
+    for i in 0u64..h.volumes[vidx].effect_runs.len() {
+        eff_runs.push(clone_paged_effect_meta(h.volumes[vidx].effect_runs[i]))
+    }
+    let eff_index: std.Map<u64, EffectLoc> = std.Map.with_capacity<u64, EffectLoc>(h.volumes[vidx].effects_index.len())
+    if !h.volumes[vidx].effects_dropped {
+        h.volumes[vidx].effects_index.for_each { k, v =>
+            eff_index.insert(k, v)
+        }
+    }
+
+    .Some(VolumeSummaryJob {
+        hist_dir: h.dir.clone(),
+        vol_from,
+        vdir: volume_dir_path(h.dir, vol_from),
+        rows: move rows,
+        results_rows: move results_rows,
+        effects_dropped: h.volumes[vidx].effects_dropped,
+        effects_index: move eff_index,
+        effect_runs: move eff_runs,
+        closed_alts: h.snapshot_closed_alts(),
+    })
+}
+
+/// Installs an already-written and fsynced `SummaryVolumeMeta` into `h.summaries` under brief `hist_lock`.
+pub fn HistoryStore.install_summary_volume(mut h: HistoryStore, move meta: SummaryVolumeMeta) {
+    h.summaries.install(move meta)
+}
+
+/// Synchronously builds, fsyncs, and installs the summary volume for `vol_from` (with optional live ALTs).
+pub fn HistoryStore.build_summary_for_volume_with_alts(
+    mut h: HistoryStore,
+    vol_from: u64,
+    live_alts: std.Map<codec.Key, Vec<codec.Key>>,
+) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(job) = h.prepare_volume_summary_job(vol_from) else {
+        return false
+    }
+    let want_bloom = h.summaries.total_bloom_ram_bytes < BSUM_BLOOM_RAM_CAP_BYTES
+    let meta = execute_volume_summary_job_offlock(job, live_alts, want_bloom)?
+    h.summaries.install(move meta)
+    let _ = h.summaries.evict_over_cap_before(h.oldest_live_volume_from())
+    true
+}
+
+/// Synchronously builds, fsyncs, and installs the summary volume for `vol_from`.
+pub fn HistoryStore.build_summary_for_volume(
+    mut h: HistoryStore,
+    vol_from: u64,
+) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    let empty_alts: std.Map<codec.Key, Vec<codec.Key>> = std.Map.new<codec.Key, Vec<codec.Key>>()
+    h.build_summary_for_volume_with_alts(vol_from, empty_alts)?
+}
+
+/// Returns lightweight cloned `SummaryVolumeMeta` handles so callers can run summary disk lookups
+/// 100% OFF `hist_lock`.
+pub fn HistoryStore.snapshot_summary_volumes(h: HistoryStore) -> Vec<SummaryVolumeMeta> {
+    let out: Vec<SummaryVolumeMeta> = Vec.with_capacity(h.summaries.volumes.len())
+    for i in 0u64..h.summaries.volumes.len() {
+        out.push(clone_summary_vol_meta(h.summaries.volumes[i]))
+    }
+    out
+}
+
+/// Looks up one transaction summary row by exact 64-byte signature across all summary volumes.
+pub fn HistoryStore.get_tx_summary(
+    h: HistoryStore,
+    sig: codec.Signature,
+) -> Option<TxSummaryRow> needs { std.sys.Fs } fails { HistoryError } {
+    find_tx_summary_offlock(h.summaries.volumes.view_of(), sig)?
+}
+
+/// Returns newest-first summary entries for `addr` (where `addr` was `payer` or `other`),
+/// honoring `max_slot_exclusive`, `before_pos`, `until_pos`, and `limit`.
+pub fn HistoryStore.signatures_for_address_from_summaries(
+    h: HistoryStore,
+    addr: codec.Key,
+    max_slot_exclusive: Option<u64>,
+    before_pos: Option<(u64, u32)>,
+    until_pos: Option<(u64, u32)>,
+    limit: u64,
+) -> Vec<SummaryAddrEntry> needs { std.sys.Fs } fails { HistoryError } {
+    signatures_for_address_summaries_offlock(
+        h.summaries.volumes.view_of(),
+        addr,
+        max_slot_exclusive,
+        before_pos,
+        until_pos,
+        limit,
+    )?
+}
+
+// ============================================================================
+// Off-Lock Eviction Pipeline (ZERO `hist_lock` Hold During `stat`, `meta.bin`, or `remove_tree`!)
+// ============================================================================
+
+/// Next eviction candidate selected under brief `hist_lock` for off-lock hardlink verification.
+pub enum EvictCandidate {
+    DropEffects {
+        dir: str
+        vol_from: u64
+        eff_path: str
+        bsei_paths: Vec<str>
+    }
+    DropVolume {
+        dir: str
+        vol_from: u64
+    }
+}
+
+/// Result of off-lock hardlink safety check on an `EvictCandidate`.
+pub enum EvictHardlinkCheck {
+    Proceed {
+        cand: EvictCandidate
+    }
+    Pinned {
+        warning: str
+    }
+}
+
+/// Prepared eviction commit payload: `vol_desc_opt` + `meta_sync` run OFF `hist_lock`, followed by
+/// `finish_history_sync` under brief `hist_lock`, followed by `cleanup_files` / `remove_tree_dir`
+/// 100% OFF ALL LOCKS!
+pub struct OfflockEvictCommit {
+    pub dir: str
+    pub vol_desc_opt: Option<VolumeNumbers>
+    pub meta_sync: PendingHistorySync
+    pub cleanup_files: Vec<str>
+    pub remove_tree_dir: Option<str>
+    pub dropped: DroppedActiveMaps
+}
+
+/// Returns `(dir, floor_bytes)` when eviction is enabled (`free_gb_floor > 0`), else `.None`.
+pub fn HistoryStore.evict_dir_and_floor(h: HistoryStore) -> Option<(str, u64)> {
+    if h.free_gb_floor == 0u64 {
+        return .None
+    }
+    let floor_bytes: u64 = if h.free_gb_floor > std.u64.MAX / GIB_BYTES {
+        std.u64.MAX
+    } else {
+        h.free_gb_floor * GIB_BYTES
+    }
+    .Some((h.dir.clone(), floor_bytes))
+}
+
+/// Checks free disk space completely OFF `hist_lock`. Returns `true` if `available < floor_bytes`.
+pub fn needs_eviction_offlock(dir: str, floor_bytes: u64) -> bool needs { std.sys.Fs } {
+    if floor_bytes == 0u64 {
+        return false
+    }
+    match try safe.available_bytes_for_user(dir) {
+        .Ok(free_bytes) => free_bytes < floor_bytes,
+        .Err(_) => false,
+    }
+}
+
+/// Picks the next eviction candidate (old effects first, then oldest volume) purely in RAM.
+pub fn HistoryStore.pick_evict_candidate(h: HistoryStore) -> Option<EvictCandidate> {
+    if h.volumes.len() > WHOLE_EFFECT_VOLUMES {
+        let limit_idx: u64 = h.volumes.len() - WHOLE_EFFECT_VOLUMES
+        for vi in 0u64..limit_idx {
+            let v = h.volumes[vi]
+            let has_effects: bool = v.effects_len > 0u64
+                || !v.effect_runs.is_empty()
+                || !v.effects_index.is_empty()
+            if !v.damaged && !v.effects_dropped && !v.run_under_way && !v.seal_under_way && has_effects {
+                if h.require_summary_before_drop && !h.summaries.has_volume(v.from) {
+                    continue
+                }
+                let vdir = volume_dir_path(h.dir, v.from)
+                let bsei_paths: Vec<str> = Vec.with_capacity<str>(v.effect_runs.len())
+                for ei in 0u64..v.effect_runs.len() {
+                    bsei_paths.push(std.path.join(vdir, v.effect_runs[ei].file_name))
+                }
+                return .Some(EvictCandidate.DropEffects {
+                    dir: h.dir.clone(),
+                    vol_from: v.from,
+                    eff_path: std.path.join(vdir, "effects.bin"),
+                    bsei_paths: move bsei_paths,
+                })
+            }
+        }
+    }
+    if h.volumes.len() >= 2u64 {
+        let v0 = h.volumes[0]
+        if !v0.run_under_way && !v0.seal_under_way {
+            if !h.require_summary_before_drop || h.summaries.has_volume(v0.from) {
+                return .Some(EvictCandidate.DropVolume {
+                    dir: h.dir.clone(),
+                    vol_from: v0.from,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Drops the oldest already-dropped summary volume (never a live full volume's summary)
+/// when disk pressure persists after all older full volumes have already been evicted.
+pub fn HistoryStore.drop_oldest_dropped_summary_for_space(mut h: HistoryStore) -> bool needs { std.sys.Fs } {
+    let live_floor = h.oldest_live_volume_from()
+    h.summaries.drop_oldest_before(live_floor).is_some()
+}
+
+/// Runs hardlink safety checks completely OFF `hist_lock`.
+pub fn check_evict_hardlinks_offlock(move cand: EvictCandidate) -> EvictHardlinkCheck needs { std.sys.Fs } {
+    match move cand {
+        .DropEffects { dir, vol_from, eff_path, bsei_paths } => {
+            let links: u64 = try { safe.file_link_count(eff_path)? } catch { _ => 1u64 }
+            if links > 1u64 {
+                return EvictHardlinkCheck.Pinned {
+                    warning: "refusing to drop effects of vol_${vol_from}: hard links pin effects.bin (nlink=${links})",
+                }
+            }
+            for ei in 0u64..bsei_paths.len() {
+                let bl: u64 = try { safe.file_link_count(bsei_paths[ei])? } catch { _ => 1u64 }
+                if bl > 1u64 {
+                    return EvictHardlinkCheck.Pinned {
+                        warning: "refusing to drop effects of vol_${vol_from}: hard links pin effects*.bsei",
+                    }
+                }
+            }
+            EvictHardlinkCheck.Proceed {
+                cand: EvictCandidate.DropEffects { dir, vol_from, eff_path, bsei_paths },
+            }
+        },
+        .DropVolume { dir, vol_from } => {
+            let (all_bytes, reclaimable_bytes): (u64, u64) = volume_reclaimable_bytes(dir, vol_from)
+            if all_bytes > 0u64 && reclaimable_bytes < all_bytes / 2u64 {
+                return EvictHardlinkCheck.Pinned {
+                    warning: "refusing to evict vol_${vol_from}: hard links pin disk space (total=${all_bytes}, reclaimable=${reclaimable_bytes})",
+                }
+            }
+            EvictHardlinkCheck.Proceed {
+                cand: EvictCandidate.DropVolume { dir, vol_from },
+            }
+        },
+    }
+}
+
+pub fn HistoryStore.record_evict_warning(mut h: HistoryStore, warning: str) {
+    h.warning_log.push(warning.clone())
+}
+
+/// Prepares the post-eviction descriptor & `meta.{a|b}.bin` payload under brief `hist_lock`
+/// WITHOUT mutating `h.volumes`, `h.chain`, or `h.results` yet!
+/// RAM eviction is applied ONLY inside `finish_evict_history_sync` / `finish_history_sync`
+/// AFTER `flush_evict_meta_offlock` commits durably on disk — so an `ENOSPC` / I/O failure
+/// never drops a volume from RAM or orphans a multi-GB volume directory on disk.
+pub fn HistoryStore.commit_evict_ram_and_prepare_offlock(
+    mut h: HistoryStore,
+    move cand: EvictCandidate,
+) -> Option<OfflockEvictCommit> {
+    let empty_dropped = DroppedActiveMaps {
+        sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+        addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+        effects_index: std.Map.new<u64, EffectLoc>(),
+    }
+    match move cand {
+        .DropEffects { dir, vol_from, eff_path, bsei_paths } => {
+            let .Some(vi) = find_volume_index(h, vol_from) else { return .None }
+            if h.volumes[vi].damaged || h.volumes[vi].effects_dropped || h.volumes[vi].run_under_way || h.volumes[vi].seal_under_way {
+                return .None
+            }
+            let vnum_opt = volume_numbers_with_dropped_effects(h, vol_from)
+            let evict_action = EvictRamAction.DropEffects { vol_from }
+            let meta_sync = build_pending_meta_sync_evicted(h, vol_from, false, evict_action)
+            let files: Vec<str> = Vec.with_capacity<str>(bsei_paths.len() + 1u64)
+            files.push(move eff_path)
+            for p in move bsei_paths { files.push(move p) }
+            .Some(OfflockEvictCommit {
+                dir,
+                vol_desc_opt: move vnum_opt,
+                meta_sync: move meta_sync,
+                cleanup_files: move files,
+                remove_tree_dir: .None,
+                dropped: move empty_dropped,
+            })
+        },
+        .DropVolume { dir, vol_from } => {
+            if h.volumes.len() < 2u64 || h.volumes[0].from != vol_from {
+                return .None
+            }
+            if h.volumes[0].run_under_way || h.volumes[0].seal_under_way {
+                return .None
+            }
+            let next_from: u64 = h.volumes[1].from
+            let evict_action = EvictRamAction.DropVolume { vol_from, next_from }
+            let meta_sync = build_pending_meta_sync_evicted(h, next_from, false, evict_action)
+            .Some(OfflockEvictCommit {
+                dir: dir.clone(),
+                vol_desc_opt: .None,
+                meta_sync: move meta_sync,
+                cleanup_files: [],
+                remove_tree_dir: .Some(volume_dir_path(dir, vol_from)),
+                dropped: move empty_dropped,
+            })
+        },
+    }
+}
+
+/// Persists `vol.desc` (when dropping effects) + `meta.{a|b}.bin` + `history.desc` OFF `hist_lock`.
+pub fn flush_evict_meta_offlock(
+    vol_desc_opt: Option<VolumeNumbers>,
+    move meta_sync: PendingHistorySync,
+) -> FinishedHistorySync needs { std.sys.Fs } fails { HistoryError } {
+    if vol_desc_opt is .Some(vn) {
+        save_numbers_as_they_are(vn)?
+    }
+    flush_pending_history_sync_offlock(move meta_sync)?
+}
+
+/// Removes evicted files or 25 GB volume directory tree **100% OFF ALL LOCKS** after durable meta commit.
+pub fn cleanup_evicted_files_offlock(
+    dir: str,
+    cleanup_files: [str],
+    remove_tree_dir: Option<str>,
+) needs { std.sys.Fs } {
+    for i in 0u64..cleanup_files.len() {
+        let _ = try { std.sys.Fs.remove(cleanup_files[i])? } catch { _ => {} }
+    }
+    if remove_tree_dir is .Some(old_dir) {
+        let _ = try { std.sys.Fs.remove_tree(old_dir)? } catch { _ => {} }
+    }
+    let _ = try { safe.sync_dir(dir)? } catch { _ => {} }
 }
 
 // ============================================================================
@@ -4790,10 +5576,16 @@ pub struct WrittenBlockFiles {
     priv clean_addrs: Vec<(codec.Key, Vec<u32>)>
     priv ranks: Vec<u32>
     priv primary_sigs: Vec<codec.Signature>
+    priv fsync_ops: u64 = 0u64
+    priv deferred_vol_sync: bool = false
 }
 
 pub fn WrittenBlockFiles.stored_tx_count(w: WrittenBlockFiles) -> u64 {
     w.ranks.len()
+}
+
+pub fn WrittenBlockFiles.fsync_ops(w: WrittenBlockFiles) -> u64 {
+    w.fsync_ops
 }
 
 /// Briefly reserves block generation and target volume offsets under `hist_lock` (< 0.05 ms,
@@ -4820,6 +5612,10 @@ pub fn HistoryStore.begin_staged_block(
                 fail HistoryError.VolumeGap { missing_from: vol_from }
             }
             let gen: u32 = h.chain.next_generation(slot)
+            if gen > 1u32 {
+                mark_slot_gens_dirty(mut h)
+                mark_meta_needed(mut h)
+            }
             let v = h.volumes[vidx]
             .Some(BlockWritePlan {
                 dir: h.dir.clone(),
@@ -4857,6 +5653,10 @@ pub fn HistoryStore.begin_staged_block(
             // Defer `ensure_volume_dir` (mkdir + sync_dir) 100% OFF `hist_lock` into
             // `write_staged_block_files_offlock` so ext4 journal commits never stall readers!
             let gen: u32 = h.chain.next_generation(slot)
+            if gen > 1u32 {
+                mark_slot_gens_dirty(mut h)
+                mark_meta_needed(mut h)
+            }
             .Some(BlockWritePlan {
                 dir: h.dir.clone(),
                 vol_from,
@@ -5073,6 +5873,350 @@ pub fn write_staged_block_files_offlock(
         clean_addrs: move clean_addrs,
         ranks: move packed.ranks,
         primary_sigs: move packed.primary_sigs,
+        fsync_ops: 7u64 + if plan.created_new_vol { 2u64 } else { 0u64 },
+        deferred_vol_sync: false,
+    }
+}
+
+/// Appends all 5 volume files **100% OFF `hist_lock` WITHOUT per-block `fsync` or `vol.desc` write**
+/// (0 fsyncs on normal blocks; at most 2 dir syncs when creating a brand-new volume directory).
+/// Durability ordering (`sync(data files) -> vol.desc -> chain_delta/meta`) is enforced later by
+/// `prepare_batched_history_sync_offlock` + `flush_pending_history_sync_offlock` (or `HistoryStore.flush`).
+pub fn write_staged_block_files_nosync_offlock(
+    plan: BlockWritePlan,
+    move staged: StagedBlockPayload,
+) -> WrittenBlockFiles needs { std.sys.Fs } fails { HistoryError } {
+    let fsync_ops: u64 = 0u64
+    if plan.created_new_vol {
+        let new_vol: VolumeState = VolumeState.new(plan.vol_from)
+        ensure_volume_dir(plan.dir, new_vol)?
+        fsync_ops = 2u64
+    }
+    let StagedBlockPayload {
+        slot,
+        parent_slot,
+        blockhash,
+        parent_blockhash,
+        block_time,
+        block_height,
+        packed,
+        clean_addrs,
+    } = move staged
+
+    let sig_entries: Vec<SigIndexEntry> = Vec.with_capacity<SigIndexEntry>(packed.primary_sigs.len())
+    let si: u64 = 0u64
+    while si < packed.primary_sigs.len() {
+        let pfx: u64 = sig_prefix8(packed.primary_sigs[si])
+        sig_entries.push(SigIndexEntry {
+            sig_prefix8: pfx,
+            slot_offset: plan.slot_offset,
+            rank: packed.ranks[si],
+            tx_idx: si.to_u32(),
+            generation: plan.gen,
+        })
+        si += 1u64
+    }
+    let sigs_delta: Vec<u8> = if sig_entries.is_empty() { [] } else { encode_sigs_delta(sig_entries) }
+    let lists_delta: Vec<u8> = if clean_addrs.is_empty() {
+        []
+    } else {
+        encode_lists_delta(plan.slot_offset, plan.gen, clean_addrs)
+    }
+
+    let vdir: str = volume_dir_path(plan.dir, plan.vol_from)
+    let names_path: str = std.path.join(vdir, "names.bin")
+    let bodies_path: str = std.path.join(vdir, "bodies.bin")
+    let heads_path: str = std.path.join(vdir, "heads.bin")
+    let sigs_path: str = std.path.join(vdir, "sigs.idx")
+    let lists_path: str = std.path.join(vdir, "lists.idx")
+
+    let new_names_len: u64 = plan.orig_names_len
+    let new_names_crc: u32 = plan.orig_names_crc
+    let new_bodies_len: u64 = plan.orig_bodies_len
+    let new_bodies_crc: u32 = plan.orig_bodies_crc
+    let head_off: u64 = plan.orig_heads_len
+    let head_bytes_len: u32 = 0u32
+    let new_heads_len: u64 = plan.orig_heads_len
+    let new_heads_crc: u32 = plan.orig_heads_crc
+    let new_sigs_len: u64 = plan.orig_sigs_len
+    let new_sigs_crc: u32 = plan.orig_sigs_crc
+    let new_lists_len: u64 = plan.orig_lists_len
+    let new_lists_crc: u32 = plan.orig_lists_crc
+
+    let append_err: Option<HistoryError> = try {
+        let (names_off, nn_len, nn_crc) = volume_append_file_nosync(names_path, plan.orig_names_len, plan.orig_names_crc, packed.names_bytes.view_of())?
+        new_names_len = nn_len
+        new_names_crc = nn_crc
+
+        let (body_off, nb_len, nb_crc) = volume_append_file_nosync(bodies_path, plan.orig_bodies_len, plan.orig_bodies_crc, packed.body_compressed.view_of())?
+        new_bodies_len = nb_len
+        new_bodies_crc = nb_crc
+
+        let head: HeadRecord = HeadRecord {
+            slot_offset: plan.slot_offset,
+            parent_slot,
+            blockhash,
+            parent_blockhash,
+            block_time,
+            block_height,
+            total_tx_count: packed.total_tx_count,
+            generation: plan.gen,
+            names_offset: names_off,
+            names_len: packed.names_bytes.len().to_u32(),
+            names_crc32c: hash.crc32c(packed.names_bytes.view_of()),
+            body_offset: body_off,
+            body_len: packed.body_compressed.len().to_u32(),
+            body_crc32c: hash.crc32c(packed.body_compressed.view_of()),
+            ranks: packed.ranks.clone(),
+            has_memo_bitset: packed.has_memo_bitset.clone(),
+        }
+        let head_bytes: Vec<u8> = encode_head_record(head)
+        head_bytes_len = head_bytes.len().to_u32()
+        let (h_off, nh_len, nh_crc) = volume_append_file_nosync(heads_path, plan.orig_heads_len, plan.orig_heads_crc, head_bytes.view_of())?
+        head_off = h_off
+        new_heads_len = nh_len
+        new_heads_crc = nh_crc
+
+        let (_, ns_len, ns_crc) = volume_append_file_nosync(sigs_path, plan.orig_sigs_len, plan.orig_sigs_crc, sigs_delta.view_of())?
+        new_sigs_len = ns_len
+        new_sigs_crc = ns_crc
+
+        let (_, nl_len, nl_crc) = volume_append_file_nosync(lists_path, plan.orig_lists_len, plan.orig_lists_crc, lists_delta.view_of())?
+        new_lists_len = nl_len
+        new_lists_crc = nl_crc
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if append_err is .Some(err) {
+        rollback_volume_file(names_path, plan.orig_names_len)
+        rollback_volume_file(bodies_path, plan.orig_bodies_len)
+        rollback_volume_file(heads_path, plan.orig_heads_len)
+        rollback_volume_file(sigs_path, plan.orig_sigs_len)
+        rollback_volume_file(lists_path, plan.orig_lists_len)
+        fail err
+    }
+
+    WrittenBlockFiles {
+        slot,
+        vol_from: plan.vol_from,
+        parent_slot,
+        blockhash,
+        parent_blockhash,
+        block_time,
+        block_height,
+        total_tx_count: packed.total_tx_count,
+        slot_offset: plan.slot_offset,
+        gen: plan.gen,
+        created_new_vol: plan.created_new_vol,
+        head_off,
+        head_bytes_len,
+        new_names_len,
+        new_names_crc,
+        new_bodies_len,
+        new_bodies_crc,
+        new_heads_len,
+        new_heads_crc,
+        new_sigs_len,
+        new_sigs_crc,
+        new_lists_len,
+        new_lists_crc,
+        sig_entries: move sig_entries,
+        clean_addrs: move clean_addrs,
+        ranks: move packed.ranks,
+        primary_sigs: move packed.primary_sigs,
+        fsync_ops,
+        deferred_vol_sync: true,
+    }
+}
+
+/// Snapshot of one dirty volume whose deferred appends must be `fsync`ed and committed to `vol.desc`
+/// BEFORE `chain_delta.log` or `meta.{a|b}.bin` references its blocks.
+priv struct PendingVolumeDurability {
+    dir: str
+    vol_from: u64
+    sync_heads: bool
+    sync_names: bool
+    sync_bodies: bool
+    sync_sigs: bool
+    sync_lists: bool
+    sealed: bool
+    block_count: u64
+    tx_count: u64
+    next_run_id: u64
+    effects_flushed_len: u64
+    heads_len: u64
+    heads_crc: u32
+    names_len: u64
+    names_crc: u32
+    bodies_len: u64
+    bodies_crc: u32
+    sigs_len: u64
+    sigs_crc: u32
+    lists_len: u64
+    lists_crc: u32
+    effects_dropped: bool
+    effects_len: u64
+    effects_crc: u32
+    alts_len: u64
+    alts_crc: u32
+    run_files: Vec<safe.FileChecksumEntry>
+}
+
+@derive(Copy, Eq)
+priv struct FlushedVolumeDurability {
+    vol_from: u64
+    heads_len: u64
+    names_len: u64
+    bodies_len: u64
+    sigs_len: u64
+    lists_len: u64
+}
+
+@derive(Copy, Eq)
+pub struct DeferredCommitStatus {
+    pub vol_from: u64
+    pub needs_flush: bool
+    pub should_sync_now: bool
+    pub opens_volume: bool
+}
+
+priv fn has_dirty_volumes(h: HistoryStore) -> bool {
+    let i: u64 = 0u64
+    while i < h.volumes.len() {
+        if !h.volumes[i].damaged && h.volumes[i].vol_desc_dirty {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn collect_pending_vol_durabilities(h: HistoryStore) -> Vec<PendingVolumeDurability> {
+    let out: Vec<PendingVolumeDurability> = []
+    let i: u64 = 0u64
+    while i < h.volumes.len() {
+        let v = h.volumes[i]
+        if !v.damaged && v.vol_desc_dirty {
+            out.push(PendingVolumeDurability {
+                dir: h.dir.clone(),
+                vol_from: v.from,
+                sync_heads: v.heads_len > v.synced_heads_len,
+                sync_names: v.names_len > v.synced_names_len,
+                sync_bodies: v.bodies_len > v.synced_bodies_len,
+                sync_sigs: v.sigs_len > v.synced_sigs_len,
+                sync_lists: v.lists_len > v.synced_lists_len,
+                sealed: v.sealed,
+                block_count: v.block_count,
+                tx_count: v.tx_count,
+                next_run_id: v.next_run_id,
+                effects_flushed_len: v.effects_flushed_len,
+                heads_len: v.heads_len,
+                heads_crc: v.heads_crc,
+                names_len: v.names_len,
+                names_crc: v.names_crc,
+                bodies_len: v.bodies_len,
+                bodies_crc: v.bodies_crc,
+                sigs_len: v.sigs_len,
+                sigs_crc: v.sigs_crc,
+                lists_len: v.lists_len,
+                lists_crc: v.lists_crc,
+                effects_dropped: v.effects_dropped,
+                effects_len: v.effects_len,
+                effects_crc: v.effects_crc,
+                alts_len: v.alts_len,
+                alts_crc: v.alts_crc,
+                run_files: collect_volume_run_checksum_entries(v),
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn flush_pending_vol_durabilities_offlock(
+    move vols: Vec<PendingVolumeDurability>,
+) -> (Vec<FlushedVolumeDurability>, u64) needs { std.sys.Fs } fails { HistoryError } {
+    let flushed: Vec<FlushedVolumeDurability> = Vec.with_capacity(vols.len())
+    let fsync_ops: u64 = 0u64
+    for pv in move vols {
+        let vdir: str = volume_dir_path(pv.dir, pv.vol_from)
+        // Step 1: Durably sync ONLY the volume data files that actually grew since last barrier!
+        if pv.sync_names {
+            try { safe.sync_path(std.path.join(vdir, "names.bin"))? } catch { e => fail safe_err_to_history("batch sync names.bin", e) }
+            fsync_ops += 1u64
+        }
+        if pv.sync_bodies {
+            try { safe.sync_path(std.path.join(vdir, "bodies.bin"))? } catch { e => fail safe_err_to_history("batch sync bodies.bin", e) }
+            fsync_ops += 1u64
+        }
+        if pv.sync_heads {
+            try { safe.sync_path(std.path.join(vdir, "heads.bin"))? } catch { e => fail safe_err_to_history("batch sync heads.bin", e) }
+            fsync_ops += 1u64
+        }
+        if pv.sync_sigs {
+            try { safe.sync_path(std.path.join(vdir, "sigs.idx"))? } catch { e => fail safe_err_to_history("batch sync sigs.idx", e) }
+            fsync_ops += 1u64
+        }
+        if pv.sync_lists {
+            try { safe.sync_path(std.path.join(vdir, "lists.idx"))? } catch { e => fail safe_err_to_history("batch sync lists.idx", e) }
+            fsync_ops += 1u64
+        }
+        // Step 2: Atomically commit `vol.desc` AFTER all data files are synced!
+        save_vol_desc_from_parts(
+            pv.dir,
+            pv.vol_from,
+            pv.sealed,
+            pv.block_count,
+            pv.tx_count,
+            pv.next_run_id,
+            pv.effects_flushed_len,
+            pv.heads_len,
+            pv.heads_crc,
+            pv.names_len,
+            pv.names_crc,
+            pv.bodies_len,
+            pv.bodies_crc,
+            pv.sigs_len,
+            pv.sigs_crc,
+            pv.lists_len,
+            pv.lists_crc,
+            pv.effects_dropped,
+            pv.effects_len,
+            pv.effects_crc,
+            pv.alts_len,
+            pv.alts_crc,
+            pv.run_files.view_of(),
+        )?
+        fsync_ops += 2u64
+        flushed.push(FlushedVolumeDurability {
+            vol_from: pv.vol_from,
+            heads_len: pv.heads_len,
+            names_len: pv.names_len,
+            bodies_len: pv.bodies_len,
+            sigs_len: pv.sigs_len,
+            lists_len: pv.lists_len,
+        })
+    }
+    (move flushed, fsync_ops)
+}
+
+priv fn apply_flushed_vol_durabilities(mut h: HistoryStore, flushed: [FlushedVolumeDurability]) {
+    for i in 0u64..flushed.len() {
+        let fv = flushed[i]
+        if find_volume_index(h, fv.vol_from) is .Some(vidx) {
+            if fv.heads_len > h.volumes[vidx].synced_heads_len { h.volumes[vidx].synced_heads_len = fv.heads_len }
+            if fv.names_len > h.volumes[vidx].synced_names_len { h.volumes[vidx].synced_names_len = fv.names_len }
+            if fv.bodies_len > h.volumes[vidx].synced_bodies_len { h.volumes[vidx].synced_bodies_len = fv.bodies_len }
+            if fv.sigs_len > h.volumes[vidx].synced_sigs_len { h.volumes[vidx].synced_sigs_len = fv.sigs_len }
+            if fv.lists_len > h.volumes[vidx].synced_lists_len { h.volumes[vidx].synced_lists_len = fv.lists_len }
+            h.volumes[vidx].vol_desc_dirty = h.volumes[vidx].heads_len > h.volumes[vidx].synced_heads_len
+                || h.volumes[vidx].names_len > h.volumes[vidx].synced_names_len
+                || h.volumes[vidx].bodies_len > h.volumes[vidx].synced_bodies_len
+                || h.volumes[vidx].sigs_len > h.volumes[vidx].synced_sigs_len
+                || h.volumes[vidx].lists_len > h.volumes[vidx].synced_lists_len
+        }
     }
 }
 
@@ -5080,9 +6224,11 @@ pub enum PendingHistorySync {
     Delta {
         dir: str
         chain_delta_len: u64
-        frame_body: Vec<u8>
+        frames: Vec<Vec<u8>>
+        pending_vols: Vec<PendingVolumeDurability>
         vol_from: u64
         needs_flush: bool
+        sync_epoch_gen: u64
     }
     Meta {
         dir: str
@@ -5094,32 +6240,62 @@ pub enum PendingHistorySync {
         first_slot: u64
         volume_slots: u64
         settled_slot: u64
+        pending_vols: Vec<PendingVolumeDurability>
         vol_from: u64
         needs_flush: bool
+        slot_gens_dirty_gen: u64
+        effects_meta_dirty_gen: u64
+        meta_needed_gen: u64
+        sync_epoch_gen: u64
+        evict_action: EvictRamAction
     }
 }
 
 pub enum FinishedHistorySync {
     Delta {
         new_delta_len: u64
+        records_count: u64
+        flushed_vols: Vec<FlushedVolumeDurability>
+        fsync_ops: u64
         vol_from: u64
         needs_flush: bool
+        sync_epoch_gen: u64
     }
     Meta {
         next_slot: u8
         next_epoch: u64
+        flushed_vols: Vec<FlushedVolumeDurability>
+        fsync_ops: u64
         vol_from: u64
         needs_flush: bool
+        slot_gens_dirty_gen: u64
+        effects_meta_dirty_gen: u64
+        meta_needed_gen: u64
+        sync_epoch_gen: u64
+        evict_action: EvictRamAction
+    }
+}
+
+pub fn FinishedHistorySync.fsync_ops(f: FinishedHistorySync) -> u64 {
+    match f {
+        .Delta { fsync_ops, .. } => fsync_ops,
+        .Meta { fsync_ops, .. } => fsync_ops,
     }
 }
 
 /// Captures raw `meta.bin` body bytes under `hist_lock` WITHOUT computing CRC32C or BLAKE3
 /// (all hashing + `StoreDescriptor` construction runs 100% off-lock in `flush_pending_history_sync_offlock`!).
-priv fn build_pending_meta_sync(h: HistoryStore, vol_from: u64, needs_flush: bool) -> PendingHistorySync {
+priv fn build_pending_meta_sync_evicted(
+    h: HistoryStore,
+    vol_from: u64,
+    needs_flush: bool,
+    evict_action: EvictRamAction,
+) -> PendingHistorySync {
     let next_slot: u8 = if h.active_meta_slot == 0u8 { 1u8 } else { 0u8 }
     let next_epoch: u64 = h.meta_epoch.saturating_add(1u64)
     let meta_name: str = if next_slot == 0u8 { "meta.a.bin" } else { "meta.b.bin" }
-    let meta_body: Vec<u8> = encode_meta_body_with_epoch(h, next_epoch)
+    let (meta_body, eff_first, eff_settled) = encode_meta_body_with_epoch_evicted(h, next_epoch, evict_action)
+    let pending_vols = collect_pending_vol_durabilities(h)
     PendingHistorySync.Meta {
         dir: h.dir.clone(),
         next_slot,
@@ -5127,33 +6303,31 @@ priv fn build_pending_meta_sync(h: HistoryStore, vol_from: u64, needs_flush: boo
         meta_name: move meta_name,
         meta_body: move meta_body,
         tip_slot: h.tip_slot,
-        first_slot: h.first_slot,
+        first_slot: eff_first,
         volume_slots: h.volume_slots,
-        settled_slot: h.settled_slot,
+        settled_slot: eff_settled,
+        pending_vols: move pending_vols,
         vol_from,
         needs_flush,
+        slot_gens_dirty_gen: h.slot_gens_dirty_gen,
+        effects_meta_dirty_gen: h.effects_meta_dirty_gen,
+        meta_needed_gen: h.meta_needed_gen,
+        sync_epoch_gen: h.sync_epoch_gen,
+        evict_action,
     }
 }
 
-priv fn build_pending_delta_sync(
+priv fn build_pending_meta_sync(h: HistoryStore, vol_from: u64, needs_flush: bool) -> PendingHistorySync {
+    build_pending_meta_sync_evicted(h, vol_from, needs_flush, EvictRamAction.None)
+}
+
+priv fn encode_one_delta_frame_without_crc(
     h: HistoryStore,
     crow: ChainRow,
     vol_block_count: u64,
     vol_tx_count: u64,
-    vol_from: u64,
-    needs_flush: bool,
-) -> PendingHistorySync {
-    let dirty_indices: Vec<u64> = []
-    let di: u64 = 0u64
-    while di < h.results.dirty_slots.len() {
-        let dslot: u64 = h.results.dirty_slots[di]
-        if h.results.row_index.get_cloned(dslot) is .Some(ridx) {
-            if ridx < h.results.rows.len() {
-                dirty_indices.push(ridx)
-            }
-        }
-        di += 1u64
-    }
+    dirty_indices: [u64],
+) -> Vec<u8> {
     let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64 + dirty_indices.len() * 64u64)
     payload.push_u64_le(h.meta_epoch)
     payload.push_u64_le(h.first_slot)
@@ -5176,21 +6350,89 @@ priv fn build_pending_delta_sync(
     frame.push_byte(CHAIN_DELTA_TYPE_BLOCK)
     frame.push_u32_le(payload_vec.len().to_u32())
     frame.push_bytes(payload_vec.view_of())
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+priv fn collect_dirty_result_indices(h: HistoryStore) -> Vec<u64> {
+    let dirty_indices: Vec<u64> = []
+    let di: u64 = 0u64
+    while di < h.results.dirty_slots.len() {
+        let dslot: u64 = h.results.dirty_slots[di]
+        if h.results.row_index.get_cloned(dslot) is .Some(ridx) {
+            if ridx < h.results.rows.len() {
+                dirty_indices.push(ridx)
+            }
+        }
+        di += 1u64
+    }
+    dirty_indices
+}
+
+priv fn build_pending_delta_sync_for_slots(
+    h: HistoryStore,
+    slots: [u64],
+    fallback_row: ChainRow,
+    fallback_vidx: u64,
+    vol_from: u64,
+    needs_flush: bool,
+) -> PendingHistorySync {
+    let dirty_indices = collect_dirty_result_indices(h)
+    let pending_vols = collect_pending_vol_durabilities(h)
+    let empty_dirty: [u64; 0] = []
+
+    // Deduplicate pending slots keeping the last occurrence so each slot is written once.
+    let ordered: Vec<u64> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let sl = slots[i]
+        let has_later = false
+        for j in (i + 1u64)..slots.len() {
+            if slots[j] == sl {
+                has_later = true
+                break
+            }
+        }
+        if !has_later {
+            ordered.push(sl)
+        }
+    }
+
+    let frames: Vec<Vec<u8>> = []
+    for i in 0u64..ordered.len() {
+        if h.chain.rows.get_cloned(ordered[i]) is .Some(crow) {
+            let (vb, vt): (u64, u64) = match find_volume_index(h, crow.vol_from) {
+                .Some(vi) => (h.volumes[vi].block_count, h.volumes[vi].tx_count),
+                .None => (0u64, 0u64),
+            }
+            let is_last = i + 1u64 == ordered.len()
+            let r_slice: [u64] = if is_last { dirty_indices.view_of() } else { empty_dirty }
+            frames.push(encode_one_delta_frame_without_crc(h, crow, vb, vt, r_slice))
+        }
+    }
+    if frames.is_empty() {
+        frames.push(encode_one_delta_frame_without_crc(
+            h,
+            fallback_row,
+            h.volumes[fallback_vidx].block_count,
+            h.volumes[fallback_vidx].tx_count,
+            dirty_indices.view_of(),
+        ))
+    }
+
     PendingHistorySync.Delta {
         dir: h.dir.clone(),
         chain_delta_len: h.chain_delta_len,
-        frame_body: std.bytes.Bytes.into_vec(move frame),
+        frames: move frames,
+        pending_vols: move pending_vols,
         vol_from,
         needs_flush,
+        sync_epoch_gen: h.sync_epoch_gen,
     }
 }
 
-/// Commits in-RAM volume & chain state under brief `hist_lock` (< 0.2 ms, ZERO disk I/O!)
-/// and returns the encoded `chain_delta` or `meta.bin` sync payload to flush off-lock.
-pub fn HistoryStore.commit_written_block_and_prepare_sync(
+priv fn apply_written_block_to_ram(
     mut h: HistoryStore,
     move w: WrittenBlockFiles,
-) -> PendingHistorySync fails { HistoryError } {
+) -> (ChainRow, u64, u64, bool, bool) fails { HistoryError } {
     let vidx: u64 = match find_volume_index(h, w.vol_from) {
         .Some(idx) => idx,
         .None => {
@@ -5231,6 +6473,8 @@ pub fn HistoryStore.commit_written_block_and_prepare_sync(
         clean_addrs,
         ranks,
         primary_sigs,
+        fsync_ops: _,
+        deferred_vol_sync,
     } = move w
 
     h.volumes[vidx].names_len = new_names_len
@@ -5245,6 +6489,16 @@ pub fn HistoryStore.commit_written_block_and_prepare_sync(
     h.volumes[vidx].lists_crc = new_lists_crc
     h.volumes[vidx].block_count = h.volumes[vidx].block_count + 1u64
     h.volumes[vidx].tx_count = h.volumes[vidx].tx_count + ranks.len()
+    if deferred_vol_sync {
+        h.volumes[vidx].vol_desc_dirty = true
+    } else {
+        h.volumes[vidx].synced_names_len = new_names_len
+        h.volumes[vidx].synced_bodies_len = new_bodies_len
+        h.volumes[vidx].synced_heads_len = new_heads_len
+        h.volumes[vidx].synced_sigs_len = new_sigs_len
+        h.volumes[vidx].synced_lists_len = new_lists_len
+        h.volumes[vidx].vol_desc_dirty = false
+    }
 
     let sei: u64 = 0u64
     while sei < sig_entries.len() {
@@ -5324,14 +6578,81 @@ pub fn HistoryStore.commit_written_block_and_prepare_sync(
     let hit_blocks: bool = h.active_flush_blocks > 0u64 && h.volumes[vidx].unflushed_blocks >= h.active_flush_blocks
     let hit_txs: bool = h.active_flush_txs > 0u64 && h.volumes[vidx].unflushed_txs >= h.active_flush_txs
     let needs_flush: bool = hit_blocks || hit_txs
-
     let committed_row: ChainRow = h.chain.rows.get_cloned(slot) ?? crow
-    let write_all: bool = created_new_vol || (needs_flush && h.has_unpersisted_slot_gens)
+    (committed_row, vidx, vol_from, needs_flush, created_new_vol)
+}
+
+/// Commits in-RAM volume & chain state under brief `hist_lock` (< 0.2 ms, ZERO disk I/O!)
+/// and defers durability `fsync`s to the next batched sync (`prepare_batched_history_sync_offlock`).
+pub fn HistoryStore.commit_written_block_deferred(
+    mut h: HistoryStore,
+    move w: WrittenBlockFiles,
+) -> DeferredCommitStatus fails { HistoryError } {
+    let (committed_row, _vidx, vol_from, needs_flush, created_new_vol) = apply_written_block_to_ram(mut h, move w)?
+    h.pending_delta_slots.push(committed_row.slot)
+    if committed_row.generation > 1u32 {
+        mark_slot_gens_dirty(mut h)
+    }
+    if created_new_vol || committed_row.generation > 1u32 || (needs_flush && h.has_unpersisted_slot_gens) {
+        mark_meta_needed(mut h)
+    }
+    let batch_cap = if h.staged_sync_batch_blocks == 0u64 { 1u64 } else { h.staged_sync_batch_blocks }
+    let should_sync_now = created_new_vol
+        || needs_flush
+        || h.pending_meta_needed
+        || h.pending_delta_slots.len() >= batch_cap
+    DeferredCommitStatus {
+        vol_from,
+        needs_flush,
+        should_sync_now,
+        opens_volume: created_new_vol,
+    }
+}
+
+/// Prepares a single batched off-lock durability sync (`data files -> vol.desc -> chain_delta/meta`)
+/// covering ALL pending deferred staged blocks, dirty volumes, and settled results.
+/// Returns `.None` when everything in RAM is already durable on disk.
+pub fn HistoryStore.prepare_batched_history_sync_offlock(
+    mut h: HistoryStore,
+    force_meta: bool,
+) -> Option<PendingHistorySync> {
+    if !force_meta && !h.has_pending_staged_sync() {
+        return .None
+    }
+    let write_all = force_meta || h.pending_meta_needed || h.has_unpersisted_slot_gens
+    match newest_row(h) {
+        .Some((row, vidx)) => .Some(hand_over_sync(mut h, row, vidx, row.vol_from, false, write_all)),
+        .None => {
+            h.pending_delta_slots.clear()
+            h.results.clear_dirty()
+            h.sync_epoch_gen = h.sync_epoch_gen.saturating_add(1u64)
+            h.sync_unfinished = true
+            .Some(build_pending_meta_sync(h, 0u64, false))
+        },
+    }
+}
+
+/// Commits in-RAM volume & chain state under brief `hist_lock` (< 0.2 ms, ZERO disk I/O!)
+/// and returns the encoded `chain_delta` or `meta.bin` sync payload to flush off-lock.
+pub fn HistoryStore.commit_written_block_and_prepare_sync(
+    mut h: HistoryStore,
+    move w: WrittenBlockFiles,
+) -> PendingHistorySync fails { HistoryError } {
+    let (committed_row, vidx, vol_from, needs_flush, created_new_vol) = apply_written_block_to_ram(mut h, move w)?
+    h.pending_delta_slots.push(committed_row.slot)
+    if committed_row.generation > 1u32 {
+        mark_slot_gens_dirty(mut h)
+    }
+    if created_new_vol || committed_row.generation > 1u32 || (needs_flush && h.has_unpersisted_slot_gens) {
+        mark_meta_needed(mut h)
+    }
+    let write_all: bool = created_new_vol || committed_row.generation > 1u32 || (needs_flush && h.has_unpersisted_slot_gens)
     hand_over_sync(mut h, committed_row, vidx, vol_from, needs_flush, write_all)
 }
 
-/// Makes ready what is new: one record behind `chain_delta.log`, or everything if `write_all` or if that log has become long. What is in
-/// it is not new any more. A row that changes while the file is being written is new again and goes into the next record.
+/// Makes ready what is new: batched records behind `chain_delta.log`, or everything if `write_all`
+/// or if that log has become long. Always includes any deferred dirty volumes so `vol.desc` is
+/// committed durably BEFORE `chain_delta.log` or `meta.bin`.
 priv fn hand_over_sync(
     mut h: HistoryStore,
     row: ChainRow,
@@ -5340,18 +6661,22 @@ priv fn hand_over_sync(
     needs_flush: bool,
     write_all: bool,
 ) -> PendingHistorySync {
+    let pending_slots: Vec<u64> = std.mem.replace(mut h.pending_delta_slots, [])
+    let batch_records: u64 = if pending_slots.is_empty() { 1u64 } else { pending_slots.len() }
     let whole: bool = write_all
+        || h.pending_meta_needed
         || h.sync_unfinished
         || h.chain_delta_compact_interval <= 1u64
-        || h.delta_records_since_compact + 1u64 >= h.chain_delta_compact_interval
+        || h.delta_records_since_compact + batch_records >= h.chain_delta_compact_interval
         || h.chain_delta_len >= CHAIN_DELTA_LONG
+    h.sync_epoch_gen = h.sync_epoch_gen.saturating_add(1u64)
+    h.sync_unfinished = true
     let pending: PendingHistorySync = if whole {
         build_pending_meta_sync(h, vol_from, needs_flush)
     } else {
-        build_pending_delta_sync(h, row, h.volumes[vidx].block_count, h.volumes[vidx].tx_count, vol_from, needs_flush)
+        build_pending_delta_sync_for_slots(h, pending_slots.view_of(), row, vidx, vol_from, needs_flush)
     }
     h.results.clear_dirty()
-    h.sync_unfinished = true
     pending
 }
 
@@ -5371,6 +6696,7 @@ pub fn HistoryStore.prepare_settled_sync_offlock(mut h: HistoryStore) -> Pending
         .Some((row, vidx)) => hand_over_sync(mut h, row, vidx, row.vol_from, false, false),
         .None => {
             h.results.clear_dirty()
+            h.sync_epoch_gen = h.sync_epoch_gen.saturating_add(1u64)
             h.sync_unfinished = true
             build_pending_meta_sync(h, 0u64, false)
         },
@@ -5406,6 +6732,7 @@ pub fn HistoryStore.prepare_layer_anchor_offlock(
         },
         .None => {
             h.results.clear_dirty()
+            h.sync_epoch_gen = h.sync_epoch_gen.saturating_add(1u64)
             h.sync_unfinished = true
             build_pending_meta_sync(h, 0u64, false)
         },
@@ -5427,24 +6754,34 @@ pub fn HistoryStore.prepare_bank_anchor_offlock(
         },
         .None => {
             h.results.clear_dirty()
+            h.sync_epoch_gen = h.sync_epoch_gen.saturating_add(1u64)
             h.sync_unfinished = true
             build_pending_meta_sync(h, 0u64, false)
         },
     }
 }
 
-/// Computes CRC32C + BLAKE3 checksums and performs durable `chain_delta.log` or `meta.{a|b}.bin` +
-/// `history.desc` disk sync **100% OFF `hist_lock`**!
+/// Computes CRC32C + BLAKE3 checksums and performs ordered durable volume + `chain_delta.log` or
+/// `meta.{a|b}.bin` + `history.desc` disk sync **100% OFF `hist_lock`**!
+/// Strict ordering barrier: dirty volume data files (`sync_path`) -> `vol.desc` -> `chain_delta.log` / `meta.bin`.
 pub fn flush_pending_history_sync_offlock(
     move sync: PendingHistorySync,
 ) -> FinishedHistorySync needs { std.sys.Fs } fails { HistoryError } {
     match move sync {
-        .Delta { dir, chain_delta_len, frame_body, vol_from, needs_flush } => {
-            let crc: u32 = hash.crc32c(frame_body.view_of())
-            frame_body.push((crc & 0xffu32).to_u8())
-            frame_body.push(((crc >> 8u32) & 0xffu32).to_u8())
-            frame_body.push(((crc >> 16u32) & 0xffu32).to_u8())
-            frame_body.push(((crc >> 24u32) & 0xffu32).to_u8())
+        .Delta { dir, chain_delta_len, frames, pending_vols, vol_from, needs_flush, sync_epoch_gen } => {
+            let (flushed_vols, vol_fsyncs) = flush_pending_vol_durabilities_offlock(move pending_vols)?
+            let records_count = frames.len()
+            let total_cap: u64 = 0u64
+            for fi in 0u64..frames.len() {
+                total_cap += frames[fi].len() + 4u64
+            }
+            let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_cap)
+            for fi in 0u64..frames.len() {
+                let raw = frames[fi].view_of()
+                let crc: u32 = hash.crc32c(raw)
+                combined.push_bytes(raw)
+                combined.push_u32_le(crc)
+            }
             let delta_path: str = std.path.join(dir, CHAIN_DELTA_LOG_NAME)
             let exists: bool = try { std.sys.Fs.exists(delta_path)? } catch { e => fail io_err_to_history("append_chain_delta exists", e) }
             if exists {
@@ -5457,13 +6794,41 @@ pub fn flush_pending_history_sync_offlock(
                 }
             }
             let new_end: u64 = try {
-                safe.append_and_sync(delta_path, frame_body.view_of())?
+                safe.append_and_sync(delta_path, combined.view_of())?
             } catch {
                 e => fail safe_err_to_history("append_chain_delta append", e),
             }
-            FinishedHistorySync.Delta { new_delta_len: new_end, vol_from, needs_flush }
+            let delta_fsyncs: u64 = if exists { 1u64 } else { 2u64 }
+            FinishedHistorySync.Delta {
+                new_delta_len: new_end,
+                records_count,
+                flushed_vols: move flushed_vols,
+                fsync_ops: vol_fsyncs + delta_fsyncs,
+                vol_from,
+                needs_flush,
+                sync_epoch_gen,
+            }
         },
-        .Meta { dir, next_slot, next_epoch, meta_name, meta_body, tip_slot, first_slot, volume_slots, settled_slot, vol_from, needs_flush } => {
+        .Meta {
+            dir,
+            next_slot,
+            next_epoch,
+            meta_name,
+            meta_body,
+            tip_slot,
+            first_slot,
+            volume_slots,
+            settled_slot,
+            pending_vols,
+            vol_from,
+            needs_flush,
+            slot_gens_dirty_gen,
+            effects_meta_dirty_gen,
+            meta_needed_gen,
+            sync_epoch_gen,
+            evict_action,
+        } => {
+            let (flushed_vols, vol_fsyncs) = flush_pending_vol_durabilities_offlock(move pending_vols)?
             let crc: u32 = hash.crc32c(meta_body.view_of())
             meta_body.push((crc & 0xffu32).to_u8())
             meta_body.push(((crc >> 8u32) & 0xffu32).to_u8())
@@ -5492,31 +6857,156 @@ pub fn flush_pending_history_sync_offlock(
             }
             let delta_path: str = std.path.join(dir, CHAIN_DELTA_LOG_NAME)
             rollback_volume_file(delta_path, 0u64)
-            FinishedHistorySync.Meta { next_slot, next_epoch, vol_from, needs_flush }
+            FinishedHistorySync.Meta {
+                next_slot,
+                next_epoch,
+                flushed_vols: move flushed_vols,
+                fsync_ops: vol_fsyncs + 5u64,
+                vol_from,
+                needs_flush,
+                slot_gens_dirty_gen,
+                effects_meta_dirty_gen,
+                meta_needed_gen,
+                sync_epoch_gen,
+                evict_action,
+            }
+        },
+    }
+}
+
+priv fn apply_evict_ram_action(mut h: HistoryStore, evict_action: EvictRamAction) -> DroppedActiveMaps {
+    match evict_action {
+        .None => DroppedActiveMaps {
+            sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+            addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+            effects_index: std.Map.new<u64, EffectLoc>(),
+        },
+        .DropEffects { vol_from } => {
+            let old_effs = std.Map.new<u64, EffectLoc>()
+            if find_volume_index(h, vol_from) is .Some(vi) {
+                h.volumes[vi].effects_dropped = true
+                h.volumes[vi].effects_len = 0u64
+                h.volumes[vi].effects_crc = 0u32
+                h.volumes[vi].effects_flushed_len = 0u64
+                old_effs = std.mem.replace(mut h.volumes[vi].effects_index, std.Map.new<u64, EffectLoc>())
+                h.volumes[vi].effect_runs = []
+                h.layout_gen = h.layout_gen.saturating_add(1u64)
+            }
+            DroppedActiveMaps {
+                sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+                addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+                effects_index: move old_effs,
+            }
+        },
+        .DropVolume { vol_from, next_from } => {
+            if h.volumes.len() < 2u64 || h.volumes[0].from != vol_from {
+                return DroppedActiveMaps {
+                    sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+                    addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+                    effects_index: std.Map.new<u64, EffectLoc>(),
+                }
+            }
+            let removed: VolumeState = try {
+                h.volumes.remove(0u64)?
+            } catch {
+                std.NotFound => return DroppedActiveMaps {
+                    sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+                    addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+                    effects_index: std.Map.new<u64, EffectLoc>(),
+                },
+            }
+            let VolumeState { sig_index, addr_index, effects_index, .. } = move removed
+            h.has_evicted = true
+            if next_from > h.evicted_before {
+                h.evicted_before = next_from
+            }
+            h.chain.cut_before(next_from)
+            h.results.cut_before(next_from)
+            h.cache.invalidate_before(next_from)
+            let new_first: u64 = match h.chain.first_canonical_slot() {
+                .Some(fs) => if fs >= next_from { fs } else { next_from },
+                .None => next_from,
+            }
+            h.first_slot = new_first
+            let (new_settled, new_deadline): (u64, u64) = h.results.recompute_settled_and_deadline(
+                h.chain,
+                h.settled_slot,
+                h.tip_slot,
+                false,
+            )
+            h.settled_slot = new_settled
+            h.deadline_slot = new_deadline
+            h.layout_gen = h.layout_gen.saturating_add(1u64)
+            DroppedActiveMaps {
+                sig_index: move sig_index,
+                addr_index: move addr_index,
+                effects_index: move effects_index,
+            }
+        },
+    }
+}
+
+/// Applies finished sync metadata counters (and any post-commit RAM eviction) under brief `hist_lock`,
+/// returning any evicted maps so they can be dropped 100% OFF `hist_lock`.
+pub fn HistoryStore.finish_evict_history_sync(mut h: HistoryStore, fin: FinishedHistorySync) -> ((u64, bool), DroppedActiveMaps) {
+    match fin {
+        .Delta { new_delta_len, records_count, flushed_vols, fsync_ops: _, vol_from, needs_flush, sync_epoch_gen } => {
+            apply_flushed_vol_durabilities(mut h, flushed_vols.view_of())
+            h.chain_delta_len = new_delta_len
+            h.delta_records_since_compact = h.delta_records_since_compact + records_count
+            if h.sync_epoch_gen == sync_epoch_gen {
+                h.sync_unfinished = false
+            }
+            (
+                (vol_from, needs_flush),
+                DroppedActiveMaps {
+                    sig_index: std.Map.new<u64, Vec<SigIndexEntry>>(),
+                    addr_index: std.Map.new<codec.Key, Vec<AddrPosting>>(),
+                    effects_index: std.Map.new<u64, EffectLoc>(),
+                },
+            )
+        },
+        .Meta {
+            next_slot,
+            next_epoch,
+            flushed_vols,
+            fsync_ops: _,
+            vol_from,
+            needs_flush,
+            slot_gens_dirty_gen,
+            effects_meta_dirty_gen,
+            meta_needed_gen,
+            sync_epoch_gen,
+            evict_action,
+        } => {
+            let dropped = apply_evict_ram_action(mut h, evict_action)
+            apply_flushed_vol_durabilities(mut h, flushed_vols.view_of())
+            h.active_meta_slot = next_slot
+            h.meta_epoch = next_epoch
+            if h.slot_gens_dirty_gen == slot_gens_dirty_gen {
+                h.has_unpersisted_slot_gens = false
+            }
+            if h.effects_meta_dirty_gen == effects_meta_dirty_gen {
+                h.pending_effects_meta_sync = false
+            }
+            if h.meta_needed_gen == meta_needed_gen {
+                h.pending_meta_needed = false
+            }
+            if h.sync_epoch_gen == sync_epoch_gen {
+                h.sync_unfinished = false
+            }
+            h.delta_records_since_compact = 0u64
+            h.chain_delta_len = 0u64
+            ((vol_from, needs_flush), move dropped)
         },
     }
 }
 
 /// Applies finished sync metadata counters under brief `hist_lock` (< 0.05 ms).
 pub fn HistoryStore.finish_history_sync(mut h: HistoryStore, fin: FinishedHistorySync) -> (u64, bool) {
-    match fin {
-        .Delta { new_delta_len, vol_from, needs_flush } => {
-            h.chain_delta_len = new_delta_len
-            h.delta_records_since_compact = h.delta_records_since_compact + 1u64
-            h.sync_unfinished = false
-            (vol_from, needs_flush)
-        },
-        .Meta { next_slot, next_epoch, vol_from, needs_flush } => {
-            h.active_meta_slot = next_slot
-            h.meta_epoch = next_epoch
-            h.has_unpersisted_slot_gens = false
-            h.pending_effects_meta_sync = false
-            h.sync_unfinished = false
-            h.delta_records_since_compact = 0u64
-            h.chain_delta_len = 0u64
-            (vol_from, needs_flush)
-        },
-    }
+    let (res, dropped) = h.finish_evict_history_sync(fin)
+    let _ = move dropped
+    res
 }
 
 /// The index of the newest transactions as it was in memory, on its way out.
@@ -5596,6 +7086,7 @@ pub struct OfflockAddrResolved {
     pub include_unverified: bool
     pub has_verified: bool
     pub need_fallback: bool
+    pub unverified_total_count: u64 = 0u64
 }
 
 /// Prepares an off-lock address scan plan in `< 30 us` under `hist_lock` with ZERO disk I/O:
@@ -5800,8 +7291,272 @@ priv fn count_effective_canon_ranks(
     ranks_len
 }
 
+priv fn try_build_sealed_vol_addr_plan(
+    vp: OfflockVolAddrPlan,
+    addr: codec.Key,
+) -> Option<OfflockVolAddrPlan> needs { std.sys.Fs } {
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vp.vdir, "vol.desc")?
+    } catch {
+        _ => .None,
+    }
+    let .Some(desc) = move desc_opt else { return .None }
+    let sealed_entry: Option<safe.FileChecksumEntry> = .None
+    for fi in 0u64..desc.files.len() {
+        if desc.files[fi].name == "lists.bsli" {
+            sealed_entry = .Some(safe.FileChecksumEntry {
+                name: desc.files[fi].name.clone(),
+                len: desc.files[fi].len,
+                crc32c: desc.files[fi].crc32c,
+                blake3: desc.files[fi].blake3,
+            })
+            break
+        }
+    }
+    let .Some(se) = move sealed_entry else { return .None }
+    let sealed_path: str = std.path.join(vp.vdir, "lists.bsli")
+    let meta_opt: Option<PagedListIndexMeta> = try {
+        .Some(open_bsli_meta(sealed_path, "lists.bsli", se.len, se.crc32c)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(meta) = move meta_opt else { return .None }
+    let pages: Vec<ListPageEntry> = bsli_matching_pages_for_addr(meta, addr)
+    let new_slices: Vec<OfflockRunSlice> = if pages.is_empty() {
+        []
+    } else {
+        [OfflockRunSlice {
+            path: move sealed_path,
+            pages: move pages,
+            max_slot_offset: meta.max_slot_offset,
+        }]
+    }
+    let active_copy: Vec<AddrPosting> = Vec.with_capacity(vp.active_postings.len())
+    for ai in 0u64..vp.active_postings.len() {
+        active_copy.push(clone_addr_posting(vp.active_postings[ai]))
+    }
+    .Some(OfflockVolAddrPlan {
+        vol_from: vp.vol_from,
+        vdir: vp.vdir.clone(),
+        damaged: vp.damaged,
+        active_postings: move active_copy,
+        active_truncated: vp.active_truncated,
+        run_slices: move new_slices,
+        top_canon: vp.top_canon.clone(),
+        max_slot_offset_opt: vp.max_slot_offset_opt,
+    })
+}
+
+priv fn scan_one_vol_addr_postings_offlock(
+    vp: OfflockVolAddrPlan,
+    plan: OfflockAddrScanPlan,
+    canon_cap: u64,
+    raw_cap: u64,
+    init_canon_ranks: u64,
+    init_raw_ranks: u64,
+) -> (Vec<AddrPosting>, u64, u64, bool, bool) needs { std.sys.Fs } fails { HistoryError } {
+    let canon_ranks: u64 = init_canon_ranks
+    let raw_ranks: u64 = init_raw_ranks
+    let hit_cap: bool = false
+    let hit_until_stop: bool = false
+
+    let active_pos: u64 = 0u64
+    let n_runs: u64 = vp.run_slices.len()
+
+    let streams: Vec<BsliAddrStream> = Vec.with_capacity(n_runs)
+    let stream_upper: Vec<u32> = Vec.with_capacity(n_runs)
+    let stream_opened: Vec<bool> = Vec.with_capacity(n_runs)
+    let stream_exhausted: Vec<bool> = Vec.with_capacity(n_runs)
+    let ri: u64 = 0u64
+    while ri < n_runs {
+        let pages_copy = vp.run_slices[ri].pages.clone()
+        streams.push(BsliAddrStream.from_pages(
+            vp.run_slices[ri].path,
+            plan.addr,
+            vp.max_slot_offset_opt,
+            move pages_copy,
+        ))
+        stream_upper.push(vp.run_slices[ri].max_slot_offset)
+        stream_opened.push(false)
+        stream_exhausted.push(false)
+        ri = ri + 1u64
+    }
+
+    let canon_idx: u64 = 0u64
+    let canon_tracking: bool = n_runs > 0u64 && !vp.top_canon.is_empty()
+    let collected: Vec<AddrPosting> = []
+
+    while true {
+        if vp.active_truncated && active_pos >= vp.active_postings.len() {
+            hit_cap = true
+            break
+        }
+        let emitted_opt: Option<AddrPosting> = .None
+        let is_known_canon: bool = false
+
+        if canon_tracking && canon_idx < vp.top_canon.len() {
+            let (want_so, want_gen): (u32, u32) = vp.top_canon[canon_idx]
+            if active_pos < vp.active_postings.len()
+                && vp.active_postings[active_pos].slot_offset == want_so
+                && vp.active_postings[active_pos].generation == want_gen
+            {
+                let p = clone_addr_posting(vp.active_postings[active_pos])
+                active_pos = active_pos + 1u64
+                canon_idx = canon_idx + 1u64
+                emitted_opt = .Some(move p)
+                is_known_canon = true
+            } else {
+                let found_stream: Option<u64> = .None
+                let si: u64 = 0u64
+                while si < n_runs {
+                    if stream_opened[si] && !stream_exhausted[si] && stream_upper[si] >= want_so {
+                        while true {
+                            match streams[si].peek_key()? {
+                                .Some((so, gen)) => {
+                                    stream_upper[si] = so
+                                    if so > want_so || (so == want_so && gen != want_gen) {
+                                        let _ = streams[si].take_next()?
+                                        continue
+                                    }
+                                    if so == want_so && gen == want_gen {
+                                        found_stream = .Some(si)
+                                    }
+                                    break
+                                },
+                                .None => {
+                                    stream_exhausted[si] = true
+                                    break
+                                },
+                            }
+                        }
+                        if found_stream is .Some(_) {
+                            break
+                        }
+                    }
+                    si = si + 1u64
+                }
+                if found_stream is .None {
+                    let ui: u64 = 0u64
+                    while ui < n_runs {
+                        if !stream_opened[ui] && !stream_exhausted[ui] && stream_upper[ui] >= want_so {
+                            stream_opened[ui] = true
+                            while true {
+                                match streams[ui].peek_key()? {
+                                    .Some((so, gen)) => {
+                                        stream_upper[ui] = so
+                                        if so > want_so || (so == want_so && gen != want_gen) {
+                                            let _ = streams[ui].take_next()?
+                                            continue
+                                        }
+                                        if so == want_so && gen == want_gen {
+                                            found_stream = .Some(ui)
+                                        }
+                                        break
+                                    },
+                                    .None => {
+                                        stream_exhausted[ui] = true
+                                        break
+                                    },
+                                }
+                            }
+                            if found_stream is .Some(_) {
+                                break
+                            }
+                        }
+                        ui = ui + 1u64
+                    }
+                }
+                canon_idx = canon_idx + 1u64
+                if found_stream is .Some(fsi) {
+                    emitted_opt = streams[fsi].take_next()?
+                    is_known_canon = true
+                } else {
+                    continue
+                }
+            }
+        } else {
+            let have_best: bool = false
+            let best_is_active: bool = false
+            let best_stream: u64 = 0u64
+            let best_so: u32 = 0u32
+            let best_gen: u32 = 0u32
+
+            if active_pos < vp.active_postings.len() {
+                have_best = true
+                best_is_active = true
+                best_so = vp.active_postings[active_pos].slot_offset
+                best_gen = vp.active_postings[active_pos].generation
+            }
+            let si: u64 = 0u64
+            while si < n_runs {
+                if stream_exhausted[si] {
+                    si = si + 1u64
+                    continue
+                }
+                if have_best && stream_upper[si] < best_so {
+                    si = si + 1u64
+                    continue
+                }
+                stream_opened[si] = true
+                if streams[si].peek_key()? is .Some((so, gen)) {
+                    stream_upper[si] = so
+                    if !have_best || so > best_so || (so == best_so && gen > best_gen) {
+                        have_best = true
+                        best_is_active = false
+                        best_stream = si
+                        best_so = so
+                        best_gen = gen
+                    }
+                } else {
+                    stream_exhausted[si] = true
+                }
+                si = si + 1u64
+            }
+            if !have_best {
+                if vp.active_truncated {
+                    hit_cap = true
+                }
+                break
+            }
+            if plan.until_pos is .Some((uslot, _)) {
+                if vp.vol_from.saturating_add(best_so.to_u64()) < uslot {
+                    hit_until_stop = true
+                    break
+                }
+            }
+            if best_is_active {
+                let p = clone_addr_posting(vp.active_postings[active_pos])
+                active_pos = active_pos + 1u64
+                emitted_opt = .Some(move p)
+                is_known_canon = true
+            } else {
+                emitted_opt = streams[best_stream].take_next()?
+            }
+        }
+
+        let .Some(next_p) = move emitted_opt else {
+            continue
+        }
+        let p_slot: u64 = vp.vol_from.saturating_add(next_p.slot_offset.to_u64())
+        let p_len: u64 = next_p.ranks.len()
+        if is_known_canon {
+            let eff_c: u64 = count_effective_canon_ranks(p_slot, p_len, plan.before_pos, plan.until_pos)
+            canon_ranks = canon_ranks.saturating_add(eff_c)
+        }
+        raw_ranks = raw_ranks.saturating_add(std.num.max(1u64, p_len))
+        collected.push(move next_p)
+        if canon_ranks >= canon_cap || raw_ranks >= raw_cap {
+            hit_cap = true
+            break
+        }
+    }
+    (move collected, canon_ranks, raw_ranks, hit_cap, hit_until_stop)
+}
+
 /// Streams and lazily merges active postings + newest-first `.bsli` runs **100% OFF `hist_lock`**,
 /// stopping immediately once `eff_limit` canonical ranks are collected without opening older runs!
+/// If a concurrent off-lock volume seal replaced `lists_r*.bsli` with `lists.bsli`, transparently
+/// falls back to the verified sealed `lists.bsli` for that volume with zero `NotFound` errors!
 pub fn scan_addr_postings_offlock(
     plan: OfflockAddrScanPlan,
 ) -> (Vec<OfflockVolPostings>, bool) needs { std.sys.Fs } fails { HistoryError } {
@@ -5831,209 +7586,31 @@ pub fn scan_addr_postings_offlock(
     while vi < plan.volumes.len() && !hit_cap && !hit_until_stop {
         let vp = plan.volumes[vi]
         if vp.damaged {
-            // Defer VolumeGap when newer intact volumes already produced postings:
-            // resolve_addr_postings_ram succeeds if those postings satisfy eff_limit
-            // (or hit until_pos), and sets need_fallback = true otherwise so the
-            // synchronous path raises VolumeGap cleanly.
             if !out.is_empty() {
                 hit_cap = true
                 break
             }
             fail HistoryError.VolumeGap { missing_from: vp.vol_from }
         }
-        // `vp.active_postings` is ALREADY canonical-verified and sorted descending!
-        let active_pos: u64 = 0u64
-        let n_runs: u64 = vp.run_slices.len()
-
-        let streams: Vec<BsliAddrStream> = Vec.with_capacity(n_runs)
-        let stream_upper: Vec<u32> = Vec.with_capacity(n_runs)
-        let stream_opened: Vec<bool> = Vec.with_capacity(n_runs)
-        let stream_exhausted: Vec<bool> = Vec.with_capacity(n_runs)
-        let ri: u64 = 0u64
-        while ri < n_runs {
-            let pages_copy = vp.run_slices[ri].pages.clone()
-            streams.push(BsliAddrStream.from_pages(
-                vp.run_slices[ri].path,
-                plan.addr,
-                vp.max_slot_offset_opt,
-                move pages_copy,
-            ))
-            stream_upper.push(vp.run_slices[ri].max_slot_offset)
-            stream_opened.push(false)
-            stream_exhausted.push(false)
-            ri = ri + 1u64
-        }
-
-        let canon_idx: u64 = 0u64
-        let canon_tracking: bool = n_runs > 0u64 && !vp.top_canon.is_empty()
-        let collected: Vec<AddrPosting> = []
-
-        while true {
-            // Never advance into older `.bsli` runs past a truncated active RAM suffix:
-            // stop here with `hit_cap = true` so `resolve_addr_postings_ram` triggers fallback if needed!
-            if vp.active_truncated && active_pos >= vp.active_postings.len() {
-                hit_cap = true
-                break
-            }
-            let emitted_opt: Option<AddrPosting> = .None
-            let is_known_canon: bool = false
-
-            if canon_tracking && canon_idx < vp.top_canon.len() {
-                let (want_so, want_gen): (u32, u32) = vp.top_canon[canon_idx]
-                if active_pos < vp.active_postings.len()
-                    && vp.active_postings[active_pos].slot_offset == want_so
-                    && vp.active_postings[active_pos].generation == want_gen
-                {
-                    let p = clone_addr_posting(vp.active_postings[active_pos])
-                    active_pos = active_pos + 1u64
-                    canon_idx = canon_idx + 1u64
-                    emitted_opt = .Some(move p)
-                    is_known_canon = true
-                } else {
-                    let found_stream: Option<u64> = .None
-                    let si: u64 = 0u64
-                    while si < n_runs {
-                        if stream_opened[si] && !stream_exhausted[si] && stream_upper[si] >= want_so {
-                            while true {
-                                match streams[si].peek_key()? {
-                                    .Some((so, gen)) => {
-                                        stream_upper[si] = so
-                                        if so > want_so || (so == want_so && gen != want_gen) {
-                                            let _ = streams[si].take_next()?
-                                            continue
-                                        }
-                                        if so == want_so && gen == want_gen {
-                                            found_stream = .Some(si)
-                                        }
-                                        break
-                                    },
-                                    .None => {
-                                        stream_exhausted[si] = true
-                                        break
-                                    },
-                                }
-                            }
-                            if found_stream is .Some(_) {
-                                break
-                            }
-                        }
-                        si = si + 1u64
-                    }
-                    if found_stream is .None {
-                        let ui: u64 = 0u64
-                        while ui < n_runs {
-                            if !stream_opened[ui] && !stream_exhausted[ui] && stream_upper[ui] >= want_so {
-                                stream_opened[ui] = true
-                                while true {
-                                    match streams[ui].peek_key()? {
-                                        .Some((so, gen)) => {
-                                            stream_upper[ui] = so
-                                            if so > want_so || (so == want_so && gen != want_gen) {
-                                                let _ = streams[ui].take_next()?
-                                                continue
-                                            }
-                                            if so == want_so && gen == want_gen {
-                                                found_stream = .Some(ui)
-                                            }
-                                            break
-                                        },
-                                        .None => {
-                                            stream_exhausted[ui] = true
-                                            break
-                                        },
-                                    }
-                                }
-                                if found_stream is .Some(_) {
-                                    break
-                                }
-                            }
-                            ui = ui + 1u64
-                        }
-                    }
-                    canon_idx = canon_idx + 1u64
-                    if found_stream is .Some(fsi) {
-                        emitted_opt = streams[fsi].take_next()?
-                        is_known_canon = true
+        let vol_res = try scan_one_vol_addr_postings_offlock(vp, plan, canon_cap, raw_cap, canon_ranks, raw_ranks)
+        let (collected, next_canon, next_raw, v_cap, v_until) = match move vol_res {
+            .Ok(ok) => move ok,
+            .Err(err) => {
+                if err is HistoryError.Io { .. } {
+                    if try_build_sealed_vol_addr_plan(vp, plan.addr) is .Some(sealed_vp) {
+                        scan_one_vol_addr_postings_offlock(sealed_vp, plan, canon_cap, raw_cap, canon_ranks, raw_ranks)?
                     } else {
-                        continue
+                        fail err
                     }
-                }
-            } else {
-                let have_best: bool = false
-                let best_is_active: bool = false
-                let best_stream: u64 = 0u64
-                let best_so: u32 = 0u32
-                let best_gen: u32 = 0u32
-
-                if active_pos < vp.active_postings.len() {
-                    have_best = true
-                    best_is_active = true
-                    best_so = vp.active_postings[active_pos].slot_offset
-                    best_gen = vp.active_postings[active_pos].generation
-                }
-                let si: u64 = 0u64
-                while si < n_runs {
-                    if stream_exhausted[si] {
-                        si = si + 1u64
-                        continue
-                    }
-                    if have_best && stream_upper[si] < best_so {
-                        si = si + 1u64
-                        continue
-                    }
-                    stream_opened[si] = true
-                    if streams[si].peek_key()? is .Some((so, gen)) {
-                        stream_upper[si] = so
-                        if !have_best || so > best_so || (so == best_so && gen > best_gen) {
-                            have_best = true
-                            best_is_active = false
-                            best_stream = si
-                            best_so = so
-                            best_gen = gen
-                        }
-                    } else {
-                        stream_exhausted[si] = true
-                    }
-                    si = si + 1u64
-                }
-                if !have_best {
-                    if vp.active_truncated {
-                        hit_cap = true
-                    }
-                    break
-                }
-                if plan.until_pos is .Some((uslot, _)) {
-                    if vp.vol_from.saturating_add(best_so.to_u64()) < uslot {
-                        hit_until_stop = true
-                        break
-                    }
-                }
-                if best_is_active {
-                    let p = clone_addr_posting(vp.active_postings[active_pos])
-                    active_pos = active_pos + 1u64
-                    emitted_opt = .Some(move p)
-                    is_known_canon = true
                 } else {
-                    emitted_opt = streams[best_stream].take_next()?
+                    fail err
                 }
-            }
-
-            let .Some(next_p) = move emitted_opt else {
-                continue
-            }
-            let p_slot: u64 = vp.vol_from.saturating_add(next_p.slot_offset.to_u64())
-            let p_len: u64 = next_p.ranks.len()
-            if is_known_canon {
-                let eff_c: u64 = count_effective_canon_ranks(p_slot, p_len, plan.before_pos, plan.until_pos)
-                canon_ranks = canon_ranks.saturating_add(eff_c)
-            }
-            raw_ranks = raw_ranks.saturating_add(std.num.max(1u64, p_len))
-            collected.push(move next_p)
-            if canon_ranks >= canon_cap || raw_ranks >= raw_cap {
-                hit_cap = true
-                break
-            }
+            },
         }
+        canon_ranks = next_canon
+        raw_ranks = next_raw
+        if v_cap { hit_cap = true }
+        if v_until { hit_until_stop = true }
         if !collected.is_empty() {
             out.push(OfflockVolPostings {
                 vol_from: vp.vol_from,
@@ -6066,6 +7643,7 @@ pub fn HistoryStore.resolve_addr_postings_ram(
 
     let emitted_entries: u64 = 0u64
     let emitted_unverified: u64 = 0u64
+    let total_unverified: u64 = 0u64
     let stopped_naturally: bool = false
     let has_last: bool = false
     let last_slot: u64 = 0u64
@@ -6163,6 +7741,7 @@ pub fn HistoryStore.resolve_addr_postings_ram(
                             last_slot = slot
                             last_rank = rank
                             if !is_confirmed && !plan.include_unverified {
+                                total_unverified = total_unverified + 1u64
                                 if emitted_unverified < MAX_UNVERIFIED_COLLECT {
                                     steps.push(OfflockAddrStep.CachedUnverified { sig, slot })
                                     emitted_unverified = emitted_unverified + 1u64
@@ -6241,6 +7820,7 @@ pub fn HistoryStore.resolve_addr_postings_ram(
                 last_slot = slot
                 last_rank = rank
                 if !is_confirmed && !plan.include_unverified {
+                    total_unverified = total_unverified + 1u64
                     if emitted_unverified < MAX_UNVERIFIED_COLLECT {
                         pending_disk_txs.push(OfflockPendingTxSpec {
                             rank,
@@ -6291,6 +7871,7 @@ pub fn HistoryStore.resolve_addr_postings_ram(
         include_unverified: plan.include_unverified,
         has_verified: plan.has_verified,
         need_fallback,
+        unverified_total_count: total_unverified,
     }
 }
 
@@ -6488,10 +8069,12 @@ pub fn finish_addr_entries_offlock(
         }
     }
 
+    let total_unv = std.num.max(resolved.unverified_total_count, unverified.len())
     SignaturePage {
         entries,
         unverified_signatures: unverified,
         unverified_signature_slots: unverified_slots,
+        unverified_total_count: total_unv,
     }
 }
 
@@ -6653,16 +8236,82 @@ pub fn HistoryStore.lookup_sig_ram_or_plan(
     }
 }
 
+priv fn parent_dir_of_run_path(path: str) -> str {
+    let raw: [u8] = path
+    let i: u64 = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == '/' || raw[i] == '\\' {
+            return path[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn try_lookup_sealed_bsgi_in_vdir(vdir: str, pfx: u64) -> Option<Vec<SigIndexEntry>> needs { std.sys.Fs } {
+    if vdir.is_empty() { return .None }
+    let desc_opt: Option<safe.StoreDescriptor> = try {
+        safe.load_descriptor(vdir, "vol.desc")?
+    } catch {
+        _ => .None,
+    }
+    let .Some(desc) = move desc_opt else { return .None }
+    let sealed_entry: Option<safe.FileChecksumEntry> = .None
+    for fi in 0u64..desc.files.len() {
+        if desc.files[fi].name == "sigs.bsgi" {
+            sealed_entry = .Some(safe.FileChecksumEntry {
+                name: desc.files[fi].name.clone(),
+                len: desc.files[fi].len,
+                crc32c: desc.files[fi].crc32c,
+                blake3: desc.files[fi].blake3,
+            })
+            break
+        }
+    }
+    let .Some(se) = move sealed_entry else { return .None }
+    let sealed_path: str = std.path.join(vdir, "sigs.bsgi")
+    let res: Option<Vec<SigIndexEntry>> = try {
+        let meta = open_bsgi_meta(sealed_path, "sigs.bsgi", se.len, se.crc32c)?
+        .Some(bsgi_lookup(sealed_path, meta, pfx)?)
+    } catch {
+        _ => .None,
+    }
+    res
+}
+
 /// Reads pre-selected `BSGI` pages **100% OFF `hist_lock`** and returns `(vol_from, SigIndexEntry)` candidates.
+/// If a concurrent off-lock volume seal replaced `sigs_r*.bsgi` with `sigs.bsgi`, transparently
+/// falls back to the verified sealed `sigs.bsgi` for that volume with zero `NotFound` errors!
 pub fn read_bsgi_candidates_offlock(
     reads: [OfflockBsgiRead],
     pfx: u64,
 ) -> Vec<(u64, SigIndexEntry)> needs { std.sys.Fs } fails { HistoryError } {
     let out: Vec<(u64, SigIndexEntry)> = []
+    let sealed_vols_done: std.Map<u64, bool> = std.Map.new<u64, bool>()
     let i: u64 = 0u64
     while i < reads.len() {
         let r = reads[i]
-        let cands = bsgi_lookup_pages_offlock(r.run_path, r.pages.view_of(), pfx)?
+        if sealed_vols_done.contains(r.vol_from) {
+            i = i + 1u64
+            continue
+        }
+        let lookup_res = try bsgi_lookup_pages_offlock(r.run_path, r.pages.view_of(), pfx)
+        let cands: Vec<SigIndexEntry> = match move lookup_res {
+            .Ok(c) => move c,
+            .Err(err) => {
+                if err is HistoryError.Io { .. } {
+                    let vdir = parent_dir_of_run_path(r.run_path)
+                    if try_lookup_sealed_bsgi_in_vdir(vdir, pfx) is .Some(sc) {
+                        sealed_vols_done.insert(r.vol_from, true)
+                        move sc
+                    } else {
+                        fail err
+                    }
+                } else {
+                    fail err
+                }
+            },
+        }
         let j: u64 = 0u64
         while j < cands.len() {
             out.push((r.vol_from, cands[j]))
@@ -6743,4 +8392,30 @@ pub fn verify_sig_refs_offlock(
         i = i + 1u64
     }
     .None
+}
+
+/// Returns all canonical (`!left`) `ChainRow`s in `[from ..= to]` belonging to intact volumes
+/// in ascending slot order via one BTree range scan (zero disk I/O).
+pub fn HistoryStore.canonical_rows_in_range(
+    h: HistoryStore,
+    from: u64,
+    to: u64,
+) -> Vec<ChainRow> {
+    let out: Vec<ChainRow> = []
+    if from > to {
+        return out
+    }
+    let eff_from: u64 = if h.first_slot > from { h.first_slot } else { from }
+    if eff_from > to {
+        return out
+    }
+    h.chain.rows.for_each_range(
+        std.Bound.Included { value: eff_from },
+        std.Bound.Included { value: to },
+    ) { _, row =>
+        if !row.left && !slot_in_damaged_volume(h, row.slot) {
+            out.push(row)
+        }
+    }
+    out
 }

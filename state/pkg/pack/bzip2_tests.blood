@@ -119,3 +119,36 @@ test "bzip2 zip-bomb, max_out boundaries, and hostile corruption" {
     with_junk.push_bytes(b"JUNK")
     assert (try bzip2_decompress(with_junk, 1024)) is .Err(.CorruptData { .. })
 }
+
+test "Bzip2StreamDecoder.finish rejects leftover prefetched bit-reader bytes after stream #1 ends" {
+    let v_hello = pack_hex("425a68393141592653594eece83600000251800010400006449080200031064c4101a7a9a580bb9431f8bb9229c28482776741b0")?
+    // 1. Clean stream finishes cleanly!
+    let ok_dec = Bzip2StreamDecoder.new(4096)
+    let ok_out: Vec<u8> = []
+    ok_dec.push_wire(v_hello.view_of())?
+    loop {
+        match ok_dec.step_block(mut ok_out)? {
+            .NeedMore => break
+            .Produced(_) => {}
+        }
+    }
+    assert ok_dec.at_clean_stream_end()
+    ok_dec.finish()?
+    assert std.bytes.eq(ok_out.view_of(), b"hello world\n")
+
+    // 2. Append 2 truncated header bytes ("BZ") after stream #1: step_block prefetches them into
+    //    `dec.r.buf` (`dec.r.bits > 0` while `dec.r.pos == dec.buf.len()`). `finish()` MUST reject!
+    let with_tail = v_hello.clone()
+    with_tail.push_bytes(b"BZ")
+    let bad_dec = Bzip2StreamDecoder.new(4096)
+    let bad_out: Vec<u8> = []
+    bad_dec.push_wire(with_tail.view_of())?
+    loop {
+        match bad_dec.step_block(mut bad_out)? {
+            .NeedMore => break
+            .Produced(_) => {}
+        }
+    }
+    assert !bad_dec.at_clean_stream_end()
+    assert (try bad_dec.finish()) is .Err(.Truncated)
+}

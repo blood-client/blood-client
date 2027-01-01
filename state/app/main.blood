@@ -377,7 +377,7 @@ pub fn execute_cli(
                 let _ = try std.sys.Stdio.write_out("${env_report.notices[ni]}\n")
             }
 
-            let server = match try StateServer.open(cfg) {
+            let server = match try StateServer.open_parallel(cfg) {
                 .Ok(s) => move s,
                 .Err(err) => {
                     std.sys.Stdio.eprintln("blood-state open failed: ${err.message()}")

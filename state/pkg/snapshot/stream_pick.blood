@@ -1,0 +1,797 @@
+/// Pure streaming, zero-disk-write, flat-memory full snapshot account picker
+/// (ported and upgraded from `state/src/snapshot/pick.rs`).
+///
+/// Streams compressed bytes (`.tar.zst`, `.tar.bz2`, or raw `.tar`) directly through:
+///   live decompressor (zstd window up to 2 GiB / `window_log = 31`, bzip2, or raw tar)
+///     -> live `pack.TarStreamReader`
+///     -> live `ZeroAllocAvScanner`
+///     -> O(|wanted|) in-RAM winner map (newest `(label, write_version, file_seq, byte_offset)` wins).
+///
+/// Key invariants:
+/// 1. ZERO disk writes — 134 GB full snapshots are scanned strictly on the fly in fixed working memory.
+/// 2. Live decoder + tar + AppendVec state is preserved across HTTP `Range: bytes=<compressed>-` resumes.
+/// 3. Non-wanted accounts are discarded immediately without allocation while their lamports still sum
+///    into the exact 128-bit total checked against `bank.capitalization`.
+/// 4. Strict integrity checks: manifest slot == `expected_slot`, bank capitalization floor, double-zero
+///    tar EOF, clean zstd/bzip2 frame end, and strict AppendVec record validation.
+/// 5. Wanted keys absent from the archive are marked closed (`account: .None`) ONLY after the entire
+///    archive verifies cleanly to EOF.
+/// 6. Live `wanted` set shrinks dynamically via `remove_wanted_keys` / `retain_wanted` as concurrent
+///    incremental layers settle accounts mid-stream.
+namespace snapshot
+
+/// Zero-copy slice step drained from `std.compress.zstd.Decoder.take_pending` (256 KiB).
+priv const PICK_ZSTD_TAKE_STEP: u64 = 262_144u64
+/// Hard upper bound on total decompressed snapshot bytes (2 TiB).
+pub const PICK_MAX_UNCOMPRESSED_BYTES: u64 = 2_199_023_255_552u64
+/// Maximum allowed decompressed-to-compressed expansion ratio (rejects RLE / zip bombs).
+pub const PICK_MAX_EXPANSION_RATIO: u64 = 128u64
+/// Baseline uncompressed allowance (64 MiB) before applying `PICK_MAX_EXPANSION_RATIO` so small
+/// legitimate archives with tar zero-padding never false-positive.
+pub const PICK_EXPANSION_BASELINE_BYTES: u64 = 67_108_864u64
+/// Maximum prefix retained while streaming `snapshots/<slot>/<slot>` for `bank.parse_manifest_header`
+/// (36 MiB covers up to 2M ancestors; immediately freed at entry end so RSS stays flat).
+priv const PICK_MANIFEST_PREFIX_CAP: u64 = 37_748_736u64
+/// Initial bytes buffered to auto-detect compression magic before initializing the live decoder.
+priv const PICK_MAGIC_TAR_PROBE_BYTES: u64 = 1_024u64
+
+priv fn check_pick_expansion_limits(wire_bytes: u64, uncompressed_bytes: u64) fails { SnapshotError } {
+    if uncompressed_bytes > PICK_MAX_UNCOMPRESSED_BYTES {
+        fail SnapshotError.CorruptArchive {
+            msg: "snapshot decompressed output exceeded ${PICK_MAX_UNCOMPRESSED_BYTES} byte limit",
+        }
+    }
+    let allowed = PICK_EXPANSION_BASELINE_BYTES.saturating_add(wire_bytes.saturating_mul(PICK_MAX_EXPANSION_RATIO))
+    if uncompressed_bytes > allowed {
+        fail SnapshotError.CorruptArchive {
+            msg: "snapshot expansion ratio exceeded ${PICK_MAX_EXPANSION_RATIO}x limit (${uncompressed_bytes}B from ${wire_bytes}B)",
+        }
+    }
+}
+
+/// Exact 128-bit unsigned lamports sum (avoids u64 overflow across duplicate historical AppendVecs).
+@derive(Copy, Eq)
+priv struct U128Sum {
+    hi: u64
+    lo: u64
+}
+
+priv fn U128Sum.zero() -> U128Sum {
+    U128Sum { hi: 0u64, lo: 0u64 }
+}
+
+priv fn U128Sum.add_u64(mut s: U128Sum, v: u64) {
+    let next_lo = s.lo.wrapping_add(v)
+    if next_lo < s.lo {
+        s.hi = s.hi.saturating_add(1u64)
+    }
+    s.lo = next_lo
+}
+
+priv fn U128Sum.ge_u64(s: U128Sum, target: u64) -> bool {
+    s.hi > 0u64 || s.lo >= target
+}
+
+priv struct PickedRecord {
+    label: u64
+    write_version: u64
+    file_seq: u64
+    byte_offset: u64
+    account: Option<codec.StoredAccount>
+}
+
+/// Verified result emitted by `StreamingFullSnapshotPicker.finish()`.
+pub struct StreamingPickResult {
+    pub slot: u64
+    pub changes: Vec<accounts.AccountChange>
+    pub accounts_scanned: u64
+    pub appendvec_files: u64
+    pub compressed_bytes: u64
+    pub uncompressed_bytes: u64
+    pub total_lamports_lo: u64
+    pub total_lamports_hi: u64
+    pub bank_capitalization: u64
+}
+
+/// Push-based, flat-memory streaming full snapshot picker that preserves live zstd/bzip2/tar/AppendVec
+/// decoder state across mid-stream network disconnects and HTTP `Range` resumes.
+pub struct StreamingFullSnapshotPicker {
+    pub expected_slot: u64
+    priv wanted: Map<codec.Key, bool>
+    priv picked: Map<codec.Key, PickedRecord>
+    priv compression: Option<ArchiveCompression>
+    priv magic_probe: Vec<u8>
+    priv zstd_dec: Option<std.compress.zstd.Decoder>
+    priv bz2_dec: Option<pack.Bzip2StreamDecoder>
+    priv bz2_out: Vec<u8>
+    priv tar: pack.TarStreamReader
+    priv scanner: ZeroAllocAvScanner
+    priv cur_kind: TarEntryKind
+    priv manifest_buf: Vec<u8>
+    priv manifest_path_slot: Option<u64>
+    priv manifest_capitalization: u64
+    priv manifest_parsed: bool
+    priv total_lamports: U128Sum
+    priv compressed_bytes: u64
+    priv wire_bytes_seen: u64
+    priv uncompressed_bytes: u64
+    priv accounts_scanned: u64
+    priv appendvec_files: u64
+    priv next_file_seq: u64
+    priv trailing_after_eof: u64
+    priv tar_eof_at_zstd_frame: u64
+    priv zstd_frame_ended_after_tar_eof: bool
+    priv failed: bool
+    priv finished: bool
+}
+
+/// Creates a new streaming full snapshot picker targeting `expected_slot` for the `wanted` key set.
+pub fn StreamingFullSnapshotPicker.new(
+    expected_slot: u64,
+    wanted: [codec.Key],
+) -> StreamingFullSnapshotPicker {
+    let wmap: Map<codec.Key, bool> = Map.with_capacity(wanted.len())
+    for i in 0u64..wanted.len() {
+        wmap.insert(wanted[i], true)
+    }
+    StreamingFullSnapshotPicker {
+        expected_slot,
+        wanted: move wmap,
+        picked: Map.new(),
+        compression: .None,
+        magic_probe: Vec.with_capacity_u8(PICK_MAGIC_TAR_PROBE_BYTES),
+        zstd_dec: .None,
+        bz2_dec: .None,
+        bz2_out: [],
+        tar: pack.TarStreamReader.new(),
+        scanner: ZeroAllocAvScanner.new(),
+        cur_kind: .Ignore,
+        manifest_buf: [],
+        manifest_path_slot: .None,
+        manifest_capitalization: 0u64,
+        manifest_parsed: false,
+        total_lamports: U128Sum.zero(),
+        compressed_bytes: 0u64,
+        wire_bytes_seen: 0u64,
+        uncompressed_bytes: 0u64,
+        accounts_scanned: 0u64,
+        appendvec_files: 0u64,
+        next_file_seq: 0u64,
+        trailing_after_eof: 0u64,
+        tar_eof_at_zstd_frame: 0u64,
+        zstd_frame_ended_after_tar_eof: false,
+        failed: false,
+        finished: false,
+    }
+}
+
+/// Exact compressed (wire) bytes fed so far — used directly as `Range: bytes=<N>-` on reconnect.
+pub fn StreamingFullSnapshotPicker.compressed_bytes_fed(p: StreamingFullSnapshotPicker) -> u64 {
+    p.compressed_bytes
+}
+
+/// Total uncompressed tar bytes decoded so far.
+pub fn StreamingFullSnapshotPicker.uncompressed_bytes_decoded(p: StreamingFullSnapshotPicker) -> u64 {
+    p.uncompressed_bytes
+}
+
+/// Number of accounts currently remaining in the `wanted` set.
+pub fn StreamingFullSnapshotPicker.wanted_len(p: StreamingFullSnapshotPicker) -> u64 {
+    p.wanted.len()
+}
+
+/// Returns true when the `wanted` set has drained to zero (caller should abort streaming early).
+pub fn StreamingFullSnapshotPicker.is_wanted_empty(p: StreamingFullSnapshotPicker) -> bool {
+    p.wanted.is_empty()
+}
+
+/// Returns true once tar reached its double-zero-block EOF marker.
+pub fn StreamingFullSnapshotPicker.tar_reached_eof(p: StreamingFullSnapshotPicker) -> bool {
+    p.tar.finished
+}
+
+/// Returns true only when BOTH tar reached double-zero EOF AND the outer compression stream
+/// (zstd frame checksum / bzip2 stream CRC / raw tar) has cleanly ended — preventing premature
+/// `finish()` destruction on an `expected_total == 0` TCP disconnect right before the trailer.
+pub fn StreamingFullSnapshotPicker.outer_stream_at_clean_end(p: StreamingFullSnapshotPicker) -> bool {
+    if !p.tar.finished {
+        return false
+    }
+    match p.compression {
+        .None => false
+        .Some(.RawTar) => true
+        .Some(.Zstd) => p.zstd_frame_ended_after_tar_eof
+        .Some(.Bzip2) => match p.bz2_dec {
+            .Some(dec) => dec.at_clean_stream_end()
+            .None => false
+        }
+    }
+}
+
+/// Removes `keys` from both `wanted` and `picked` (e.g. when a concurrent live layer wrote them).
+/// Returns the remaining count of wanted keys.
+pub fn StreamingFullSnapshotPicker.remove_wanted_keys(
+    mut p: StreamingFullSnapshotPicker,
+    keys: [codec.Key],
+) -> u64 {
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let _ = p.wanted.remove(k)
+        let _ = p.picked.remove(k)
+    }
+    p.wanted.len()
+}
+
+/// Retains only keys in `wanted` for which `keep(key)` returns `true`, immediately freeing any
+/// already-picked values for dropped keys. Returns the remaining count of wanted keys.
+pub fn StreamingFullSnapshotPicker.retain_wanted(
+    mut p: StreamingFullSnapshotPicker,
+    keep: (codec.Key) -> bool,
+) -> u64 {
+    let drop_keys: Vec<codec.Key> = []
+    for k in p.wanted.keys_view() {
+        if !keep(k) {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let k = drop_keys[i]
+        let _ = p.wanted.remove(k)
+        let _ = p.picked.remove(k)
+    }
+    p.wanted.len()
+}
+
+priv fn StreamingFullSnapshotPicker.on_entry_start(
+    mut p: StreamingFullSnapshotPicker,
+    header: pack.TarEntryHeader,
+) fails { SnapshotError } {
+    validate_snapshot_tar_entry_header(header)?
+    if header.entry_type != '0' {
+        p.cur_kind = .Ignore
+        return
+    }
+
+    if parse_manifest_path_slot(header.path) is .Some(slot) {
+        if slot != p.expected_slot {
+            fail SnapshotError.CorruptArchive {
+                msg: "full snapshot archive is of slot $slot, expected ${p.expected_slot}"
+            }
+        }
+        if header.size > bank.MAX_MANIFEST_BYTES {
+            fail SnapshotError.CorruptArchive {
+                msg: "snapshot manifest exceeds MAX_MANIFEST_BYTES: ${header.size}"
+            }
+        }
+        if p.manifest_path_slot.is_some() {
+            fail SnapshotError.CorruptArchive {
+                msg: "duplicate bank manifest entry in snapshot archive"
+            }
+        }
+        p.manifest_buf.clear()
+        p.manifest_buf.reserve_u8(bounded_reserve_cap(header.size))
+        p.manifest_path_slot = .Some(slot)
+        p.cur_kind = .Manifest { path_slot: slot }
+        return
+    }
+
+    if parse_appendvec_path_slot_impl(header.path) is .Some((label, file_id)) {
+        let seq = p.next_file_seq
+        p.next_file_seq += 1u64
+        p.appendvec_files += 1u64
+        p.scanner.reset()
+        p.cur_kind = .AppendVec { label, file_id, file_seq: seq }
+        return
+    }
+
+    // Ignore `version`, `snapshots/status_cache`, and any unrelated metadata entries with zero buffering!
+    p.cur_kind = .Ignore
+}
+
+priv fn StreamingFullSnapshotPicker.on_appendvec_record(
+    mut p: StreamingFullSnapshotPicker,
+    label: u64,
+    file_seq: u64,
+    rec_offset: u64,
+    write_version: u64,
+    pubkey: [u8],
+    lamports: u64,
+    owner: [u8],
+    exec_u8: u8,
+    rent_epoch: u64,
+    data: [u8],
+) {
+    p.accounts_scanned += 1u64
+    p.total_lamports.add_u64(lamports)
+
+    let key = copy_key_at(pubkey, 0u64)
+    if !p.wanted.contains(key) {
+        return
+    }
+
+    let should_replace: bool = match p.picked.get_view(key) {
+        .None => true,
+        .Some(prev) => meta_beats(
+            label,
+            write_version,
+            file_seq,
+            rec_offset,
+            prev.label,
+            prev.write_version,
+            prev.file_seq,
+            prev.byte_offset,
+        ),
+    }
+    if !should_replace {
+        return
+    }
+
+    let acct_opt: Option<codec.StoredAccount> = if lamports == 0u64 {
+        .None
+    } else {
+        let data_vec: Vec<u8> = if data.is_empty() {
+            []
+        } else {
+            std.slice.to_vec(data)
+        }
+        .Some(codec.StoredAccount {
+            lamports,
+            owner: copy_key_at(owner, 0u64),
+            executable: exec_u8 != 0u8,
+            rent_epoch,
+            data: move data_vec,
+        })
+    }
+    p.picked.insert(key, PickedRecord {
+        label,
+        write_version,
+        file_seq,
+        byte_offset: rec_offset,
+        account: move acct_opt,
+    })
+}
+
+priv fn StreamingFullSnapshotPicker.on_entry_data(
+    mut p: StreamingFullSnapshotPicker,
+    data: [u8],
+) fails { SnapshotError } {
+    match p.cur_kind {
+        .Ignore | .Version | .StatusCache => {}
+        .Manifest { .. } => {
+            // Buffer only up to PICK_MANIFEST_PREFIX_CAP (36 MiB) needed by `parse_manifest_header`,
+            // avoiding holding 165 MiB of VersionedEpochStakes in memory on mainnet.
+            if p.manifest_buf.len() < PICK_MANIFEST_PREFIX_CAP {
+                let room = PICK_MANIFEST_PREFIX_CAP - p.manifest_buf.len()
+                let take = if data.len() < room { data.len() } else { room }
+                if take > 0u64 {
+                    p.manifest_buf.push_bytes(data[0u64..take])
+                }
+            }
+        }
+        .AppendVec { label, file_id: _, file_seq } => {
+            let scanner = std.mem.replace(mut p.scanner, ZeroAllocAvScanner.new())
+            let res = try {
+                scanner.push_chunk(data) { rec_off, wv, pk, lamps, own, ex, rent, payload =>
+                    p.on_appendvec_record(label, file_seq, rec_off, wv, pk, lamps, own, ex, rent, payload)
+                }?
+            }
+            p.scanner = move scanner
+            res?
+        }
+    }
+}
+
+priv fn StreamingFullSnapshotPicker.on_entry_end(
+    mut p: StreamingFullSnapshotPicker,
+) fails { SnapshotError } {
+    match p.cur_kind {
+        .Ignore | .Version | .StatusCache => {}
+        .Manifest { path_slot } => {
+            let hdr = bank.parse_manifest_header(p.manifest_buf.view_of(), .Some(p.expected_slot)) catch {
+                err => {
+                    p.manifest_buf = []
+                    fail map_bank_error(err)
+                }
+            }
+            // Free manifest buffer immediately so RSS stays flat across 134 GB of AppendVecs!
+            p.manifest_buf = []
+            if hdr.slot != path_slot || hdr.slot != p.expected_slot {
+                fail SnapshotError.CorruptArchive {
+                    msg: "manifest slot ${hdr.slot} does not match expected slot ${p.expected_slot}"
+                }
+            }
+            p.manifest_capitalization = hdr.capitalization
+            p.manifest_parsed = true
+        }
+        .AppendVec { label, file_id: _, file_seq } => {
+            let scanner = std.mem.replace(mut p.scanner, ZeroAllocAvScanner.new())
+            let res = try {
+                scanner.finish_entry { rec_off, wv, pk, lamps, own, ex, rent, payload =>
+                    p.on_appendvec_record(label, file_seq, rec_off, wv, pk, lamps, own, ex, rent, payload)
+                }?
+            }
+            p.scanner = move scanner
+            res?
+        }
+    }
+    p.cur_kind = .Ignore
+}
+
+priv fn StreamingFullSnapshotPicker.feed_unpacked_tar(
+    mut p: StreamingFullSnapshotPicker,
+    chunk: [u8],
+) fails { SnapshotError } {
+    if chunk.is_empty() {
+        return
+    }
+    p.uncompressed_bytes = p.uncompressed_bytes.saturating_add(chunk.len())
+    check_pick_expansion_limits(p.wire_bytes_seen, p.uncompressed_bytes)?
+    if p.tar.finished {
+        check_trailing_tar_pad(chunk, mut p.trailing_after_eof)?
+        return
+    }
+    let cursor: u64 = 0u64
+    loop {
+        let ev = p.tar.step(chunk, mut cursor) catch {
+            err => fail map_pack_error(err)
+        }
+        match ev {
+            .NeedMore => break
+            .EntryStart { header } => p.on_entry_start(header)?
+            .EntryData { from, to } => p.on_entry_data(chunk[from..to])?
+            .EntryEnd => p.on_entry_end()?
+            .Eof => {
+                if cursor < chunk.len() {
+                    check_trailing_tar_pad(chunk[cursor..], mut p.trailing_after_eof)?
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn StreamingFullSnapshotPicker.push_zstd_chunk(
+    mut p: StreamingFullSnapshotPicker,
+    chunk: [u8],
+    is_cancelled: () -> bool,
+) -> bool fails { SnapshotError } {
+    let .Some(dec) = std.mem.replace(mut p.zstd_dec, .None) else {
+        fail SnapshotError.CorruptArchive { msg: "missing zstd decoder state" }
+    }
+    let completed = true
+    let res = try {
+        let pos: u64 = 0u64
+        let n = chunk.len()
+        while pos < n {
+            if is_cancelled() {
+                completed = false
+                break
+            }
+            let frames_before = dec.frames()
+            let tar_was_done = p.tar.finished
+            let consumed = dec.step(chunk[pos..n]) catch {
+                err => fail map_std_zstd_error(err, PICK_MAX_UNCOMPRESSED_BYTES)
+            }
+            let produced_any = false
+            loop {
+                if is_cancelled() {
+                    completed = false
+                    break
+                }
+                let avail = dec.take_pending(PICK_ZSTD_TAKE_STEP) catch {
+                    err => fail map_std_zstd_error(err, PICK_MAX_UNCOMPRESSED_BYTES)
+                }
+                if avail.is_empty() {
+                    break
+                }
+                produced_any = true
+                p.feed_unpacked_tar(avail)?
+            }
+            if !completed {
+                break
+            }
+            if !tar_was_done && p.tar.finished {
+                p.tar_eof_at_zstd_frame = frames_before
+            }
+            if p.tar.finished {
+                p.zstd_frame_ended_after_tar_eof = dec.frames() > frames_before && dec.frames() > p.tar_eof_at_zstd_frame
+            }
+            if consumed == 0u64 && !produced_any {
+                fail SnapshotError.CorruptArchive { msg: "zstd stream decoder made no progress" }
+            }
+            pos += consumed
+        }
+    }
+    p.zstd_dec = .Some(move dec)
+    res?
+    completed
+}
+
+priv fn StreamingFullSnapshotPicker.push_bz2_chunk(
+    mut p: StreamingFullSnapshotPicker,
+    chunk: [u8],
+    is_cancelled: () -> bool,
+) -> bool fails { SnapshotError } {
+    let .Some(dec) = std.mem.replace(mut p.bz2_dec, .None) else {
+        fail SnapshotError.CorruptArchive { msg: "missing bzip2 decoder state" }
+    }
+    let out_buf = std.mem.replace(mut p.bz2_out, [])
+    let completed = true
+    let res = try {
+        dec.push_wire(chunk) catch {
+            err => fail map_pack_error(err)
+        }
+        loop {
+            if is_cancelled() {
+                completed = false
+                break
+            }
+            out_buf.clear()
+            let step = dec.step_block(mut out_buf) catch {
+                err => fail map_pack_error(err)
+            }
+            match step {
+                .NeedMore => break
+                .Produced(_) => {
+                    if !out_buf.is_empty() {
+                        p.feed_unpacked_tar(out_buf.view_of())?
+                    }
+                }
+            }
+        }
+    }
+    p.bz2_dec = .Some(move dec)
+    p.bz2_out = move out_buf
+    res?
+    completed
+}
+
+priv fn StreamingFullSnapshotPicker.init_compression_and_push(
+    mut p: StreamingFullSnapshotPicker,
+    kind: ArchiveCompression,
+    initial_bytes: [u8],
+    is_cancelled: () -> bool,
+) -> bool fails { SnapshotError } {
+    p.compression = .Some(kind)
+    match kind {
+        .Zstd => {
+            // Allow RFC 8878 large windows up to 2 GiB (window_log = 31) with hard 2 TiB output cap.
+            let opts = std.compress.zstd.DecodeOptions.strict_window(PICK_MAX_UNCOMPRESSED_BYTES, pack.ZSTD_MAX_WINDOW)
+            p.zstd_dec = .Some(std.compress.zstd.Decoder.with_options(opts))
+            p.push_zstd_chunk(initial_bytes, is_cancelled)?
+        }
+        .Bzip2 => {
+            p.bz2_dec = .Some(pack.Bzip2StreamDecoder.new(PICK_MAX_UNCOMPRESSED_BYTES))
+            p.bz2_out = Vec.with_capacity_u8(PICK_ZSTD_TAKE_STEP)
+            p.push_bz2_chunk(initial_bytes, is_cancelled)?
+        }
+        .RawTar => {
+            p.feed_unpacked_tar(initial_bytes)?
+            true
+        }
+    }
+}
+
+priv fn detect_prefix_compression_streaming(buf: [u8]) -> Option<ArchiveCompression> fails { SnapshotError } {
+    if buf.len() >= 4u64 {
+        let magic = std.bytes.load_u32_le(buf, 0u64)
+        if magic == 0xFD2F_B528u32 || (magic & 0xFFFF_FFF0u32) == 0x184D_2A50u32 {
+            return .Some(ArchiveCompression.Zstd)
+        }
+    }
+    if buf.len() >= 3u64 && buf[0] == 'B' && buf[1] == 'Z' && buf[2] == 'h' {
+        return .Some(ArchiveCompression.Bzip2)
+    }
+    if buf.len() >= PICK_MAGIC_TAR_PROBE_BYTES {
+        if looks_like_raw_tar(buf) {
+            return .Some(ArchiveCompression.RawTar)
+        }
+        fail SnapshotError.CorruptArchive { msg: "unrecognized snapshot archive magic bytes" }
+    }
+    .None
+}
+
+/// Feeds an arbitrary chunk of compressed (or raw tar) wire bytes into the live streaming picker.
+/// Checks `is_cancelled()` on every decompression step so shutdown never stalls inside a hostile
+/// RLE/zip-bomb wire chunk. Returns `true` if the full chunk completed, `false` if cancelled.
+pub fn StreamingFullSnapshotPicker.push_compressed_interruptible(
+    mut p: StreamingFullSnapshotPicker,
+    chunk: [u8],
+    is_cancelled: () -> bool,
+) -> bool fails { SnapshotError } {
+    if p.failed {
+        fail SnapshotError.CorruptArchive { msg: "streaming full snapshot picker previously failed" }
+    }
+    if p.finished {
+        fail SnapshotError.CorruptArchive { msg: "streaming full snapshot picker already finished" }
+    }
+    if chunk.is_empty() {
+        return true
+    }
+    if is_cancelled() {
+        return false
+    }
+    p.wire_bytes_seen = p.compressed_bytes.saturating_add(chunk.len())
+    let completed = true
+    let res = try {
+        match p.compression {
+            .None => {
+                // Accumulate only enough leading bytes to identify zstd (4B), bzip2 (3B), or raw tar (1024B).
+                let need = PICK_MAGIC_TAR_PROBE_BYTES.saturating_sub(p.magic_probe.len())
+                let take = if chunk.len() < need { chunk.len() } else { need }
+                p.magic_probe.push_bytes(chunk[0u64..take])
+                if detect_prefix_compression_streaming(p.magic_probe.view_of())? is .Some(kind) {
+                    let initial = std.mem.take(mut p.magic_probe)
+                    completed = p.init_compression_and_push(kind, initial.view_of(), is_cancelled)?
+                    if completed && take < chunk.len() {
+                        let rest = chunk[take..chunk.len()]
+                        completed = match kind {
+                            .Zstd => p.push_zstd_chunk(rest, is_cancelled)?
+                            .Bzip2 => p.push_bz2_chunk(rest, is_cancelled)?
+                            .RawTar => { p.feed_unpacked_tar(rest)?; true }
+                        }
+                    }
+                }
+            }
+            .Some(.Zstd) => { completed = p.push_zstd_chunk(chunk, is_cancelled)? }
+            .Some(.Bzip2) => { completed = p.push_bz2_chunk(chunk, is_cancelled)? }
+            .Some(.RawTar) => { p.feed_unpacked_tar(chunk)? }
+        }
+        if completed {
+            p.compressed_bytes = p.compressed_bytes.saturating_add(chunk.len())
+        }
+    }
+    match res {
+        .Ok(_) => completed
+        .Err(e) => {
+            p.failed = true
+            fail e
+        }
+    }
+}
+
+/// Feeds an arbitrary chunk of compressed (or raw tar) wire bytes into the live streaming picker.
+/// Safe to call across HTTP `Range` reconnects — `compressed_bytes_fed()` advances ONLY on success.
+pub fn StreamingFullSnapshotPicker.push_compressed(
+    mut p: StreamingFullSnapshotPicker,
+    chunk: [u8],
+) fails { SnapshotError } {
+    let _ = p.push_compressed_interruptible(chunk, { => false })?
+}
+
+/// Finalizes the stream, strictly verifying:
+/// 1. Clean zstd/bzip2 frame completion (rejects any wire truncation or checksum mismatch)
+/// 2. Double-zero-block tar EOF (rejects truncated archives)
+/// 3. Bank manifest present and `manifest.slot == expected_slot`
+/// 4. Total scanned lamports >= bank capitalization
+///
+/// Marks remaining absent wanted keys as closed (`account: .None`) ONLY after every check passes!
+pub fn StreamingFullSnapshotPicker.finish(
+    mut p: StreamingFullSnapshotPicker,
+) -> StreamingPickResult fails { SnapshotError } {
+    if p.failed {
+        fail SnapshotError.CorruptArchive { msg: "streaming full snapshot picker previously failed" }
+    }
+    if p.finished {
+        fail SnapshotError.CorruptArchive { msg: "streaming full snapshot picker already finished" }
+    }
+
+    let res = try {
+        let .Some(kind) = p.compression else {
+            fail SnapshotError.CorruptArchive { msg: "empty or truncated snapshot archive stream" }
+        }
+        match kind {
+            .Zstd => {
+                let .Some(dec) = std.mem.replace(mut p.zstd_dec, .None) else {
+                    fail SnapshotError.CorruptArchive { msg: "missing zstd decoder state at finish" }
+                }
+                // Drain any pending decoded bytes in bounded slices BEFORE calling `finish_reuse`
+                // so `tail` never allocates an unbounded Vec!
+                loop {
+                    let avail = dec.take_pending(PICK_ZSTD_TAKE_STEP) catch {
+                        err => fail map_std_zstd_error(err, PICK_MAX_UNCOMPRESSED_BYTES)
+                    }
+                    if avail.is_empty() {
+                        break
+                    }
+                    p.feed_unpacked_tar(avail)?
+                }
+                let tail: Vec<u8> = Vec.with_capacity_u8(PICK_ZSTD_TAKE_STEP)
+                let _ = dec.finish_reuse(mut tail) catch {
+                    err => fail map_std_zstd_error(err, PICK_MAX_UNCOMPRESSED_BYTES)
+                }
+                if !tail.is_empty() {
+                    let pos: u64 = 0u64
+                    let tv = tail.view_of()
+                    while pos < tv.len() {
+                        let end = std.num.min(pos + PICK_ZSTD_TAKE_STEP, tv.len())
+                        p.feed_unpacked_tar(tv[pos..end])?
+                        pos = end
+                    }
+                }
+            }
+            .Bzip2 => {
+                let .Some(dec) = std.mem.replace(mut p.bz2_dec, .None) else {
+                    fail SnapshotError.CorruptArchive { msg: "missing bzip2 decoder state at finish" }
+                }
+                dec.finish() catch {
+                    err => fail map_pack_error(err)
+                }
+                p.bz2_out = []
+            }
+            .RawTar => {}
+        }
+
+        // Two empty 512-byte blocks MUST end the tar stream.
+        p.tar.finish() catch {
+            err => fail map_pack_error(err)
+        }
+        if !p.manifest_parsed || p.manifest_path_slot != .Some(p.expected_slot) {
+            fail SnapshotError.CorruptArchive {
+                msg: "snapshot archive missing verified bank manifest for slot ${p.expected_slot}"
+            }
+        }
+        if p.manifest_capitalization > 0u64 && !p.total_lamports.ge_u64(p.manifest_capitalization) {
+            fail SnapshotError.CorruptArchive {
+                msg: "accounts are missing: scanned lamports below bank capitalization ${p.manifest_capitalization}"
+            }
+        }
+    }
+    match res {
+        .Ok(_) => { p.finished = true }
+        .Err(e) => {
+            p.failed = true
+            fail e
+        }
+    }
+
+    // Emit changes ONLY for keys still in `p.wanted`. Absent keys become closed ONLY now!
+    let wanted_keys: Vec<codec.Key> = Vec.with_capacity(p.wanted.len())
+    for k in p.wanted.keys_view() {
+        wanted_keys.push(k)
+    }
+    wanted_keys.sort_unstable_by { a, b => cmp_key_asc(a, b) }
+
+    let changes: Vec<accounts.AccountChange> = Vec.with_capacity(wanted_keys.len())
+    for i in 0u64..wanted_keys.len() {
+        let k = wanted_keys[i]
+        let acct_opt: Option<codec.StoredAccount> = match p.picked.remove(k) {
+            .Some(rec) => move rec.account,
+            .None => .None,
+        }
+        changes.push(accounts.AccountChange {
+            key: k,
+            account: move acct_opt,
+        })
+    }
+
+    StreamingPickResult {
+        slot: p.expected_slot,
+        changes: move changes,
+        accounts_scanned: p.accounts_scanned,
+        appendvec_files: p.appendvec_files,
+        compressed_bytes: p.compressed_bytes,
+        uncompressed_bytes: p.uncompressed_bytes,
+        total_lamports_lo: p.total_lamports.lo,
+        total_lamports_hi: p.total_lamports.hi,
+        bank_capitalization: p.manifest_capitalization,
+    }
+}
+
+/// Convenience helper: runs `StreamingFullSnapshotPicker` over an in-memory archive buffer in
+/// bounded 64 KiB chunks.
+pub fn stream_pick_from_bytes(
+    archive_bytes: [u8],
+    expected_slot: u64,
+    wanted: [codec.Key],
+) -> StreamingPickResult fails { SnapshotError } {
+    let picker = StreamingFullSnapshotPicker.new(expected_slot, wanted)
+    let pos: u64 = 0u64
+    let total = archive_bytes.len()
+    while pos < total {
+        let end = if total - pos > 65_536u64 { pos + 65_536u64 } else { total }
+        picker.push_compressed(archive_bytes[pos..end])?
+        pos = end
+    }
+    picker.finish()?
+}

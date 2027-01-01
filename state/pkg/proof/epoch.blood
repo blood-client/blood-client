@@ -494,6 +494,27 @@ pub fn build_epoch_validators_proof_json(
     )
 }
 
+/// Same as `build_epoch_validators_proof_json`, accepting an optional `ProofSigner` so servers
+/// without a configured signing key emit `"attestationPubkey": null` instead of a derived key.
+pub fn build_epoch_validators_proof_json_opt(
+    signer_opt: Option<ProofSigner>,
+    epoch: Option<u64>,
+    known: Option<EpochValidators>,
+    proofs_stored_count: u64,
+    latest_proof_slot: Option<u64>,
+    limit: Option<u64>,
+) -> codec.JsonValue {
+    build_epoch_validators_json_inner(
+        signer_opt,
+        epoch,
+        .None,
+        known,
+        proofs_stored_count,
+        latest_proof_slot,
+        limit,
+    )
+}
+
 priv fn build_epoch_validators_json_inner(
     signer_opt: Option<ProofSigner>,
     epoch: Option<u64>,

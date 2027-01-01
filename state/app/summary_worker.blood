@@ -1,0 +1,268 @@
+/// Dedicated low-priority single-core background worker (`summary-worker`) that turns full
+/// (sealed/immutable) history volumes into compact persistent `BSUM` v1 summary volumes
+/// (`<state_dir>/history/summaries/vol_<from>.bsum`), enforces `SUMMARY_MOST_GB` retention,
+/// and provides zero-contention off-lock summary query helpers for HTTP/RPC worker pools.
+///
+/// Key invariants:
+/// - At most 1 background thread (`summary-worker`), yielding politely between small block
+///   chunks (`SUMMARY_BLOCK_CHUNK = 32`, `SUMMARY_CHUNK_YIELD_NS = 2ms`) so live RPC and
+///   ingestion latency are never impacted.
+/// - Builds summaries as soon as a volume is full (while effects & blocks are still present)
+///   and picks up any pre-existing full volumes on disk automatically at startup.
+/// - Zero long locks under `hist_lock`: all block unpacking, effects reads, live ALT lookup,
+///   zstd compression, and atomic fsync happen 100% off `hist_lock`.
+namespace state_app
+
+priv const SUMMARY_LOOK_EVERY_NS: u64 = 500_000_000 // 500 ms idle poll
+priv const SUMMARY_BLOCK_CHUNK: u64 = 32            // blocks unpacked per yield step
+priv const SUMMARY_CHUNK_YIELD_NS: u64 = 2_000_000  // 2 ms polite yield between chunks
+priv const SUMMARY_ALT_HEADER_LEN: u64 = 56
+
+priv linear struct SummaryWorkerArg {
+    stop_flag: evloop.StopFlag
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    stores_cell: evloop.PublishedCell<StoreViews>
+}
+
+priv fn release_summary_worker_arg(move arg: SummaryWorkerArg) {
+    let SummaryWorkerArg { stop_flag, hist_lock, stores_cell } = move arg
+    stop_flag.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    stores_cell.release()
+}
+
+/// Spawns the dedicated 1-core low-priority `summary-worker` background OS thread.
+pub fn start_summary_worker(
+    stop_flag: evloop.StopFlag,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let arg = SummaryWorkerArg {
+        stop_flag: stop_flag.share(),
+        hist_lock: hist_lock.share(),
+        stores_cell: stores_cell.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("summary-worker"), stack_bytes: .None },
+        summary_worker_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_summary_worker_arg(move ret)
+            .None
+        },
+    }
+}
+
+priv fn parse_live_alt_addresses(acc: codec.StoredAccount) -> Option<Vec<codec.Key>> {
+    if acc.lamports == 0u64 || acc.owner != codec.ALT_PROGRAM_ID || acc.data.len() < SUMMARY_ALT_HEADER_LEN {
+        return .None
+    }
+    let body_len = acc.data.len() - SUMMARY_ALT_HEADER_LEN
+    let count = body_len / 32u64
+    let out: Vec<codec.Key> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let off = SUMMARY_ALT_HEADER_LEN + i * 32u64
+        match try codec.Key.from_slice(acc.data.view_of(), off) {
+            .Ok(k) => out.push(k),
+            .Err(_) => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+priv fn resolve_missing_live_alts_from_stores(
+    needed: [codec.Key],
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    mut live_alts: std.Map<codec.Key, Vec<codec.Key>>,
+    mut checked_alts: std.Map<codec.Key, bool>,
+) needs { std.sys.Fs } {
+    let to_fetch: Vec<codec.Key> = []
+    for i in 0u64..needed.len() {
+        let k = needed[i]
+        if !checked_alts.contains(k) {
+            checked_alts.insert(k, true)
+            to_fetch.push(k)
+        }
+    }
+    if to_fetch.is_empty() {
+        return
+    }
+    let sv_ref = stores_cell.load()
+    sv_ref.with { sv =>
+        for i in 0u64..to_fetch.len() {
+            let k = to_fetch[i]
+            if (try sv.acct_view.get(k)) is .Ok(.Some(acc)) {
+                if parse_live_alt_addresses(acc) is .Some(addrs) {
+                    live_alts.insert(k, move addrs)
+                }
+            }
+        }
+    }
+    std.sync.Shared.release(move sv_ref)
+}
+
+/// Runs ONE background summary pass: finds the oldest full volume without a summary, builds
+/// its `BSUM` v1 file completely off `hist_lock` in polite yielding chunks, atomically fsyncs
+/// & installs it, and enforces `SUMMARY_MOST_GB`. Returns `true` if a summary volume was built.
+pub fn run_summary_worker_once(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let vol_opt: Option<u64> = hist_lock.with_mutex { hist => hist.next_volume_ready_for_bg_summary() }
+    let .Some(vol_from) = vol_opt else {
+        // Even when idle, enforce SUMMARY_MOST_GB if config was lowered across restarts.
+        let _ = hist_lock.with_mutex { mut hist =>
+            let _ = try hist.evict_oldest_summary_if_needed()
+        }
+        return false
+    }
+
+    let job_opt: Option<history.VolumeSummaryJob> = hist_lock.with_mutex { hist =>
+        hist.prepare_volume_summary_job(vol_from)
+    }
+    let .Some(job) = move job_opt else {
+        return false
+    }
+
+    let began = std.sys.Clock.now()
+    let summary_rows: Vec<history.TxSummaryRow> = []
+    let live_alts: std.Map<codec.Key, Vec<codec.Key>> = std.Map.new<codec.Key, Vec<codec.Key>>()
+    let checked_alts: std.Map<codec.Key, bool> = std.Map.new<codec.Key, bool>()
+
+    let cursor: u64 = 0u64
+    let aborted = false
+    let build_err: Option<history.HistoryError> = .None
+    while cursor < job.rows.len() {
+        if stop_flag.is_stopped() {
+            aborted = true
+            break
+        }
+        match try history.unpack_summary_job_range_offlock(job, cursor, SUMMARY_BLOCK_CHUNK) {
+            .Ok(blocks) => {
+                let chunk_alts: Vec<codec.Key> = []
+                for bi in 0u64..blocks.len() {
+                    let na = blocks[bi].needed_alts.view_of()
+                    for ai in 0u64..na.len() {
+                        chunk_alts.push(na[ai])
+                    }
+                }
+                if !chunk_alts.is_empty() {
+                    resolve_missing_live_alts_from_stores(
+                        chunk_alts.view_of(),
+                        stores_cell,
+                        mut live_alts,
+                        mut checked_alts,
+                    )
+                }
+                history.summarize_unpacked_blocks_into(job, blocks.view_of(), live_alts, mut summary_rows)
+            },
+            .Err(e) => {
+                build_err = .Some(move e)
+                break
+            },
+        }
+        cursor = cursor.saturating_add(SUMMARY_BLOCK_CHUNK)
+        if cursor < job.rows.len() {
+            sleep_ns_interruptible(SUMMARY_CHUNK_YIELD_NS, stop_flag)
+        }
+    }
+
+    if aborted || stop_flag.is_stopped() {
+        return false
+    }
+    if build_err is .Some(e) {
+        std.sys.Stdio.eprintln("summary-worker: failed summarizing vol_${vol_from}: ${e}")
+        return false
+    }
+
+    let meta_res = try history.write_summary_volume_atomic(job.hist_dir, job.vol_from, move summary_rows, true)
+    let meta = match move meta_res {
+        .Ok(m) => move m,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("summary-worker: failed writing vol_${vol_from}.bsum: ${e}")
+            return false
+        },
+    }
+
+    let rows_n = meta.row_count
+    let file_sz = meta.file_len
+    let bpt: u64 = if rows_n > 0u64 { file_sz / rows_n } else { 0u64 }
+
+    let dropped_sums: u64 = hist_lock.with_mutex { mut hist =>
+        hist.install_summary_volume(move meta)
+        match try hist.evict_oldest_summary_if_needed() {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+    }
+    let took_ms = millis_since(began)
+    std.sys.Stdio.eprintln(
+        "summary-worker: built vol_${vol_from}.bsum rows=${rows_n} bytes=${file_sz} bytes_per_tx=${bpt} took_ms=${took_ms} evicted_old_summaries=${dropped_sums}",
+    )
+    true
+}
+
+priv fn summary_worker_entry(move arg: SummaryWorkerArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let SummaryWorkerArg { stop_flag, hist_lock, stores_cell } = move arg
+    defer stop_flag.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer stores_cell.release()
+
+    let built: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        if run_summary_worker_once(hist_lock, stores_cell, stop_flag) {
+            built += 1u64
+            // Yield politely before checking for another backlog volume.
+            sleep_ns_interruptible(SUMMARY_CHUNK_YIELD_NS, stop_flag)
+        } else {
+            sleep_ns_interruptible(SUMMARY_LOOK_EVERY_NS, stop_flag)
+        }
+    }
+    built
+}
+
+// ============================================================================
+// Off-Lock Summary Query Helpers for Worker Pools (Zero Disk I/O under `hist_lock`)
+// ============================================================================
+
+/// Looks up one transaction summary row **100% OFF `hist_lock`**: snapshots the lightweight
+/// summary volume directory under a microsecond lock, then performs 0-2 disk reads off-lock.
+pub fn find_tx_summary_via_lock_offlock(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    sig: codec.Signature,
+) -> Option<history.TxSummaryRow> needs { std.sys.Fs } fails { history.HistoryError } {
+    let vols = hist_lock.with_mutex { h => h.snapshot_summary_volumes() }
+    if vols.is_empty() {
+        return .None
+    }
+    history.find_tx_summary_offlock(vols.view_of(), sig)?
+}
+
+/// Scans summary volumes newest-first for `addr` **100% OFF `hist_lock`**.
+pub fn signatures_for_address_summaries_via_lock_offlock(
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    addr: codec.Key,
+    max_slot_exclusive: Option<u64>,
+    before_pos: Option<(u64, u32)>,
+    until_pos: Option<(u64, u32)>,
+    limit: u64,
+) -> Vec<history.SummaryAddrEntry> needs { std.sys.Fs } fails { history.HistoryError } {
+    if limit == 0u64 {
+        return []
+    }
+    let vols = hist_lock.with_mutex { h => h.snapshot_summary_volumes() }
+    if vols.is_empty() {
+        return []
+    }
+    history.signatures_for_address_summaries_offlock(
+        vols.view_of(),
+        addr,
+        max_slot_exclusive,
+        before_pos,
+        until_pos,
+        limit,
+    )?
+}

@@ -982,12 +982,15 @@ priv fn np_build_chain_ctx(
     let now_secs: Option<i64> = if now_ms > 0u64 { .Some((now_ms / 1_000u64).to_i64()) } else { .None }
     chain_lock.with_mutex { cm =>
         let ps = cm.proof_signer
-        let id_b58 = ps.pubkey_base58()
+        let id_opt: Option<str> = match ps {
+            .Some(s) => .Some(s.pubkey_base58()),
+            .None => .None,
+        }
         if need_full {
             rpc_chain.ChainContext {
                 votor_finalized_slot,
                 now_unix_secs: now_secs,
-                identity_pubkey: .Some(move id_b58),
+                identity_pubkey: move id_opt,
                 proof_signer: ps,
                 proof_store: .None,
                 fee_oracle: rpc_chain.FeeOracle.new(),
@@ -998,7 +1001,7 @@ priv fn np_build_chain_ctx(
             rpc_chain.ChainContext {
                 votor_finalized_slot,
                 now_unix_secs: now_secs,
-                identity_pubkey: .Some(move id_b58),
+                identity_pubkey: move id_opt,
                 proof_signer: ps,
                 proof_store: .None,
                 fee_oracle: rpc_chain.FeeOracle.new(),
@@ -1206,7 +1209,7 @@ priv fn np_handle_v1_proof_epoch(
         },
     }
 
-    let payload = proof.build_epoch_validators_proof_json(
+    let payload = proof.build_epoch_validators_proof_json_opt(
         signer,
         .Some(target_epoch),
         known,
@@ -1257,13 +1260,17 @@ priv fn np_handle_v1_alpenglow_get(
     let (head_slot, es) = mv_ref.with { mv => (mv.head_slot, mv.bank_state.epoch_schedule) }
     std.sync.Shared.release(move mv_ref)
 
-    let (eff_head, current_epoch, signer_b58, known_cm, active_bls) = chain_lock.with_mutex { cm =>
+    let (eff_head, current_epoch, signer_b58_opt, known_cm, active_bls) = chain_lock.with_mutex { cm =>
         let h = std.num.max(head_slot, np_cm_head_slot(cm))
         let ep = bank.epoch_of_slot(cm.bank_state.epoch_schedule, h)
+        let att_opt: Option<str> = match cm.proof_signer {
+            .Some(ps) => .Some(ps.pubkey_base58()),
+            .None => .None,
+        }
         (
             h,
             ep,
-            cm.proof_signer.pubkey_base58(),
+            move att_opt,
             np_cm_build_epoch_validators(cm, ep),
             clone_epoch_bls_opt(cm.active_bls),
         )
@@ -1338,7 +1345,7 @@ priv fn np_handle_v1_alpenglow_get(
         ("blsStakeLamports", move bls_stake),
         ("blsStakeCoverageBps", move bls_cov_bps),
         ("ordering", .Str("SIMD-0357 (stake DESC, bls_pubkey ASC)")),
-        ("attestationPubkey", .Str(move signer_b58)),
+        ("attestationPubkey", match signer_b58_opt { .Some(pk) => .Str(pk), .None => .Null }),
         ("bblsPush", votor_push_told(node_news_now(chain_lock))),
         ("nodeReachable", .Bool(node_reachable)),
         ("nodeStatus", move node_status_val),

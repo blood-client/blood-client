@@ -1,0 +1,882 @@
+/// TDD tests for persistent compact transaction summary rows (`BSUM` v1),
+/// classification of all 9 kinds, Rule 3 (unknown stays unknown), exact error preservation,
+/// signature & address pagination (including hot-address chunks), volume eviction guards,
+/// `SUMMARY_MOST_GB` retention cap, and crash/truncation/CRC resilience.
+namespace history
+
+priv fn sum_make_key(tag: u8, salt: u64) -> codec.Key {
+    let bs: [u8; 32] = [tag; 32]
+    bs[0] = (salt & 0xffu64).to_u8()
+    bs[1] = ((salt >> 8u64) & 0xffu64).to_u8()
+    bs[2] = ((salt >> 16u64) & 0xffu64).to_u8()
+    bs[3] = ((salt >> 24u64) & 0xffu64).to_u8()
+    codec.Key { bytes: bs }
+}
+
+priv fn sum_make_sig(slot: u64, rank: u32, salt: u8) -> codec.Signature {
+    let bs: [u8; 64] = [salt; 64]
+    let v: u64 = slot.wrapping_mul(1_000_003u64).wrapping_add(rank.to_u64()).wrapping_add(7u64)
+    let mixed: u64 = std.hash.mix64(v ^ (salt.to_u64() << 56u64))
+    for i in 0u64..8u64 {
+        bs[i] = ((mixed >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    bs[56] = (slot & 0xffu64).to_u8()
+    bs[57] = ((slot >> 8u64) & 0xffu64).to_u8()
+    bs[60] = (rank & 0xffu32).to_u8()
+    bs[61] = ((rank >> 8u32) & 0xffu32).to_u8()
+    bs[62] = salt
+    codec.Signature { bytes: bs }
+}
+
+priv fn sum_build_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    other: codec.Key,
+    program: codec.Key,
+    blockhash: codec.Key,
+    ix_data: [u8],
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_bytes(sig.bytes[0..64])
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, 3u64)
+    out.push_bytes(payer.bytes[0..32])
+    out.push_bytes(other.bytes[0..32])
+    out.push_bytes(program.bytes[0..32])
+    out.push_bytes(blockhash.bytes[0..32])
+    codec.write_short_vec_len(mut out, 1u64)
+    out.push_byte(2u8)
+    codec.write_short_vec_len(mut out, 2u64)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    codec.write_short_vec_len(mut out, ix_data.len())
+    if !ix_data.is_empty() {
+        out.push_bytes(ix_data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sum_token_bal_json(acct_idx: u64, mint: codec.Key, owner: codec.Key, amount: u64) -> str {
+    let m = codec.key_to_base58(mint)
+    let o = codec.key_to_base58(owner)
+    let a = codec.format_u64(amount)
+    "{\"accountIndex\":${acct_idx},\"mint\":\"${m}\",\"owner\":\"${o}\",\"uiTokenAmount\":{\"amount\":\"${a}\",\"decimals\":6,\"uiAmount\":null,\"uiAmountString\":\"${a}\"}}"
+}
+
+priv fn sum_confirm_tx(mut h: HistoryStore, slot: u64, bh: codec.Key, sig: codec.Signature, err_json: Option<str>) {
+    let pfx: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pfx[i] = sig.bytes[i] }
+    h.record_peer_result("peer-a", slot, bh, pfx, clone_opt_str(err_json))
+    h.record_peer_result("peer-b", slot, bh, pfx, err_json)
+}
+
+test "summary: classify all 9 kinds, Rule 3 unknown stays unknown, exact error preservation" {
+    let bh = sum_make_key(0xaa, 1u64)
+    let payer = sum_make_key(0x10, 1u64)
+    let alice = sum_make_key(0x20, 2u64)
+    let bob = sum_make_key(0x30, 3u64)
+    let mint_a = sum_make_key(0x40, 4u64)
+    let mint_b = sum_make_key(0x50, 5u64)
+
+    // 1. SOL transfer
+    let sys_transfer_data: [u8; 12] = [2u8, 0u8, 0u8, 0u8, 0x40u8, 0x42u8, 0x0fu8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sig1 = sum_make_sig(100u64, 0u32, 1u8)
+    let raw1 = sum_build_tx(sig1, payer, alice, codec.SYSTEM_PROGRAM_ID, bh, sys_transfer_data[0..12])
+    let eff1 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 500_000u64, 1u64],
+        post_balances: [8_995_000u64, 1_500_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r1 = summarize_tx(100u64, 0u32, .Some(1_700_000_000i64), sig1, raw1.view_of(), .None, TxResultState.Ok, .Some(eff1))
+    assert r1.kind == SummaryKind.SolTransfer
+    assert r1.kind.as_str() == "sol_transfer"
+    assert r1.payer == .Some(payer)
+    assert r1.other == .Some(alice)
+    assert r1.lamports == .Some(1_000_000u64)
+    assert r1.mint == .None
+    assert r1.amount == .None
+    assert r1.fee == .Some(5_000u64)
+    assert r1.result_known
+    assert r1.balances_known
+    assert r1.err_json == .None
+
+    // 2. Coin sent (token_transfer)
+    let tok_tx_data: [u8; 9] = [3u8, 0xe8u8, 0x03u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sig2 = sum_make_sig(100u64, 1u32, 2u8)
+    let raw2 = sum_build_tx(sig2, payer, bob, codec.SPL_TOKEN_PROGRAM_ID, bh, tok_tx_data[0..9])
+    let pre_tb2 = "[${sum_token_bal_json(0u64, mint_a, payer, 5_000u64)},${sum_token_bal_json(1u64, mint_a, bob, 100u64)}]"
+    let post_tb2 = "[${sum_token_bal_json(0u64, mint_a, payer, 4_000u64)},${sum_token_bal_json(1u64, mint_a, bob, 1_100u64)}]"
+    let eff2 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 2_039_280u64, 1u64],
+        post_balances: [9_995_000u64, 2_039_280u64, 1u64],
+        pre_token_balances_json: pre_tb2,
+        post_token_balances_json: post_tb2,
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r2 = summarize_tx(100u64, 1u32, .Some(1_700_000_000i64), sig2, raw2.view_of(), .None, TxResultState.Ok, .Some(eff2))
+    assert r2.kind == SummaryKind.TokenTransfer
+    assert r2.other == .Some(bob)
+    assert r2.mint == .Some(mint_a)
+    assert r2.amount == .Some(1_000u64)
+
+    // 3. Swap (payer gives mint_a, receives mint_b)
+    let sig3 = sum_make_sig(100u64, 2u32, 3u8)
+    let raw3 = sum_build_tx(sig3, payer, alice, sum_make_key(0x77, 99u64), bh, [1u8, 2u8])
+    let pre_tb3 = "[${sum_token_bal_json(0u64, mint_a, payer, 2_000u64)},${sum_token_bal_json(1u64, mint_b, payer, 100u64)},${sum_token_bal_json(2u64, mint_a, alice, 5_000u64)},${sum_token_bal_json(3u64, mint_b, alice, 9_000u64)}]"
+    let post_tb3 = "[${sum_token_bal_json(0u64, mint_a, payer, 1_500u64)},${sum_token_bal_json(1u64, mint_b, payer, 3_600u64)},${sum_token_bal_json(2u64, mint_a, alice, 5_500u64)},${sum_token_bal_json(3u64, mint_b, alice, 5_500u64)}]"
+    let eff3 = TxEffect {
+        fee: 10_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 1_000_000u64, 1u64],
+        post_balances: [9_990_000u64, 1_000_000u64, 1u64],
+        pre_token_balances_json: pre_tb3,
+        post_token_balances_json: post_tb3,
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r3 = summarize_tx(100u64, 2u32, .Some(1_700_000_000i64), sig3, raw3.view_of(), .None, TxResultState.Ok, .Some(eff3))
+    assert r3.kind == SummaryKind.Swap
+    assert r3.mint == .Some(mint_b)
+    assert r3.amount == .Some(3_500u64)
+    assert r3.other == .Some(alice)
+
+    // 4. Token mint
+    let mint_data: [u8; 9] = [7u8, 0x10u8, 0x27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sig4 = sum_make_sig(100u64, 3u32, 4u8)
+    let raw4 = sum_build_tx(sig4, payer, bob, codec.SPL_TOKEN_PROGRAM_ID, bh, mint_data[0..9])
+    let pre_tb4 = "[${sum_token_bal_json(1u64, mint_a, bob, 0u64)}]"
+    let post_tb4 = "[${sum_token_bal_json(1u64, mint_a, bob, 10_000u64)}]"
+    let eff4 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 2_000_000u64, 1u64],
+        post_balances: [9_995_000u64, 2_000_000u64, 1u64],
+        pre_token_balances_json: pre_tb4,
+        post_token_balances_json: post_tb4,
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r4 = summarize_tx(100u64, 3u32, .Some(1_700_000_000i64), sig4, raw4.view_of(), .None, TxResultState.Ok, .Some(eff4))
+    assert r4.kind == SummaryKind.TokenMint
+    assert r4.mint == .Some(mint_a)
+    assert r4.amount == .Some(10_000u64)
+    assert r4.other == .Some(bob)
+
+    // 5. Token burn
+    let burn_data: [u8; 9] = [8u8, 0xf4u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sig5 = sum_make_sig(100u64, 4u32, 5u8)
+    let raw5 = sum_build_tx(sig5, payer, bob, codec.SPL_TOKEN_PROGRAM_ID, bh, burn_data[0..9])
+    let pre_tb5 = "[${sum_token_bal_json(1u64, mint_a, payer, 900u64)}]"
+    let post_tb5 = "[${sum_token_bal_json(1u64, mint_a, payer, 400u64)}]"
+    let eff5 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 2_000_000u64, 1u64],
+        post_balances: [9_995_000u64, 2_000_000u64, 1u64],
+        pre_token_balances_json: pre_tb5,
+        post_token_balances_json: post_tb5,
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r5 = summarize_tx(100u64, 4u32, .Some(1_700_000_000i64), sig5, raw5.view_of(), .None, TxResultState.Ok, .Some(eff5))
+    assert r5.kind == SummaryKind.TokenBurn
+    assert r5.mint == .Some(mint_a)
+    assert r5.amount == .Some(500u64)
+
+    // 6. Account open
+    let open_data: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let sig6 = sum_make_sig(100u64, 5u32, 6u8)
+    let raw6 = sum_build_tx(sig6, payer, alice, codec.SYSTEM_PROGRAM_ID, bh, open_data[0..4])
+    let eff6 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 0u64, 1u64],
+        post_balances: [7_955_720u64, 2_039_280u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r6 = summarize_tx(100u64, 5u32, .Some(1_700_000_000i64), sig6, raw6.view_of(), .None, TxResultState.Ok, .Some(eff6))
+    assert r6.kind == SummaryKind.AccountOpen
+    assert r6.other == .Some(alice)
+    assert r6.lamports == .Some(2_039_280u64)
+
+    // 7. Account close
+    let close_data: [u8; 1] = [9u8]
+    let sig7 = sum_make_sig(100u64, 6u32, 7u8)
+    let raw7 = sum_build_tx(sig7, payer, alice, codec.SPL_TOKEN_PROGRAM_ID, bh, close_data[0..1])
+    let eff7 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 2_039_280u64, 1u64],
+        post_balances: [12_034_280u64, 0u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r7 = summarize_tx(100u64, 6u32, .Some(1_700_000_000i64), sig7, raw7.view_of(), .None, TxResultState.Ok, .Some(eff7))
+    assert r7.kind == SummaryKind.AccountClose
+    assert r7.other == .Some(alice)
+    assert r7.lamports == .Some(2_039_280u64)
+
+    // 8. Stake
+    let stake_data: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    let sig8 = sum_make_sig(100u64, 7u32, 8u8)
+    let raw8 = sum_build_tx(sig8, payer, alice, codec.STAKE_PROGRAM_ID, bh, stake_data[0..4])
+    let eff8 = TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [10_000_000u64, 5_000_000u64, 1u64],
+        post_balances: [9_995_000u64, 5_000_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    }
+    let r8 = summarize_tx(100u64, 7u32, .Some(1_700_000_000i64), sig8, raw8.view_of(), .None, TxResultState.Ok, .Some(eff8))
+    assert r8.kind == SummaryKind.Stake
+
+    // 9. Rule 3: Missing balance effects -> unknown (NEVER 0, NEVER guessed!)
+    let sig9 = sum_make_sig(100u64, 8u32, 9u8)
+    let raw9 = sum_build_tx(sig9, payer, alice, codec.SYSTEM_PROGRAM_ID, bh, sys_transfer_data[0..12])
+    let r9 = summarize_tx(100u64, 8u32, .None, sig9, raw9.view_of(), .None, TxResultState.Ok, .None)
+    assert !r9.balances_known
+    assert r9.result_known
+    assert r9.other == .None
+    assert r9.lamports == .None
+    assert r9.mint == .None
+    assert r9.amount == .None
+    assert r9.block_time == .None
+    assert r9.fee == .Some(5_000u64)
+
+    // 10. Rule 3: Unknown result -> result_known == false, fee == None, err_json == None
+    let r10 = summarize_tx(100u64, 9u32, .Some(1_700_000_000i64), sig9, raw9.view_of(), .None, TxResultState.Unknown, .None)
+    assert !r10.result_known
+    assert !r10.balances_known
+    assert r10.fee == .None
+    assert r10.err_json == .None
+
+    // 11. Exact error preservation & unpaid tx fee == 0
+    let custom_err = "{\"InstructionError\":[0,{\"Custom\":1627389953}]}"
+    let r11 = summarize_tx(100u64, 10u32, .Some(1_700_000_000i64), sig1, raw1.view_of(), .None, TxResultState.Err { err_json: custom_err.clone() }, .None)
+    assert r11.result_known
+    assert r11.err_json == .Some(custom_err)
+    assert r11.fee == .Some(5_000u64)
+
+    let r12 = summarize_tx(100u64, 11u32, .Some(1_700_000_000i64), sig1, raw1.view_of(), .None, TxResultState.Err { err_json: "\"InsufficientFundsForFee\"" }, .None)
+    assert r12.result_known
+    assert r12.err_json == .Some("\"InsufficientFundsForFee\"")
+    assert r12.fee == .Some(0u64)
+}
+
+test "summary: BSUM round-trip, hot-address chunk pagination, eviction guard, and SUMMARY_MOST_GB cap" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("hist-sum-rt-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+
+    // Use small 10-slot volumes to test multiple full volumes + drop guards + SUMMARY_MOST_GB.
+    let h = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(store) => move store,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    h.set_require_summary_before_drop(true)
+
+    let payer = sum_make_key(0x01, 10u64)
+    let hot_other = sum_make_key(0x02, 20u64)
+    let sys_transfer_data: [u8; 12] = [2u8, 0u8, 0u8, 0u8, 0xe8u8, 0x03u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Ingest 3 volumes: vol_10 (slots 10..12, 600 txs for hot_other to exercise >512 hot chunks!),
+    // vol_20 (slot 20), vol_30 (slot 30 active).
+    let sigs_v10: Vec<codec.Signature> = []
+    for bi in 0u64..3u64 {
+        let slot = 10u64 + bi
+        let bh = sum_make_key(0x90, slot)
+        let pbh = if bi == 0u64 { sum_make_key(0x90, 9u64) } else { sum_make_key(0x90, slot - 1u64) }
+        let txs: Vec<StoredTxRecord> = []
+        let ranks: Vec<u32> = []
+        for ti in 0u32..200u32 {
+            let sig = sum_make_sig(slot, ti, 0x31u8)
+            sigs_v10.push(sig)
+            ranks.push(ti)
+            let raw = sum_build_tx(sig, payer, hot_other, codec.SYSTEM_PROGRAM_ID, bh, sys_transfer_data[0..12])
+            txs.push(StoredTxRecord { rank: ti, signature: sig, raw_tx: move raw, has_memo: false })
+        }
+        let blk = StoredBlockRecord {
+            slot,
+            parent_slot: slot - 1u64,
+            blockhash: bh,
+            parent_blockhash: pbh,
+            block_time: .Some(1_700_000_000i64 + bi.cast_signed()),
+            block_height: slot,
+            total_tx_count: 200u32,
+            generation: 1u32,
+            txs: move txs,
+        }
+        match try h.put_block(blk, [(payer, ranks.clone()), (hot_other, move ranks)]) {
+            .Ok(_) => {},
+            .Err(_) => { assert false; return },
+        }
+        for ti in 0u32..200u32 {
+            let s = sigs_v10[bi * 200u64 + ti.to_u64()]
+            let err_opt: Option<str> = if ti % 50u32 == 7u32 { .Some("{\"InstructionError\":[0,{\"Custom\":42}]}") } else { .None }
+            sum_confirm_tx(mut h, slot, bh, s, clone_opt_str(err_opt))
+            let eff = TxEffect {
+                fee: 5_000u64 + ti.to_u64(),
+                err_json: move err_opt,
+                pre_balances: [10_000_000u64, 1_000u64, 1u64],
+                post_balances: if ti % 50u32 == 7u32 {
+                    [10_000_000u64 - (5_000u64 + ti.to_u64()), 1_000u64, 1u64]
+                } else {
+                    [9_990_000u64 - ti.to_u64(), 6_000u64, 1u64]
+                },
+                pre_token_balances_json: "[]",
+                post_token_balances_json: "[]",
+                log_messages: .None,
+                inner_instructions_json: .None,
+                compute_units: .None,
+                return_data_json: .None,
+                verified: true,
+            }
+            match try h.put_effects(slot, ti, eff) {
+                .Ok(_) => {},
+                .Err(_) => { assert false; return },
+            }
+        }
+    }
+
+    // Volume 20 & Volume 30
+    let sig_v20 = sum_make_sig(20u64, 0u32, 0x32u8)
+    let bh20 = sum_make_key(0x90, 20u64)
+    let blk20 = StoredBlockRecord {
+        slot: 20u64,
+        parent_slot: 12u64,
+        blockhash: bh20,
+        parent_blockhash: sum_make_key(0x90, 12u64),
+        block_time: .Some(1_700_000_020i64),
+        block_height: 20u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig_v20, raw_tx: sum_build_tx(sig_v20, payer, hot_other, codec.SYSTEM_PROGRAM_ID, bh20, sys_transfer_data[0..12]), has_memo: false }],
+    }
+    match try h.put_block(blk20, [(payer, [0u32]), (hot_other, [0u32])]) { .Ok(_) => {}, .Err(_) => { assert false; return } }
+    sum_confirm_tx(mut h, 20u64, bh20, sig_v20, .None)
+
+    let sig_v30 = sum_make_sig(30u64, 0u32, 0x33u8)
+    let bh30 = sum_make_key(0x90, 30u64)
+    let blk30 = StoredBlockRecord {
+        slot: 30u64,
+        parent_slot: 20u64,
+        blockhash: bh30,
+        parent_blockhash: bh20,
+        block_time: .Some(1_700_000_030i64),
+        block_height: 30u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig_v30, raw_tx: sum_build_tx(sig_v30, payer, hot_other, codec.SYSTEM_PROGRAM_ID, bh30, sys_transfer_data[0..12]), has_memo: false }],
+    }
+    match try h.put_block(blk30, [(payer, [0u32]), (hot_other, [0u32])]) { .Ok(_) => {}, .Err(_) => { assert false; return } }
+    sum_confirm_tx(mut h, 30u64, bh30, sig_v30, .None)
+
+    // With `require_summary_before_drop = true`, dropping vol_10 MUST be refused until its summary is built!
+    assert !h.has_summary_for_volume(10u64)
+    assert h.next_volume_needing_summary() == .Some(10u64)
+    match try h.drop_oldest_volume() {
+        .Ok(opt) => assert opt == .None,
+        .Err(_) => { assert false; return },
+    }
+
+    // Build summaries for vol_10 and vol_20, then drop both full volumes!
+    match try h.build_summary_for_volume(10u64) { .Ok(built) => assert built, .Err(_) => { assert false; return } }
+    match try h.build_summary_for_volume(20u64) { .Ok(built) => assert built, .Err(_) => { assert false; return } }
+    assert h.has_summary_for_volume(10u64)
+    assert h.has_summary_for_volume(20u64)
+    assert h.summary_volume_count() == 2u64
+
+    match try h.drop_oldest_volume() { .Ok(opt) => assert opt == .Some(20u64), .Err(_) => { assert false; return } }
+    match try h.drop_oldest_volume() { .Ok(opt) => assert opt == .Some(30u64), .Err(_) => { assert false; return } }
+
+    // Full blocks 10..20 are gone, but ALL 601 summary rows survive across reopen!
+    let h2 = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(store) => move store,
+        .Err(_) => { assert false; return },
+    }
+    assert h2.summary_volume_count() == 2u64
+    assert (try h2.get_tx_by_sig(sigs_v10[0], true)) is .Ok(.None)
+
+    // Verify exact lookup of every row in vol_10 and vol_20 (including failed and unknown-balance rows!)
+    for idx in 0u64..sigs_v10.len() {
+        let got = match try h2.get_tx_summary(sigs_v10[idx]) {
+            .Ok(.Some(r)) => move r,
+            _ => { assert false; return },
+        }
+        let expected_slot = 10u64 + (idx / 200u64)
+        let expected_rank = (idx % 200u64).to_u32()
+        assert got.slot == expected_slot
+        assert got.place == expected_rank
+        assert got.payer == .Some(payer)
+        assert got.fee == .Some(5_000u64 + expected_rank.to_u64())
+        if expected_rank % 50u32 == 7u32 {
+            assert got.err_json == .Some("{\"InstructionError\":[0,{\"Custom\":42}]}")
+        } else {
+            assert got.err_json == .None
+            assert got.other == .Some(hot_other)
+            assert got.lamports == .Some(5_000u64)
+            assert got.kind == SummaryKind.SolTransfer
+        }
+    }
+    // vol_20 had NO effects -> Rule 3: balances_known == false, other/lamports/mint/amount == None!
+    let got20 = match try h2.get_tx_summary(sig_v20) {
+        .Ok(.Some(r)) => move r,
+        _ => { assert false; return },
+    }
+    assert got20.slot == 20u64
+    assert !got20.balances_known
+    assert got20.other == .None
+    assert got20.lamports == .None
+    assert got20.mint == .None
+    assert got20.amount == .None
+
+    // Verify newest-first paginated address lookup across the 600-row hot address + before/until!
+    let page1 = match try h2.signatures_for_address_from_summaries(hot_other, .None, .None, .None, 100u64) {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return },
+    }
+    assert page1.len() == 100u64
+    // First item must be the newest non-failed row in vol_10 (slot 12, rank 199) since vol_20 had other=None!
+    assert page1[0].slot == 12u64
+    assert page1[0].place == 199u32
+
+    // Paginate with `before` and `until`
+    let before_pos: Option<(u64, u32)> = .Some((page1[99].slot, page1[99].place))
+    let until_pos: Option<(u64, u32)> = .Some((12u64, 50u32))
+    let page2 = match try h2.signatures_for_address_from_summaries(hot_other, .None, before_pos, until_pos, 200u64) {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return },
+    }
+    assert !page2.is_empty()
+    assert page2[0].slot <= page1[99].slot
+    assert page2[page2.len() - 1u64].slot >= 12u64
+    assert page2[page2.len() - 1u64].place > 50u32
+
+    // Enforce SUMMARY_MOST_GB cap via `set_summary_most_bytes(1)` -> drops oldest summary first!
+    let total_before = h2.summary_total_bytes()
+    assert total_before > 0u64
+    h2.set_summary_most_bytes(total_before / 2u64)
+    let dropped_cnt = match try h2.evict_oldest_summary_if_needed() {
+        .Ok(n) => n,
+        .Err(_) => { assert false; return },
+    }
+    assert dropped_cnt >= 1u64
+    assert h2.summary_volume_count() == 1u64
+    assert !h2.has_summary_for_volume(10u64)
+    assert h2.has_summary_for_volume(20u64)
+    }
+}
+
+test "summary: crash resilience (orphan tmp, truncation, CRC bitflip in footer and data pages)" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("hist-sum-crash-")?
+    defer tmp.close_quiet()
+    let dir = tmp.path()
+
+    let h = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(store) => move store,
+        .Err(_) => { assert false; return },
+    }
+    let payer = sum_make_key(0x05, 1u64)
+    let other = sum_make_key(0x06, 2u64)
+    let bh10 = sum_make_key(0x95, 10u64)
+    let sig10 = sum_make_sig(10u64, 0u32, 0x55u8)
+    let sys_data: [u8; 12] = [2u8, 0u8, 0u8, 0u8, 0x64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let blk10 = StoredBlockRecord {
+        slot: 10u64,
+        parent_slot: 9u64,
+        blockhash: bh10,
+        parent_blockhash: sum_make_key(0x95, 9u64),
+        block_time: .Some(1_700_000_010i64),
+        block_height: 10u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig10, raw_tx: sum_build_tx(sig10, payer, other, codec.SYSTEM_PROGRAM_ID, bh10, sys_data[0..12]), has_memo: false }],
+    }
+    match try h.put_block(blk10, [(payer, [0u32]), (other, [0u32])]) { .Ok(_) => {}, .Err(_) => { assert false; return } }
+    sum_confirm_tx(mut h, 10u64, bh10, sig10, .None)
+
+    // Open vol_20 so vol_10 is full
+    let bh20 = sum_make_key(0x95, 20u64)
+    let sig20 = sum_make_sig(20u64, 0u32, 0x56u8)
+    let blk20 = StoredBlockRecord {
+        slot: 20u64,
+        parent_slot: 10u64,
+        blockhash: bh20,
+        parent_blockhash: bh10,
+        block_time: .Some(1_700_000_020i64),
+        block_height: 20u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig20, raw_tx: sum_build_tx(sig20, payer, other, codec.SYSTEM_PROGRAM_ID, bh20, sys_data[0..12]), has_memo: false }],
+    }
+    match try h.put_block(blk20, [(payer, [0u32]), (other, [0u32])]) { .Ok(_) => {}, .Err(_) => { assert false; return } }
+
+    // 1. Build valid summary for vol_10
+    match try h.build_summary_for_volume(10u64) { .Ok(ok) => assert ok, .Err(_) => { assert false; return } }
+    let sum_dir = std.path.join(dir, "summaries")
+    let sum_path = std.path.join(sum_dir, "vol_10.bsum")
+    let orig_bytes = match try std.sys.Fs.read_regular_bounded_nofollow(sum_path, 67_108_864u64) {
+        .Ok(b) => std.bytes.Bytes.into_vec(move b),
+        .Err(_) => { assert false; return },
+    }
+    assert !orig_bytes.is_empty()
+
+    // 2. Simulate crash leaving an orphan half-written .tmp file -> cleaned up on open
+    let tmp_path = std.path.join(sum_dir, "vol_20.bsum.tmp")
+    let garbage: [u8; 7] = [66u8, 83u8, 85u8, 77u8, 0u8, 1u8, 2u8]
+    let _ = try safe.write_atomic_durable(tmp_path, garbage[0..7])
+    let h_after_tmp = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert h_after_tmp.has_summary_for_volume(10u64)
+    assert (try std.sys.Fs.exists(tmp_path)) == .Ok(false)
+
+    // 3. Simulate truncated vol_10.bsum -> open succeeds cleanly, ignores corrupt summary, vol_10 is rebuildable!
+    let trunc_len = orig_bytes.len() / 2u64
+    let _ = try safe.write_atomic_durable(sum_path, orig_bytes.view_of()[0u64..trunc_len])
+    let h_after_trunc = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert !h_after_trunc.has_summary_for_volume(10u64)
+    assert h_after_trunc.next_volume_needing_summary() == .Some(10u64)
+
+    // 4. Simulate 1-bit flip in footer CRC -> rejected cleanly on open!
+    let flipped = orig_bytes.clone()
+    let last_i = flipped.len() - 5u64
+    flipped[last_i] = flipped[last_i] ^ 0x01u8
+    let _ = try safe.write_atomic_durable(sum_path, flipped.view_of())
+    let h_after_flip = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert !h_after_flip.has_summary_for_volume(10u64)
+
+    // 5. Rebuild cleanly after corruption -> succeeds and verifies!
+    match try h_after_flip.build_summary_for_volume(10u64) { .Ok(ok) => assert ok, .Err(_) => { assert false; return } }
+    assert h_after_flip.has_summary_for_volume(10u64)
+    let row = match try h_after_flip.get_tx_summary(sig10) {
+        .Ok(.Some(r)) => move r,
+        _ => { assert false; return },
+    }
+    assert row.slot == 10u64
+    assert row.payer == .Some(payer)
+
+    // 6. Simulate 1-bit flip inside data section (sig page byte 28) -> lookup fails CRC cleanly!
+    let data_flipped = orig_bytes.clone()
+    data_flipped[28] = data_flipped[28] ^ 0x01u8
+    let _ = try safe.write_atomic_durable(sum_path, data_flipped.view_of())
+    let h_after_data_flip = match try HistoryStore.open_with_volume_slots(dir, 0u64, 10u64) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert (try h_after_data_flip.get_tx_summary(sig10)) is .Err(_)
+    }
+}
+
+priv fn sum_put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn sum_put_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn sum_patch_footer_crc(mut buf: Vec<u8>, dir_off: u64, dir_len: u64) {
+    let foot_off = buf.len() - BSUM_FOOTER_LEN
+    let fcrc: u32 = hash.crc32c_update(0u32, buf.view_of()[0u64..BSUM_HEADER_LEN])
+    fcrc = hash.crc32c_update(fcrc, buf.view_of()[dir_off..(dir_off + dir_len)])
+    fcrc = hash.crc32c_update(fcrc, buf.view_of()[foot_off..(foot_off + 96u64)])
+    sum_put_u32_le(mut buf, foot_off + 96u64, fcrc)
+}
+
+test "summary regression 1: SUMMARY_MOST_GB cap never deletes live volume summaries or deadlocks drop_oldest_volume" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("hist-sum-livecap-")?
+    defer tmp.close_quiet()
+
+    let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+    h.set_require_summary_before_drop(true)
+
+    let payer = sum_make_key(0x11u8, 1u64)
+    let other = sum_make_key(0x22u8, 2u64)
+    let sys_xfer: [u8; 12] = [2u8, 0u8, 0u8, 0u8, 0x40u8, 0x42u8, 0x0fu8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // 4 full live volumes (vol_10..vol_40) + active vol_50
+    for vi in 1u64..=5u64 {
+        let slot = vi * 10u64
+        let bh = sum_make_key(0x90u8, slot)
+        let sig = sum_make_sig(slot, 0u32, vi.to_u8())
+        let raw = sum_build_tx(sig, payer, other, codec.SYSTEM_PROGRAM_ID, sum_make_key(0x90u8, slot - 1u64), sys_xfer[0..12])
+        h.put_block(StoredBlockRecord {
+            slot,
+            parent_slot: slot - 1u64,
+            blockhash: bh,
+            parent_blockhash: sum_make_key(0x90u8, slot - 1u64),
+            block_time: .Some(1_795_000_000i64 + slot.to_i64()),
+            block_height: slot,
+            total_tx_count: 1u32,
+            generation: 1u32,
+            txs: [StoredTxRecord { rank: 0u32, signature: sig, raw_tx: raw, has_memo: false }],
+        }, [(payer, [0u32]), (other, [0u32])])?
+        sum_confirm_tx(mut h, slot, bh, sig, .None)
+    }
+    h.refresh_settled()
+
+    assert h.build_summary_for_volume(10u64)?
+    let one_vol_bytes = h.summary_total_bytes()
+    assert one_vol_bytes > 0u64
+
+    // Cap at 2.5 volumes while all 4 full volumes are STILL LIVE!
+    h.set_summary_most_bytes(one_vol_bytes * 2u64 + one_vol_bytes / 2u64)
+    assert h.build_summary_for_volume(20u64)?
+    assert h.build_summary_for_volume(30u64)?
+
+    // Live vol_10.bsum MUST NOT have been deleted!
+    assert h.has_summary_for_volume(10u64)
+    assert h.has_summary_for_volume(20u64)
+    assert h.has_summary_for_volume(30u64)
+    // Worker MUST advance to vol_40 (no rebuild/delete thrash!)
+    assert h.next_volume_ready_for_bg_summary() == .Some(40u64)
+    // drop_oldest_volume MUST succeed (no deadlock!), and THEN dropped vol_10.bsum is eligible for cap eviction!
+    assert h.drop_oldest_volume()? == .Some(20u64)
+    assert !h.has_summary_for_volume(10u64)
+    assert h.has_summary_for_volume(20u64)
+    assert h.has_summary_for_volume(30u64)
+
+    // SUMMARY_MOST_GB = 0 (unlimited) keeps dropped summaries and allows drops cleanly without thrashing.
+    h.set_summary_most_gb(0u64)
+    assert h.build_summary_for_volume(40u64)?
+    assert h.drop_oldest_volume()? == .Some(30u64)
+    assert h.has_summary_for_volume(20u64)
+    assert h.has_summary_for_volume(30u64)
+    assert h.has_summary_for_volume(40u64)
+    }
+}
+
+test "summary regression 2: valid-CRC hostile post_block with huge inline n_rids fails Corrupt without OOM" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("hist-sum-oom-")?
+    defer tmp.close_quiet()
+
+    let payer = sum_make_key(0x41u8, 1u64)
+    let other = sum_make_key(0x42u8, 2u64)
+    let rows: Vec<TxSummaryRow> = [
+        TxSummaryRow {
+            signature: sum_make_sig(200u64, 0u32, 1u8),
+            slot: 200u64,
+            place: 0u32,
+            block_time: .Some(1_795_000_200i64),
+            payer: .Some(payer),
+            other: .Some(other),
+            lamports: .Some(500_000u64),
+            mint: .None,
+            amount: .None,
+            kind: SummaryKind.SolTransfer,
+            fee: .Some(5_000u64),
+            err_json: .None,
+            result_known: true,
+            balances_known: true,
+        },
+    ]
+    let valid = encode_summary_volume(200u64, move rows)?
+    let p = std.path.join(tmp.path(), "vol_200.bsum")
+    std.sys.Fs.write(p, valid.view_of().to_vec())?
+    let m_ok = open_summary_volume(p, 200u64, true)?
+    assert m_ok.post_blocks.len() == 1u64
+
+    // Build valid-CRC post_block with n_rids = u64::MAX >> 1 (`tag = 0xffff_ffff_ffff_fffe`).
+    let evil_pb = std.bytes.Bytes.with_capacity(32u64)
+    evil_pb.push_u32_le(0u32)
+    evil_pb.push_u32_le(2u32)
+    push_varint_u64(mut evil_pb, 0xffff_ffff_ffff_fffeu64)
+    let evil_pb_comp = pack.zstd_compress(evil_pb.view_of(), 1)?
+    let pb_crc = hash.crc32c(evil_pb_comp.view_of())
+    evil_pb_comp.push((pb_crc & 0xffu32).to_u8())
+    evil_pb_comp.push(((pb_crc >> 8u32) & 0xffu32).to_u8())
+    evil_pb_comp.push(((pb_crc >> 16u32) & 0xffu32).to_u8())
+    evil_pb_comp.push(((pb_crc >> 24u32) & 0xffu32).to_u8())
+
+    let foot_off = valid.len() - BSUM_FOOTER_LEN
+    let dir_off_old = std.bytes.load_u64_le(valid.view_of(), foot_off + 80u64)
+    let dir_len_old = std.bytes.load_u64_le(valid.view_of(), foot_off + 88u64)
+    let dir_raw = pack.zstd_decompress(valid.view_of()[dir_off_old..(dir_off_old + dir_len_old)], BSUM_MAX_DIR_BYTES)?
+    let patched_dir = dir_raw.view_of().to_vec()
+    let pb_len_off = patched_dir.len() - 8u64
+    sum_put_u32_le(mut patched_dir, pb_len_off, evil_pb_comp.len().to_u32())
+    let new_dir_comp = pack.zstd_compress(patched_dir.view_of(), 1)?
+
+    let pb_off = m_ok.post_blocks[0].offset
+    let out = std.bytes.Bytes.with_capacity(pb_off + evil_pb_comp.len() + new_dir_comp.len() + BSUM_FOOTER_LEN)
+    out.push_bytes(valid.view_of()[0u64..pb_off])
+    out.push_bytes(evil_pb_comp.view_of())
+    let new_dir_off = out.len()
+    out.push_bytes(new_dir_comp.view_of())
+    out.push_bytes(valid.view_of()[foot_off..valid.len()])
+    let out_vec = std.bytes.Bytes.into_vec(move out)
+    let new_foot = out_vec.len() - BSUM_FOOTER_LEN
+    sum_put_u64_le(mut out_vec, new_foot + 80u64, new_dir_off)
+    sum_put_u64_le(mut out_vec, new_foot + 88u64, new_dir_comp.len())
+    sum_patch_footer_crc(mut out_vec, new_dir_off, new_dir_comp.len())
+
+    std.sys.Fs.write(p, out_vec)?
+    let bm = open_summary_volume(p, 200u64, true)?
+    let bm_vols: Vec<SummaryVolumeMeta> = [move bm]
+    // Both target address (alloc branch) AND second address (skip branch) MUST fail Corrupt without OOM!
+    assert (try signatures_for_address_summaries_offlock(bm_vols.view_of(), payer, .None, .None, .None, 10u64)) is .Err(_)
+    assert (try signatures_for_address_summaries_offlock(bm_vols.view_of(), other, .None, .None, .None, 10u64)) is .Err(_)
+    }
+}
+
+test "summary regression 3: next_volume_ready_for_bg_summary waits for settled_slot and trailing effects on rollover" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("hist-sum-settle-")?
+    defer tmp.close_quiet()
+
+    let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+    let payer = sum_make_key(0x51u8, 1u64)
+    let other = sum_make_key(0x52u8, 2u64)
+    let sys_xfer: [u8; 12] = [2u8, 0u8, 0u8, 0u8, 0x40u8, 0x42u8, 0x0fu8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Slot 18 (confirmed + has effects), slot 19 (unsettled last slot of vol_10), slot 20 (rolls over to vol_20!)
+    let bh18 = sum_make_key(0x80u8, 18u64)
+    let sig18 = sum_make_sig(18u64, 0u32, 0u8)
+    let raw18 = sum_build_tx(sig18, payer, other, codec.SYSTEM_PROGRAM_ID, sum_make_key(0x80u8, 17u64), sys_xfer[0..12])
+    h.put_block(StoredBlockRecord {
+        slot: 18u64,
+        parent_slot: 17u64,
+        blockhash: bh18,
+        parent_blockhash: sum_make_key(0x80u8, 17u64),
+        block_time: .Some(1_795_000_018i64),
+        block_height: 18u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig18, raw_tx: raw18, has_memo: false }],
+    }, [(payer, [0u32]), (other, [0u32])])?
+    sum_confirm_tx(mut h, 18u64, bh18, sig18, .None)
+    h.put_effects(18u64, 0u32, TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [5_000_000u64, 1_000u64, 1u64],
+        post_balances: [3_995_000u64, 1_001_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    })?
+
+    let bh19 = sum_make_key(0x80u8, 19u64)
+    let sig19 = sum_make_sig(19u64, 0u32, 1u8)
+    let raw19 = sum_build_tx(sig19, payer, other, codec.SYSTEM_PROGRAM_ID, bh18, sys_xfer[0..12])
+    h.put_block(StoredBlockRecord {
+        slot: 19u64,
+        parent_slot: 18u64,
+        blockhash: bh19,
+        parent_blockhash: bh18,
+        block_time: .Some(1_795_000_019i64),
+        block_height: 19u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig19, raw_tx: raw19, has_memo: false }],
+    }, [(payer, [0u32]), (other, [0u32])])?
+
+    let bh20 = sum_make_key(0x80u8, 20u64)
+    let sig20 = sum_make_sig(20u64, 0u32, 2u8)
+    let raw20 = sum_build_tx(sig20, payer, other, codec.SYSTEM_PROGRAM_ID, bh19, sys_xfer[0..12])
+    h.put_block(StoredBlockRecord {
+        slot: 20u64,
+        parent_slot: 19u64,
+        blockhash: bh20,
+        parent_blockhash: bh19,
+        block_time: .Some(1_795_000_020i64),
+        block_height: 20u64,
+        total_tx_count: 1u32,
+        generation: 1u32,
+        txs: [StoredTxRecord { rank: 0u32, signature: sig20, raw_tx: raw20, has_memo: false }],
+    }, [(payer, [0u32]), (other, [0u32])])?
+
+    // 1. Sealed on rollover, but slot 19 is NOT settled yet -> MUST wait (return None)!
+    assert h.settled_slot() < 19u64
+    assert h.next_volume_ready_for_bg_summary() == .None
+
+    // 2. Peer results confirm slot 19 (`settled_slot >= 19`), but effects are active in vol_10
+    //    (slot 18 has effects) and slot 19 has NOT received effects yet -> STILL waits!
+    sum_confirm_tx(mut h, 19u64, bh19, sig19, .None)
+    h.refresh_settled()
+    assert h.settled_slot() >= 19u64
+    assert h.next_volume_ready_for_bg_summary() == .None
+
+    // 3. Once effects land for slot 19 -> IMMEDIATELY ready!
+    h.put_effects(19u64, 0u32, TxEffect {
+        fee: 5_000u64,
+        err_json: .None,
+        pre_balances: [5_000_000u64, 1_000u64, 1u64],
+        post_balances: [3_995_000u64, 1_001_000u64, 1u64],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    })?
+    assert h.next_volume_ready_for_bg_summary() == .Some(10u64)
+    }
+}

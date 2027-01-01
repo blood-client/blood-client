@@ -291,7 +291,7 @@ priv fn er_build_test_env(
         active_bls: .None,
         recent_blocks: [],
         fee_oracle: rpc_chain.FeeOracle.new(),
-        proof_signer: proof.ProofSigner.from_seed([0x33u8; 32]),
+        proof_signer: .Some(proof.ProofSigner.from_seed([0x33u8; 32])),
         proof_store: proof.ShredProofStore.new(),
         send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
         store_exact_slot: exact_slot,

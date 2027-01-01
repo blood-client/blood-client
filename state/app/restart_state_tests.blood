@@ -1,0 +1,1692 @@
+/// TDD test suite & 16,384-block startup benchmark for Package 3 ("A restart that costs nothing"):
+/// - Zero-loss persistence & chain-validated restoration of `EngineWaitingFrames` (`waiting_frames.bin`),
+///   including strict rejection of forked/mismatched-blockhash, older-than-exact, retracted, and
+///   corrupt frames, plus preservation of `engine_wrong` and retracted ranges across restarts.
+/// - Zero-loss previous-layer proof state (`judge_prev.bin`, `PrevLayerDiffStore` + composed
+///   `PrevLayerStandOverlay`) covering full balances, tokenBalances, logs, innerInstructions,
+///   mint decimals, closed ALTs, and multi-layer unjudged chains across stop/restart.
+/// - End-to-end stop/restart proof: buffered `(X0, X1]` + `(X1, tip]` + forked frame -> restart ->
+///   `engine-judge` proves `(X0, X1]`, then layer `X2` arrives -> `engine-judge` proves `(X1, X2]` ->
+///   `getTransaction` serves full verified balances/tokenBalances/logs/innerInstructions with zero loss.
+/// - Crash, truncation, bit-flip CRC, and hostile-bounds tests on all three restart sidecar files.
+/// - Boot checkpoint (`boot_checkpoint.bin`) & fast fallback parity with cold replay (preserving
+///   `ExactState` touches, `contiguous_slot`, `layer_fit` link-layer detection, `open_blocks`,
+///   `appended_tables`, and `FeeOracle`).
+/// - 16,384-block on-disk history benchmark measuring BEFORE (legacy `hist.get_block` replay) vs
+///   AFTER (warm checkpoint boot + cold parallel fallback boot).
+namespace state_app
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn rs_test_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    let dir = "/tmp/blood_state_rs_${tag}_${ts}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn rs_key(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    for i in 0u64..8u64 {
+        b[1u64 + i] = ((id >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 9u64..32u64 {
+        b[i] = ((tag.to_u64() * 53u64 + id * 19u64 + i * 31u64 + 7u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn rs_sig(slot: u64, rank: u32) -> codec.Signature {
+    let b: [u8; 64] = [0u8; 64]
+    for i in 0u64..8u64 {
+        b[i] = ((slot >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 0u64..4u64 {
+        b[8u64 + i] = ((rank.to_u64() >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    for i in 12u64..64u64 {
+        b[i] = ((slot * 29u64 + rank.to_u64() * 47u64 + i * 13u64 + 11u64) & 0xffu64).to_u8()
+    }
+    codec.Signature { bytes: b }
+}
+
+priv fn rs_sig_prefix20(sig: codec.Signature) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        out[i] = sig.bytes[i]
+    }
+    out
+}
+
+priv fn rs_make_spl_token_account_data(mint: codec.Key, owner: codec.Key, amount: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(165u64, 0u8)
+    for i in 0u64..32u64 {
+        out[i] = mint.bytes[i]
+        out[32u64 + i] = owner.bytes[i]
+    }
+    for i in 0u64..8u64 {
+        out[64u64 + i] = ((amount >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    out[108u64] = 1u8 // AccountState::Initialized
+    out
+}
+
+priv fn rs_make_spl_mint_data(decimals: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(82u64, 0u8)
+    out[44u64] = decimals
+    out[45u64] = 1u8 // is_initialized = true
+    out
+}
+
+/// Builds a valid legacy SPL Token Transfer transaction:
+/// keys = `[payer (writable signer), src_ta (writable), dst_ta (writable), TokenProgram (readonly)]`.
+priv fn rs_make_token_transfer_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    src_ta: codec.Key,
+    dst_ta: codec.Key,
+    blockhash: codec.Key,
+    amount: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(1u8)
+    out.push_bytes(sig.bytes)
+    // header: 1 req sig, 0 ro signed, 1 ro unsigned (TokenProgram)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    // 4 account keys
+    out.push_byte(4u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(src_ta.bytes)
+    out.push_bytes(dst_ta.bytes)
+    out.push_bytes(codec.SPL_TOKEN_PROGRAM_ID.bytes)
+    out.push_bytes(blockhash.bytes)
+    // 1 instruction: SPL Token Transfer(3u8, amount: u64)
+    out.push_byte(1u8)
+    out.push_byte(3u8) // program_id_index = TokenProgram
+    out.push_byte(3u8) // accounts: [1 (src), 2 (dst), 0 (owner/payer)]
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(9u8)
+    out.push_byte(3u8)
+    out.push_u64_le(amount)
+    out.into_vec()
+}
+
+/// Builds a valid V0 transaction referencing an ALT (`writable_indexes = [0]`).
+priv fn rs_make_v0_alt_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    blockhash: codec.Key,
+    alt_key: codec.Key,
+    writable_idx: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(1u8) // 1 sig
+    out.push_bytes(sig.bytes)
+    out.push_byte(0x80u8) // V0 prefix
+    out.push_byte(1u8) // 1 req sig
+    out.push_byte(0u8) // 0 ro signed
+    out.push_byte(1u8) // 1 ro unsigned (SystemProgram)
+    // 2 static keys: payer, SystemProgram
+    out.push_byte(2u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(blockhash.bytes)
+    // 1 instruction: SystemProgram Transfer(2u32, 1000) to loaded writable idx 2
+    out.push_byte(1u8)
+    out.push_byte(1u8) // SystemProgram
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    out.push_byte(12u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(1_000u64)
+    // 1 address table lookup
+    out.push_byte(1u8)
+    out.push_bytes(alt_key.bytes)
+    out.push_byte(1u8) // 1 writable index
+    out.push_byte(writable_idx)
+    out.push_byte(0u8) // 0 readonly indexes
+    out.into_vec()
+}
+
+priv fn rs_make_alt_account_data(addrs: [codec.Key]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(56u64 + addrs.len() * 32u64)
+    for _ in 0u64..56u64 { out.push_byte(0u8) }
+    for a in addrs { out.push_bytes(a.bytes) }
+    out.into_vec()
+}
+
+priv fn rs_make_transfer_with_cu_tx(
+    sig: codec.Signature,
+    payer: codec.Key,
+    recip: codec.Key,
+    blockhash: codec.Key,
+    lamports: u64,
+    cu_price: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(1u8)
+    out.push_bytes(sig.bytes)
+    // header: 1 req sig, 0 ro signed, 2 ro unsigned (SystemProgram, ComputeBudget)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_byte(2u8)
+    // 4 account keys
+    out.push_byte(4u8)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(recip.bytes)
+    out.push_bytes(codec.SYSTEM_PROGRAM_ID.bytes)
+    out.push_bytes(codec.COMPUTE_BUDGET_PROGRAM_ID.bytes)
+    out.push_bytes(blockhash.bytes)
+    // 2 instructions: SetComputeUnitPrice(3u8, cu_price) + Transfer
+    out.push_byte(2u8)
+    // ix 0: ComputeBudget SetComputeUnitPrice
+    out.push_byte(3u8)
+    out.push_byte(0u8)
+    out.push_byte(9u8)
+    out.push_byte(3u8)
+    out.push_u64_le(cu_price)
+    // ix 1: System Transfer
+    out.push_byte(2u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_byte(12u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(lamports)
+    out.into_vec()
+}
+
+priv fn rs_build_token_bres_effect(
+    place: u32,
+    payer_before: u64,
+    payer_after: u64,
+    ta_lamports: u64,
+    mint: codec.Key,
+    owner_src: codec.Key,
+    owner_dst: codec.Key,
+    src_before: u64,
+    src_after: u64,
+    dst_before: u64,
+    dst_after: u64,
+    decimals: u8,
+    fee: u64,
+) -> tap.BresEffect {
+    let p_src = tap.BresPurse {
+        account: 1u8,
+        flags: 0x03u8, // had & has, SPL Token program
+        decimals,
+        mint,
+        owner: owner_src,
+        before: src_before,
+        after: src_after,
+    }
+    let p_dst = tap.BresPurse {
+        account: 2u8,
+        flags: 0x03u8,
+        decimals,
+        mint,
+        owner: owner_dst,
+        before: dst_before,
+        after: dst_after,
+    }
+    let inner_call = tap.BresCall {
+        outer: 0u8,
+        height: 2u8,
+        program: 3u8,
+        accounts: [1u8, 2u8, 0u8],
+        data: [3u8, 1u8, 2u8, 3u8],
+    }
+    tap.BresEffect {
+        place,
+        err: .None,
+        units: 4_500u64,
+        fee,
+        before: [payer_before, ta_lamports, ta_lamports, 1u64],
+        after: [(0u8, payer_after)],
+        purses: [p_src, p_dst],
+        calls: .Some([inner_call]),
+        returned: .None,
+        log: .Some([
+            b"Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA invoke [1]".to_vec(),
+            b"Program log: Instruction: Transfer".to_vec(),
+            b"Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA success".to_vec(),
+        ]),
+    }
+}
+
+priv fn rs_sleep_ms(ms: u64) {
+    let wf = std.sync.WaitFlag.new()
+    let _ = wf.wait_timeout(ms.saturating_mul(1_000_000u64))
+    wf.close()
+}
+
+// ============================================================================
+// Test 1: WaitingFrames Persistence, Blockhash/Fork Filtering & Hostile Bytes
+// ============================================================================
+
+test "restart_state: waiting_frames save/restore filters forked, stale, retracted, and corrupt frames" {
+    provide { std.sys.Host } {
+        let dir = rs_test_temp_dir("wf_filter")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let hist_dir = std.path.join(dir, "history")
+        let hist = history.HistoryStore.open(hist_dir, 0u64)?
+        let payer = rs_key(1u8, 1u64)
+        let recip = rs_key(2u8, 2u64)
+
+        let bh100 = rs_key(0x20u8, 100u64)
+        let bh101 = rs_key(0x20u8, 101u64)
+        let bh102 = rs_key(0x20u8, 102u64)
+        let bh102_fork = rs_key(0x99u8, 102u64)
+        let bh103 = rs_key(0x20u8, 103u64)
+        let bh104 = rs_key(0x20u8, 104u64)
+
+        let sig100 = rs_sig(100u64, 0u32)
+        let sig101 = rs_sig(101u64, 0u32)
+        let sig102 = rs_sig(102u64, 0u32)
+        let sig103 = rs_sig(103u64, 0u32)
+        let sig104 = rs_sig(104u64, 0u32)
+
+        er_record_block(mut hist, 100u64, 99u64, bh100, [(0u32, sig100, er_make_transfer_tx(sig100, payer, recip, bh100, 100u64))])
+        er_record_block(mut hist, 101u64, 100u64, bh101, [(0u32, sig101, er_make_transfer_tx(sig101, payer, recip, bh100, 100u64))])
+        er_record_block(mut hist, 102u64, 101u64, bh102, [(0u32, sig102, er_make_transfer_tx(sig102, payer, recip, bh101, 100u64))])
+        er_record_block(mut hist, 103u64, 102u64, bh103, [(0u32, sig103, er_make_transfer_tx(sig103, payer, recip, bh102, 100u64))])
+        er_record_block(mut hist, 104u64, 103u64, bh104, [(0u32, sig104, er_make_transfer_tx(sig104, payer, recip, bh103, 100u64))])
+
+        let w = EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES)
+        let eff = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 994_900u64, 100u64, 5_000u64, .None, .Some([b"ok".to_vec()]))
+
+        // 100: older-than-exact (anchor_slot = 100) -> MUST be skipped on restore!
+        let f100 = tap.encode_bres_frame(2u8, 99u64, 0u64, 100u64, 99u64, bh100, [(sig100, tap.clone_bres_effect(eff))])
+        w.put(tap.parse_engine_frame_head(f100.view_of())?, pack.zstd_compress(f100.view_of(), 1)?)
+        // 101: valid canonical blockhash -> MUST be restored!
+        let f101 = tap.encode_bres_frame(2u8, 100u64, 0u64, 101u64, 100u64, bh101, [(sig101, tap.clone_bres_effect(eff))])
+        w.put(tap.parse_engine_frame_head(f101.view_of())?, pack.zstd_compress(f101.view_of(), 1)?)
+        // 102: FORKED blockhash (`bh102_fork != bh102`) -> MUST be REJECTED on restore!
+        let f102_fork = tap.encode_bres_frame(2u8, 100u64, 0u64, 102u64, 101u64, bh102_fork, [(sig102, tap.clone_bres_effect(eff))])
+        w.put(tap.parse_engine_frame_head(f102_fork.view_of())?, pack.zstd_compress(f102_fork.view_of(), 1)?)
+        // 103: valid canonical blockhash -> MUST be restored!
+        let f103 = tap.encode_bres_frame(2u8, 100u64, 0u64, 103u64, 102u64, bh103, [(sig103, tap.clone_bres_effect(eff))])
+        w.put(tap.parse_engine_frame_head(f103.view_of())?, pack.zstd_compress(f103.view_of(), 1)?)
+        // 105: NOT recorded in `hist` -> MUST be REJECTED on restore!
+        let f105 = tap.encode_bres_frame(2u8, 100u64, 0u64, 105u64, 104u64, rs_key(0x20u8, 105u64), [(rs_sig(105u64, 0u32), tap.clone_bres_effect(eff))])
+        w.put(tap.parse_engine_frame_head(f105.view_of())?, pack.zstd_compress(f105.view_of(), 1)?)
+        // Mark an active fault & retraction at 104 -> MUST survive restart!
+        w.note_contradiction(104u64)
+        w.note_retraction(104u64)
+        w.set_last_judged_exact_slot(100u64)
+
+        save_waiting_frames_file(dir, w)?
+
+        let (restored, rep) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, 100u64, hist)
+        assert rep.restored_frames == 2u64
+        assert rep.dropped_stale == 1u64
+        assert rep.dropped_forked == 2u64 // 102 (wrong bh) + 105 (not in chain)
+        assert rep.dropped_corrupt == 0u64
+        assert rep.restored_fault
+        assert restored.contains(101u64)
+        assert !restored.contains(100u64)
+        assert !restored.contains(102u64)
+        assert restored.contains(103u64)
+        assert !restored.contains(105u64)
+        assert restored.last_judged_exact_slot() == 100u64
+        assert restored.has_active_fault()
+        assert restored.is_judge_wrong()
+
+        // Hostile / crash corruption checks on `waiting_frames.bin`:
+        let wf_path = std.path.join(dir, WAITING_FRAMES_FILE)
+        let good_bytes = std.sys.Fs.read_regular_bounded(wf_path, 16_777_216u64)?.into_vec()
+        assert good_bytes.len() > 24u64
+
+        // A. Bit flip -> CRC mismatch -> clean empty fallback (no panic!)
+        let bad_crc = good_bytes.view_of().to_vec()
+        bad_crc[bad_crc.len() - 1u64] = bad_crc[bad_crc.len() - 1u64] ^ 0x5au8
+        std.sys.Fs.write(wf_path, bad_crc)?
+        let (r_crc, rep_crc) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, 100u64, hist)
+        assert r_crc.len() == 0u64 && rep_crc.restored_frames == 0u64
+
+        // B. Truncation at header, mid-body, and trailer -> clean empty fallback!
+        for cut in [4u64, 12u64, good_bytes.len() / 2u64, good_bytes.len() - 2u64] {
+            std.sys.Fs.write(wf_path, std.slice.to_vec(good_bytes.view_of()[0u64..cut]))?
+            let (r_tr, _) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, 100u64, hist)
+            assert r_tr.len() == 0u64
+        }
+
+        // C. Hostile oversized frame count with valid CRC -> bounded reject without OOM!
+        let hostile = std.bytes.Bytes.with_capacity(64u64)
+        hostile.push_bytes(b"BEWF")
+        hostile.push_u32_le(1u32)
+        hostile.push_u64_le(0u64) // last_judged
+        hostile.push_byte(0u8)    // judge_wrong
+        hostile.push_u64_le(0u64) // wrong_since
+        hostile.push_u64_le(0u64) // active_retraction
+        hostile.push_u32_le(0u32) // retracted_ranges
+        hostile.push_u32_le(0u32) // emitted_certain
+        hostile.push_u32_le(0xffff_ffffu32) // hostile frame count!
+        let hcrc = hash.crc32c(hostile.view_of())
+        hostile.push_u32_le(hcrc)
+        std.sys.Fs.write(wf_path, hostile.into_vec())?
+        let (r_hostile, _) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, 100u64, hist)
+        assert r_hostile.len() == 0u64
+    }
+}
+
+// ============================================================================
+// Test 2: End-to-End Stop/Restart Zero-Loss Proof (Prev-Layer + Next-Layer + Fork Rejection)
+// ============================================================================
+
+test "restart_state: end-to-end stop/restart proves unjudged (X0, X1] AND next layer (X1, X2] with full balances/tokenBalances/logs/innerInstructions and rejects forked frame" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = rs_test_temp_dir("e2e_zero_loss")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let x0 = 2_000u64
+        let s1 = 2_001u64 // inside unjudged (X0, X1]: SOL transfer + logs
+        let s2 = 2_002u64 // inside unjudged (X0, X1]: SPL token transfer + tokenBalances + innerInstructions + logs
+        let x1 = 2_002u64
+        let s3 = 2_003u64 // inside (X1, X2] buffered BEFORE restart: SOL transfer
+        let s4 = 2_004u64 // inside (X1, X2]: FORKED frame buffered before restart -> MUST be rejected!
+        let s5 = 2_005u64 // inside (X1, X2] fetched AFTER restart
+        let x2 = 2_005u64
+
+        let payer = rs_key(0x31u8, 1u64)
+        let recip = rs_key(0x32u8, 2u64)
+        let mint = rs_key(0x33u8, 3u64)
+        let src_ta = rs_key(0x34u8, 4u64)
+        let dst_ta = rs_key(0x35u8, 5u64)
+        let dst_owner = rs_key(0x36u8, 6u64)
+
+        let bh0 = rs_key(0x40u8, x0)
+        let bh1 = rs_key(0x40u8, s1)
+        let bh2 = rs_key(0x40u8, s2)
+        let bh3 = rs_key(0x40u8, s3)
+        let bh4 = rs_key(0x40u8, s4)
+        let bh4_fork = rs_key(0x99u8, s4)
+        let bh5 = rs_key(0x40u8, s5)
+
+        let sig1 = rs_sig(s1, 0u32)
+        let sig2 = rs_sig(s2, 0u32)
+        let sig3 = rs_sig(s3, 0u32)
+        let sig4 = rs_sig(s4, 0u32)
+        let sig5 = rs_sig(s5, 0u32)
+
+        let raw1 = er_make_transfer_tx(sig1, payer, recip, bh0, 10_000u64)
+        let raw2 = rs_make_token_transfer_tx(sig2, payer, src_ta, dst_ta, bh1, 250_000u64)
+        let raw3 = er_make_transfer_tx(sig3, payer, recip, bh2, 20_000u64)
+        let raw4 = er_make_transfer_tx(sig4, payer, recip, bh3, 30_000u64)
+        let raw5 = er_make_transfer_tx(sig5, payer, recip, bh4, 40_000u64)
+
+        let ta_rent = 2_039_280u64
+        let mint_acc = codec.StoredAccount { lamports: 1_461_600u64, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_spl_mint_data(6u8) }
+        let src_ta_x0 = codec.StoredAccount { lamports: ta_rent, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_spl_token_account_data(mint, payer, 1_000_000u64) }
+        let dst_ta_x0 = codec.StoredAccount { lamports: ta_rent, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_spl_token_account_data(mint, dst_owner, 500_000u64) }
+        let tok_prog_acc = codec.StoredAccount { lamports: 1u64, owner: codec.NATIVE_LOADER, executable: true, rent_epoch: 0u64, data: [] }
+
+        // ---- Phase 1 (Before Restart): Build store at X0, record blocks X0..s4, apply layer L1 (X0 -> X1),
+        //      save judge_prev.bin + waiting_frames.bin BEFORE Judge runs on (X0, X1]! ----
+        let accts_dir = std.path.join(dir, "accounts")
+        let idx_dir = std.path.join(dir, "indexes")
+        let hist_dir = std.path.join(dir, "history")
+        std.sys.Fs.make_dir_all(accts_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+        std.sys.Fs.make_dir_all(hist_dir)?
+
+        let store1 = accounts.AccountStore.open(accts_dir)?
+        let idx1 = index.IndexStore.open(idx_dir)?
+        let hist1 = history.HistoryStore.open(hist_dir, 0u64)?
+
+        let init_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (payer, codec.StoredAccount { lamports: 1_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+            (recip, codec.StoredAccount { lamports: 50_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }),
+            (mint, accounts.clone_stored_account(mint_acc)),
+            (src_ta, accounts.clone_stored_account(src_ta_x0)),
+            (dst_ta, accounts.clone_stored_account(dst_ta_x0)),
+            (codec.SYSTEM_PROGRAM_ID, codec.StoredAccount { lamports: 1u64, owner: codec.NATIVE_LOADER, executable: true, rent_epoch: 0u64, data: [] }),
+            (codec.SPL_TOKEN_PROGRAM_ID, accounts.clone_stored_account(tok_prog_acc)),
+        ]
+        let by_sh: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+        let lth = hash.LtHash.identity()
+        for pair in init_rows {
+            lth.add_account(pair.0.bytes, pair.1.owner.bytes, pair.1.lamports, pair.1.executable, pair.1.data.view_of())
+            let sh = accounts.key_shard(pair.0)
+            let bucket = by_sh.remove(sh) ?? []
+            bucket.push((pair.0, accounts.clone_stored_account(pair.1)))
+            by_sh.insert(sh, move bucket)
+        }
+        for sh in by_sh.keys() {
+            if by_sh.remove(sh) is .Some(rows) {
+                store1.write_base_shard(sh, rows)?
+            }
+        }
+        store1.commit_full_base(x0, lth)?
+        let exact1 = tap.ExactState.new(x0, x0)
+        exact1.seed_full_accounts([payer, recip, mint, src_ta, dst_ta, codec.SYSTEM_PROGRAM_ID, codec.SPL_TOKEN_PROGRAM_ID])
+
+        // Record blocks X0..s4 + settle 2-peer outcomes for s1..s4.
+        er_record_block(mut hist1, x0, x0 - 1u64, bh0, [])
+        er_record_block(mut hist1, s1, x0, bh1, [(0u32, sig1, raw1.clone())])
+        er_record_block(mut hist1, s2, s1, bh2, [(0u32, sig2, raw2.clone())])
+        er_record_block(mut hist1, s3, s2, bh3, [(0u32, sig3, raw3.clone())])
+        er_record_block(mut hist1, s4, s3, bh4, [(0u32, sig4, raw4.clone())])
+        for peer in ["http://198.51.100.1:8899", "http://198.51.100.2:8899"] {
+            let _ = hist1.record_peer_block(peer, s1, bh1, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig1), err_json: .None }])
+            let _ = hist1.record_peer_block(peer, s2, bh2, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig2), err_json: .None }])
+            let _ = hist1.record_peer_block(peer, s3, bh3, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig3), err_json: .None }])
+            let _ = hist1.record_peer_block(peer, s4, bh4, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig4), err_json: .None }])
+        }
+        hist1.refresh_settled()
+
+        // Buffer engine frames before restart:
+        // s1: payer 1_000_000 -> 985_000 (-10k - 5k fee), recip 50_000 -> 60_000
+        // s2: payer 985_000 -> 980_000 (-5k fee), src_ta 1_000_000 -> 750_000, dst_ta 500_000 -> 750_000
+        // s3: payer 980_000 -> 955_000 (-20k - 5k fee), recip 60_000 -> 80_000
+        // s4: FORKED blockhash (bh4_fork != bh4) -> MUST be rejected on restore!
+        let w1 = EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES)
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some([b"Program log: s1 transfer".to_vec()]))
+        let bres1 = tap.encode_bres_frame(2u8, x0, 0u64, s1, x0, bh1, [(sig1, eff1)])
+        w1.put(tap.parse_engine_frame_head(bres1.view_of())?, pack.zstd_compress(bres1.view_of(), 1)?)
+
+        let eff2 = rs_build_token_bres_effect(0u32, 985_000u64, 980_000u64, ta_rent, mint, payer, dst_owner, 1_000_000u64, 750_000u64, 500_000u64, 750_000u64, 6u8, 5_000u64)
+        let bres2 = tap.encode_bres_frame(2u8, x0, 0u64, s2, s1, bh2, [(sig2, eff2)])
+        w1.put(tap.parse_engine_frame_head(bres2.view_of())?, pack.zstd_compress(bres2.view_of(), 1)?)
+
+        let eff3 = er_make_bres_effect(0u32, 980_000u64, 60_000u64, 955_000u64, 80_000u64, 5_000u64, .None, .Some([b"Program log: s3 pre-restart".to_vec()]))
+        let bres3 = tap.encode_bres_frame(2u8, x1, 0u64, s3, s2, bh3, [(sig3, eff3)])
+        w1.put(tap.parse_engine_frame_head(bres3.view_of())?, pack.zstd_compress(bres3.view_of(), 1)?)
+
+        // Forked frame at s4 with WRONG blockhash & bogus balances:
+        let eff4_fork = er_make_bres_effect(0u32, 955_000u64, 80_000u64, 100_000u64, 930_000u64, 5_000u64, .None, .Some([b"Program log: FORK".to_vec()]))
+        let bres4_fork = tap.encode_bres_frame(2u8, x1, 0u64, s4, s3, bh4_fork, [(sig4, eff4_fork)])
+        w1.put(tap.parse_engine_frame_head(bres4_fork.view_of())?, pack.zstd_compress(bres4_fork.view_of(), 1)?)
+
+        // Apply Layer L1 (X0 -> X1) to AccountStore & ExactState, capture PrevLayerDiff, and STOP before Judge runs!
+        let old_rows_l1: Vec<(codec.Key, Option<codec.StoredAccount>)> = [
+            (payer, store1.get(payer)?),
+            (recip, store1.get(recip)?),
+            (src_ta, store1.get(src_ta)?),
+            (dst_ta, store1.get(dst_ta)?),
+        ]
+        let prev_diff_l1 = build_prev_layer_diff_from_old_rows(
+            x0, x1, x0, x0, exact1.covers_all(), exact1.copy_lost_entries().view_of(), old_rows_l1.view_of(), .None,
+        )
+        let prev_store1 = PrevLayerDiffStore.new()
+        prev_store1.push_diff(move prev_diff_l1)
+
+        let src_ta_x1 = codec.StoredAccount { lamports: ta_rent, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_spl_token_account_data(mint, payer, 750_000u64) }
+        let dst_ta_x1 = codec.StoredAccount { lamports: ta_rent, owner: codec.SPL_TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_spl_token_account_data(mint, dst_owner, 750_000u64) }
+        let _ = store1.apply_layer(accounts.LayerBatch {
+            base_slot: x0,
+            slot: x1,
+            changes: [
+                accounts.AccountChange { key: payer, account: .Some(codec.StoredAccount { lamports: 980_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }) },
+                accounts.AccountChange { key: recip, account: .Some(codec.StoredAccount { lamports: 60_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }) },
+                accounts.AccountChange { key: src_ta, account: .Some(accounts.clone_stored_account(src_ta_x1)) },
+                accounts.AccountChange { key: dst_ta, account: .Some(accounts.clone_stored_account(dst_ta_x1)) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = exact1.step_layer_exact(x0, x1, [payer, recip, src_ta, dst_ta], [], [payer, recip, src_ta, dst_ta], true)
+        tap.save_exact_meta(dir, exact1)?
+        hist1.flush()?
+        idx1.flush_deltas()?
+        save_waiting_frames_file(dir, w1)?
+        save_prev_layer_diffs_file(dir, prev_store1)?
+
+        // ---- Phase 2 (Fresh Process Restart from `dir`!): ----
+        let store2 = accounts.AccountStore.open(accts_dir)?
+        let idx2 = index.IndexStore.open(idx_dir)?
+        let hist2 = history.HistoryStore.open(hist_dir, 0u64)?
+        let exact2 = tap.load_exact_meta(dir) ?? tap.ExactState.new(x1, x0)
+        assert store2.exact_slot() == x1
+        assert exact2.exact_slot == x1
+
+        let prev_store2 = load_prev_layer_diffs_file(dir)
+        let anchor = prev_store2.anchor_slot_for(x1, exact2.full_slot_value(), 0u64)
+        assert anchor == x0
+
+        let (w2, wrep) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, anchor, hist2)
+        // s1, s2, s3 restored; s4 (forked bh) REJECTED!
+        assert wrep.restored_frames == 3u64
+        assert wrep.dropped_forked == 1u64
+        assert w2.contains(s1) && w2.contains(s2) && w2.contains(s3) && !w2.contains(s4)
+
+        // Spin up live `engine-judge` with restored `prev_diffs_lock` + `waiting_lock`!
+        let av_x1 = store2.view()
+        let iv_x1 = idx2.snapshot_view()
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: move av_x1,
+            idx_view: move iv_x1,
+            lthash_hex: proof.encode_hex(store2.lthash().checksum()),
+        })
+        let bm = bank.BankManifest.empty()
+        bm.slot = x1
+        let send_cfg = send.SendConfig.empty()
+        let cm = ChainMetaState {
+            exact: exact2.clone_state(),
+            mirror: ExactMirror.new(x1, x0, exact2.full_slot_value(), s4),
+            bank_state: move bm,
+            sched: leaders.LeaderScheduleCache.empty(),
+            active_bls: .None,
+            recent_blocks: [],
+            fee_oracle: rpc_chain.FeeOracle.new(),
+            proof_signer: .Some(proof.ProofSigner.from_seed([0x22u8; 32])),
+            proof_store: proof.ShredProofStore.new(),
+            send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
+            store_exact_slot: x1,
+            snapshot_status: "ready",
+            snapshot_last_error: .None,
+            snapshot_accounts_loaded: 7u64,
+            snapshot_bytes_loaded: 0u64,
+            first_slot: x0,
+            settled_slot: s4,
+            deadline_slot: s4,
+            hist_tip_slot: s4,
+            blocks_ingested: 5u64,
+            txs_ingested: 4u64,
+            early_slots_seen: 0u64,
+            early_batches_seen: 0u64,
+            early_entries_seen: 0u64,
+            slot_aborts_seen: 0u64,
+            cached_supply: .None,
+            absent_corrected_base: 0u64,
+            last_window: tap.LastWindow.empty(std.sys.Clock.now()),
+        }
+        let meta_cell = evloop.PublishedCell.new(snapshot_chain_meta_view(mut cm))
+        let hist_lock = std.sync.Shared.new_mutex(move hist2)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(move w2)
+        let prev_diffs_lock = std.sync.Shared.new_mutex(move prev_store2)
+        let stats = EngineListenerStats.new()
+        let stop_flag = evloop.StopFlag.new()
+
+        // Start a mock engine serving ONLY post-restart blocks s4 (canonical!) & s5
+        // (proving s1, s2, s3 came 100% from our persisted restart files, NOT re-fetched!).
+        let rule = MockEngineRule {
+            frames: [],
+            initial_404s: Map.new(),
+            redirect_slot: .None,
+            response_delay_ms: 0u64,
+            requests: [],
+            peak_concurrent: 0u64,
+            total_requests: 0u64,
+        }
+        let eff4_real = er_make_bres_effect(0u32, 955_000u64, 80_000u64, 920_000u64, 110_000u64, 5_000u64, .None, .Some([b"Program log: s4 canonical".to_vec()]))
+        let eff5_real = er_make_bres_effect(0u32, 920_000u64, 110_000u64, 875_000u64, 150_000u64, 5_000u64, .None, .Some([b"Program log: s5 post-restart".to_vec()]))
+        rule.frames.push((s4, tap.encode_bres_frame(2u8, x1, 0u64, s4, s3, bh4, [(sig4, eff4_real)])))
+        rule.frames.push((s5, tap.encode_bres_frame(2u8, x1, 0u64, s5, s4, bh5, [(sig5, eff5_real)])))
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        let mock_stop = evloop.StopFlag.new()
+        let (mock_port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${mock_port}"
+        cfg.state_effects = true
+        let timing = EngineListenerTiming.production()
+        timing.next_block_ms = 20u64
+        timing.no_answer_ms = 50u64
+        timing.judge_look_every_ms = 25u64
+        timing.judge_patience_ms = 100u64
+
+        let prev_opt: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>> = .Some(prev_diffs_lock.share())
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        let th_opt = start_live_engine_results_listener_with_restart(
+            cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            first_words_lock, engine_wrong, waiting_lock, prev_opt,
+            .None, no_votor, stats, stop_flag,
+        )
+        eng_release_opt_prev_diffs(move prev_opt)
+        eng_release_opt_atomic(move no_votor)
+        assert th_opt is .Some(_)
+
+        // Wait for Judge to prove the unjudged pre-restart window (X0, X1]!
+        let deadline1 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+        while std.sys.Clock.now() < deadline1 {
+            if stats.snapshot().windows_judged >= 1u64 { break }
+            rs_sleep_ms(20u64)
+        }
+        assert stats.snapshot().windows_judged >= 1u64
+
+        // Now record post-restart block s5, settle it, and publish Layer L2 (X1 -> X2)!
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, s5, s4, bh5, [(0u32, sig5, raw5.clone())])
+            for peer in ["http://198.51.100.1:8899", "http://198.51.100.2:8899"] {
+                let _ = h.record_peer_block(peer, s5, bh5, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig5), err_json: .None }])
+            }
+            h.refresh_settled()
+        }
+        let l2_res = try store2.apply_layer(accounts.LayerBatch {
+            base_slot: x0,
+            slot: x2,
+            changes: [
+                accounts.AccountChange { key: payer, account: .Some(codec.StoredAccount { lamports: 875_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }) },
+                accounts.AccountChange { key: recip, account: .Some(codec.StoredAccount { lamports: 150_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }) },
+            ],
+            expected_lthash: .None,
+        })
+        assert l2_res.is_ok()
+        let _ = exact2.step_layer_exact(x0, x2, [payer, recip], [], [payer, recip], true)
+        stores_cell.swap(StoreViews {
+            acct_view: store2.view(),
+            idx_view: idx2.snapshot_view(),
+            lthash_hex: proof.encode_hex(store2.lthash().checksum()),
+        })
+        chain_lock.with_mutex { mut cm_ref =>
+            cm_ref.exact = exact2.clone_state()
+            cm_ref.mirror = ExactMirror.new(x2, x0, exact2.full_slot_value(), s5)
+            cm_ref.store_exact_slot = x2
+            meta_cell.swap(snapshot_chain_meta_view(mut cm_ref))
+        }
+
+        // Wait for Judge to prove the second window (X1, X2]!
+        let deadline2 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+        while std.sys.Clock.now() < deadline2 {
+            if stats.snapshot().windows_judged >= 2u64 { break }
+            rs_sleep_ms(20u64)
+        }
+        assert stats.snapshot().windows_judged >= 2u64
+        assert !is_engine_wrong_atomic(engine_wrong)
+
+        stop_flag.trigger()
+        er_join_opt_thread(move th_opt)
+        mock_stop.trigger()
+        er_join_opt_thread(move mock_th)
+
+        // Verify `getTransaction` serves FULL balances, tokenBalances, logs, and innerInstructions
+        // for ALL valid pre-restart & post-restart blocks (s1, s2, s3, s4, s5)!
+        hist_lock.with_mutex { mut h =>
+            // Advance tip past finalized depth.
+            er_record_block(mut h, x2 + 40u64, x2, rs_key(0x40u8, x2 + 40u64), [])
+
+            // s1 (pre-restart unjudged window X0..X1): SOL balances + logs
+            let r1 = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig1)), .Object([("commitment", .Str("finalized"))])]),
+                store2, mut h, exact2, bank.BankManifest.empty(), rpc_chain.ChainContext.default_ctx(),
+            )
+            let o1 = match move r1 { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if o1.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("preBalances") == .Some(.Array([.Uint(1_000_000u64), .Uint(50_000u64), .Uint(1u64)]))
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(985_000u64), .Uint(60_000u64), .Uint(1u64)]))
+                assert m.get_field_view("logMessages") == .Some(.Array([.Str("Program log: s1 transfer")]))
+            } else { assert false }
+
+            // s2 (pre-restart unjudged window X0..X1): tokenBalances + innerInstructions + logs!
+            let r2 = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig2)), .Object([("commitment", .Str("finalized"))])]),
+                store2, mut h, exact2, bank.BankManifest.empty(), rpc_chain.ChainContext.default_ctx(),
+            )
+            let o2 = match move r2 { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if o2.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(980_000u64), .Uint(ta_rent), .Uint(ta_rent), .Uint(1u64)]))
+                if m.get_field_view("preTokenBalances") is .Some(.Array(ptb)) {
+                    assert ptb.len() == 2u64
+                } else { assert false }
+                if m.get_field_view("postTokenBalances") is .Some(.Array(potb)) {
+                    assert potb.len() == 2u64
+                } else { assert false }
+                if m.get_field_view("innerInstructions") is .Some(.Array(iix)) {
+                    assert iix.len() == 1u64
+                } else { assert false }
+                if m.get_field_view("logMessages") is .Some(.Array(ls)) {
+                    assert ls.len() == 3u64
+                } else { assert false }
+            } else { assert false }
+
+            // s3 (pre-restart buffered frame for next window X1..X2): NOT re-fetched from mock engine!
+            let r3 = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig3)), .Object([("commitment", .Str("finalized"))])]),
+                store2, mut h, exact2, bank.BankManifest.empty(), rpc_chain.ChainContext.default_ctx(),
+            )
+            let o3 = match move r3 { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if o3.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(955_000u64), .Uint(80_000u64), .Uint(1u64)]))
+                assert m.get_field_view("logMessages") == .Some(.Array([.Str("Program log: s3 pre-restart")]))
+            } else { assert false }
+
+            // s4 (forked frame was rejected, canonical s4 was fetched & proved):
+            let r4 = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig4)), .Object([("commitment", .Str("finalized"))])]),
+                store2, mut h, exact2, bank.BankManifest.empty(), rpc_chain.ChainContext.default_ctx(),
+            )
+            let o4 = match move r4 { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if o4.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(920_000u64), .Uint(110_000u64), .Uint(1u64)]))
+                assert m.get_field_view("logMessages") == .Some(.Array([.Str("Program log: s4 canonical")]))
+            } else { assert false }
+
+            // s5 (post-restart frame):
+            let r5 = try rpc_chain.rpc_get_transaction(
+                .Array([.Str(codec.sig_to_base58(sig5)), .Object([("commitment", .Str("finalized"))])]),
+                store2, mut h, exact2, bank.BankManifest.empty(), rpc_chain.ChainContext.default_ctx(),
+            )
+            let o5 = match move r5 { .Ok(v) => move v, .Err(_) => { assert false; rpc_chain.ChainRpcOutcome.plain(.Null) } }
+            if o5.result.get_field_view("meta") is .Some(m) {
+                assert m.get_field_view("postBalances") == .Some(.Array([.Uint(875_000u64), .Uint(150_000u64), .Uint(1u64)]))
+            } else { assert false }
+        }
+
+        stores_cell.release()
+        meta_cell.release()
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        std.sync.Shared.release_mutex(move first_words_lock)
+        std.sync.Shared.release_atomic(move engine_wrong)
+        std.sync.Shared.release_mutex(move waiting_lock)
+        std.sync.Shared.release_mutex(move prev_diffs_lock)
+        std.sync.Shared.release_mutex(move rule_lock)
+        stats.release()
+        stop_flag.release()
+        mock_stop.release()
+    }
+}
+
+// ============================================================================
+// Test 3: Corrupt / Truncated / Hostile `judge_prev.bin` & `boot_checkpoint.bin`
+// ============================================================================
+
+test "restart_state: corrupt, truncated, and hostile judge_prev.bin and boot_checkpoint.bin fall back cleanly" {
+    provide { std.sys.Host } {
+        let dir = rs_test_temp_dir("corrupt_files")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let k1 = rs_key(0x51u8, 1u64)
+        let k2 = rs_key(0x52u8, 2u64)
+        let acc1 = codec.StoredAccount { lamports: 500_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+
+        // A. `judge_prev.bin` roundtrip, multi-layer composition, stale pruning, & corruption tests.
+        let ps = PrevLayerDiffStore.new()
+        let d1 = build_prev_layer_diff_from_old_rows(100u64, 110u64, 100u64, 100u64, true, [], [(k1, .Some(accounts.clone_stored_account(acc1)))], .None)
+        let acc2 = codec.StoredAccount { lamports: 900_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let d2 = build_prev_layer_diff_from_old_rows(110u64, 120u64, 100u64, 100u64, true, [], [(k2, .Some(accounts.clone_stored_account(acc2)))], .None)
+        ps.push_diff(move d1)
+        ps.push_diff(move d2)
+        save_prev_layer_diffs_file(dir, ps)?
+
+        let loaded_ps = load_prev_layer_diffs_file(dir)
+        let ovs = loaded_ps.valid_chain_for(120u64, 100u64, 0u64)
+        assert ovs.len() == 2u64
+        assert ovs[0].prev_slot == 100u64 && ovs[1].prev_slot == 110u64
+        // Composed overlay at 100 has BOTH k1 (500k from d1) AND k2 (900k from d2)!
+        assert ovs[0].stands.get_cloned(k1) == .Some(tap.Stand.sol(500_000u64))
+        assert ovs[0].stands.get_cloned(k2) == .Some(tap.Stand.sol(900_000u64))
+        // Overlay at 110 has only k2 (900k)!
+        assert ovs[1].stands.get_cloned(k2) == .Some(tap.Stand.sol(900_000u64))
+        assert ovs[1].stands.get_cloned(k1) is .None
+        // Stale full_slot or mismatched exact_slot -> empty chain!
+        assert loaded_ps.valid_chain_for(120u64, 115u64, 0u64).is_empty()
+        assert loaded_ps.valid_chain_for(130u64, 100u64, 0u64).is_empty()
+        // Already judged up to 110 -> only 110->120 remains!
+        let ovs_partial = loaded_ps.valid_chain_for(120u64, 100u64, 110u64)
+        assert ovs_partial.len() == 1u64 && ovs_partial[0].prev_slot == 110u64
+
+        let jp_path = std.path.join(dir, JUDGE_PREV_FILE)
+        let jp_raw = std.sys.Fs.read_regular_bounded(jp_path, 16_777_216u64)?.into_vec()
+        // Flip CRC byte -> empty fallback
+        let jp_bad = jp_raw.view_of().to_vec()
+        jp_bad[jp_bad.len() - 1u64] = jp_bad[jp_bad.len() - 1u64] ^ 0xffu8
+        std.sys.Fs.write(jp_path, jp_bad)?
+        assert load_prev_layer_diffs_file(dir).len() == 0u64
+        // Truncate -> empty fallback
+        std.sys.Fs.write(jp_path, std.slice.to_vec(jp_raw.view_of()[0u64..8u64]))?
+        assert load_prev_layer_diffs_file(dir).len() == 0u64
+
+        // B. `boot_checkpoint.bin` parity, incremental tail catch-up, forked blockhash, & corruption!
+        let cfg = ServerConfig.default_with_dir(dir)
+        let s = StateServer.open(cfg)?
+        let alt_key = rs_key(0x55u8, 1u64)
+        let alt_target = rs_key(0x56u8, 2u64)
+        let alt_acc = codec.StoredAccount { lamports: 1_000_000u64, owner: codec.ALT_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: rs_make_alt_account_data([alt_target]) }
+        let lth = hash.LtHash.identity()
+        lth.add_account(alt_key.bytes, alt_acc.owner.bytes, alt_acc.lamports, false, alt_acc.data.view_of())
+        s.rpc_ctx.store.write_base_shard(accounts.key_shard(alt_key), [(alt_key, alt_acc)])?
+        s.rpc_ctx.store.commit_full_base(500u64, lth)?
+        s.rpc_ctx.exact = tap.ExactState.new(500u64, 500u64)
+        s.rpc_ctx.exact.seed_full_accounts([alt_key])
+        s.rpc_ctx.bank_state.slot = 500u64
+
+        let bh500 = rs_key(0x60u8, 500u64)
+        let bh501 = rs_key(0x60u8, 501u64)
+        let bh502 = rs_key(0x60u8, 502u64)
+        let bh503 = rs_key(0x60u8, 503u64)
+        s.ingest_btap_frame(tap.TapFrame.Block { slot: 500u64, parent_slot: 499u64, block_time: 1_760_000_500i64, blockhash: bh500, txs: [] })?
+        s.ingest_btap_frame(tap.TapFrame.Block {
+            slot: 501u64, parent_slot: 500u64, block_time: 1_760_000_501i64, blockhash: bh501,
+            txs: [rs_make_v0_alt_tx(rs_sig(501u64, 0u32), k1, bh500, alt_key, 0u8)],
+        })?
+        s.ingest_btap_frame(tap.TapFrame.Block {
+            slot: 502u64, parent_slot: 501u64, block_time: 1_760_000_502i64, blockhash: bh502,
+            txs: [rs_make_transfer_with_cu_tx(rs_sig(502u64, 0u32), k1, k2, bh501, 10_000u64, 25_000u64)],
+        })?
+        s.flush_all()
+
+        // Append one MORE block (503) directly to history AFTER the checkpoint (simulating crash tail)!
+        let raw503 = rs_make_transfer_with_cu_tx(rs_sig(503u64, 0u32), k2, k1, bh502, 5_000u64, 50_000u64)
+        er_record_block(mut s.rpc_ctx.hist, 503u64, 502u64, bh503, [(0u32, rs_sig(503u64, 0u32), raw503)])
+        s.rpc_ctx.hist.flush()?
+
+        // Reopen: 501 & 502 come from `boot_checkpoint.bin`, 503 comes from incremental tail!
+        let s_warm = StateServer.open(cfg)?
+        assert s_warm.rpc_ctx.exact.contiguous_slot == 503u64
+        assert s_warm.rpc_ctx.exact.tip_slot == 503u64
+        assert s_warm.rpc_ctx.exact.is_touched(k1)
+        assert s_warm.rpc_ctx.exact.is_touched(k2)
+        assert s_warm.rpc_ctx.exact.is_touched(alt_target) // ALT target resolved & preserved!
+        assert s_warm.rpc_ctx.exact.layer_fit(500u64, 503u64) == tap.LayerFit.Clean
+        assert s_warm.fee_oracle.blocks.len() == 4u64
+
+        // Corrupt `boot_checkpoint.bin` -> MUST fall back cleanly to history and produce IDENTICAL state!
+        let bc_path = std.path.join(dir, BOOT_CHECKPOINT_FILE)
+        std.sys.Fs.write(bc_path, b"BBC1corrupt_garbage_bytes")?
+        let s_cold = StateServer.open(cfg)?
+        assert s_cold.rpc_ctx.exact.contiguous_slot == 503u64
+        assert s_cold.rpc_ctx.exact.is_touched(k1)
+        assert s_cold.rpc_ctx.exact.is_touched(k2)
+        assert s_cold.rpc_ctx.exact.is_touched(alt_target)
+        assert s_cold.rpc_ctx.exact.layer_fit(500u64, 503u64) == tap.LayerFit.Clean
+        assert s_cold.fee_oracle.blocks.len() == 4u64
+    }
+}
+
+// ============================================================================
+// Test 4: 16,384-Block On-Disk Boot Benchmark (BEFORE vs AFTER)
+// ============================================================================
+
+test "restart_state: 16,384-block history boot benchmark BEFORE vs AFTER" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = rs_test_temp_dir("bench_16384")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let total_blocks = BOOT_BLOCKS_BACK // 16,384 blocks!
+        let exact_slot = 10_000u64
+        let tip_slot = exact_slot + total_blocks
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        let s = StateServer.open(cfg)?
+        // Disable auto active-run flush during fixture generation to keep setup fast; seal/flush at end.
+        s.rpc_ctx.hist.set_chain_delta_compact_interval(20_000u64)
+        s.rpc_ctx.hist.set_active_flush_threshold(20_000u64, 2_000_000u64)
+
+        let alt_key = rs_key(0x70u8, 1u64)
+        let alt_addrs: Vec<codec.Key> = []
+        for ai in 0u64..8u64 { alt_addrs.push(rs_key(0x71u8, ai)) }
+        let alt_acc = codec.StoredAccount {
+            lamports: 2_000_000u64, owner: codec.ALT_PROGRAM_ID, executable: false, rent_epoch: 0u64,
+            data: rs_make_alt_account_data(alt_addrs.view_of()),
+        }
+        let lth = hash.LtHash.identity()
+        lth.add_account(alt_key.bytes, alt_acc.owner.bytes, alt_acc.lamports, false, alt_acc.data.view_of())
+        s.rpc_ctx.store.write_base_shard(accounts.key_shard(alt_key), [(alt_key, alt_acc)])?
+        s.rpc_ctx.store.commit_full_base(exact_slot, lth)?
+        s.rpc_ctx.exact = tap.ExactState.new(exact_slot, exact_slot)
+        s.rpc_ctx.exact.seed_full_accounts([alt_key])
+        s.rpc_ctx.bank_state.slot = exact_slot
+        s.rpc_ctx.bank_state.block_height = exact_slot
+
+        // Write 16,384 realistic blocks (each with 2 transfers + 4 V0 ALT lookup txs = 98,304 txs,
+        // 65,536 ALT lookups across 16,384 on-disk blocks in HistoryStore volumes).
+        let bh_prev = rs_key(0x75u8, exact_slot)
+        let payer_pool: Vec<codec.Key> = []
+        for pi in 0u64..32u64 { payer_pool.push(rs_key(0x72u8, pi)) }
+        let recip_pool: Vec<codec.Key> = []
+        for ri in 0u64..32u64 { recip_pool.push(rs_key(0x73u8, ri)) }
+
+        for i in 1u64..(total_blocks + 1u64) {
+            let sl = exact_slot + i
+            let bh = rs_key(0x75u8, sl)
+            let p = payer_pool[i % 32u64]
+            let r = recip_pool[(i * 7u64) % 32u64]
+            let s0 = rs_sig(sl, 0u32)
+            let s1 = rs_sig(sl, 1u32)
+            let s2 = rs_sig(sl, 2u32)
+            let s3 = rs_sig(sl, 3u32)
+            let s4 = rs_sig(sl, 4u32)
+            let s5 = rs_sig(sl, 5u32)
+            let raw0 = rs_make_transfer_with_cu_tx(s0, p, r, bh_prev, 1_000u64, 10_000u64 + (i % 500u64))
+            let raw1 = rs_make_v0_alt_tx(s1, p, bh_prev, alt_key, (i % 8u64).to_u8())
+            let raw2 = rs_make_v0_alt_tx(s2, p, bh_prev, alt_key, ((i + 1u64) % 8u64).to_u8())
+            let raw3 = rs_make_v0_alt_tx(s3, p, bh_prev, alt_key, ((i + 2u64) % 8u64).to_u8())
+            let raw4 = rs_make_v0_alt_tx(s4, p, bh_prev, alt_key, ((i + 3u64) % 8u64).to_u8())
+            let raw5 = rs_make_transfer_with_cu_tx(s5, r, p, bh_prev, 500u64, 20_000u64 + (i % 500u64))
+            let blk = history.StoredBlockRecord {
+                slot: sl,
+                parent_slot: sl - 1u64,
+                blockhash: bh,
+                parent_blockhash: bh_prev,
+                block_time: .Some(1_760_000_000i64 + i.to_i64()),
+                block_height: sl,
+                total_tx_count: 6u32,
+                generation: 1u32,
+                txs: [
+                    history.StoredTxRecord { rank: 0u32, signature: s0, raw_tx: raw0, has_memo: false },
+                    history.StoredTxRecord { rank: 1u32, signature: s1, raw_tx: raw1, has_memo: false },
+                    history.StoredTxRecord { rank: 2u32, signature: s2, raw_tx: raw2, has_memo: false },
+                    history.StoredTxRecord { rank: 3u32, signature: s3, raw_tx: raw3, has_memo: false },
+                    history.StoredTxRecord { rank: 4u32, signature: s4, raw_tx: raw4, has_memo: false },
+                    history.StoredTxRecord { rank: 5u32, signature: s5, raw_tx: raw5, has_memo: false },
+                ],
+            }
+            s.rpc_ctx.hist.put_block(blk, [(p, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]), (r, [0u32, 5u32])])?
+            let wkeys: [codec.Key; 6] = [
+                p,
+                r,
+                alt_addrs[i % 8u64],
+                alt_addrs[(i + 1u64) % 8u64],
+                alt_addrs[(i + 2u64) % 8u64],
+                alt_addrs[(i + 3u64) % 8u64],
+            ]
+            s.rpc_ctx.exact.record_block(sl, sl - 1u64, bh, wkeys, true)
+            if i + 150u64 > total_blocks {
+                s.fee_oracle.record_block(sl, .Some((1_760_000_000u64 + i) * 1000u64), 6u64, [
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 10_000u64 + (i % 500u64), writable_accounts: [p, r] },
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 0u64, writable_accounts: [p, alt_addrs[i % 8u64]] },
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 0u64, writable_accounts: [p, alt_addrs[(i + 1u64) % 8u64]] },
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 0u64, writable_accounts: [p, alt_addrs[(i + 2u64) % 8u64]] },
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 0u64, writable_accounts: [p, alt_addrs[(i + 3u64) % 8u64]] },
+                    rpc_chain.FeeTxSample { micro_lamports_per_cu: 20_000u64 + (i % 500u64), writable_accounts: [r, p] },
+                ])
+            }
+            bh_prev = bh
+        }
+        s.rpc_ctx.idx.rebuild_from_accounts(s.rpc_ctx.store)?
+        s.rpc_ctx.idx.save()?
+        s.flush_all()
+
+        // 1. Measure BEFORE (legacy sequential store open + uncached `hist.get_block` 16,384-block
+        //    replay + legacy `seed_initial_recent_blocks` with disk reads).
+        let t_before = std.sys.Clock.now()
+        let store_legacy = accounts.AccountStore.open(std.path.join(dir, "accounts"))?
+        let idx_legacy = index.IndexStore.open(std.path.join(dir, "indexes"))?
+        let hist_legacy = history.HistoryStore.open(std.path.join(dir, "history"), 0u64)?
+        let exact_legacy = restore_exact_and_prints(dir, std.path.join(dir, "accounts"), mut store_legacy, exact_slot, exact_slot, exact_slot)
+        let fee_legacy = rpc_chain.FeeOracle.new()
+        let t_before_rep = std.sys.Clock.now()
+        boot_replay_legacy_for_bench(exact_slot, store_legacy, mut hist_legacy, mut exact_legacy, mut fee_legacy)
+        let legacy_recent = seed_recent_blocks_legacy_for_bench(mut hist_legacy)
+        let before_replay_ms = std.sys.Clock.now().saturating_sub(t_before_rep) / 1_000_000u64
+        let before_ms = std.sys.Clock.now().saturating_sub(t_before) / 1_000_000u64
+        let _ = idx_legacy.slot
+        assert exact_legacy.contiguous_slot == tip_slot
+        assert legacy_recent.len() == MT_RECENT_BLOCKS_CAP
+
+        // 2. Measure AFTER (warm restart with `boot_checkpoint.bin` + RAM `seed_initial_recent_blocks` + parallel open)!
+        let t_warm = std.sys.Clock.now()
+        let s_warm = StateServer.open_parallel(cfg)?
+        let warm_recent = seed_initial_recent_blocks(mut s_warm.rpc_ctx.hist)
+        let warm_ms = std.sys.Clock.now().saturating_sub(t_warm) / 1_000_000u64
+        assert s_warm.rpc_ctx.exact.contiguous_slot == tip_slot
+        assert s_warm.rpc_ctx.exact.tip_slot == tip_slot
+        assert s_warm.rpc_ctx.exact.is_touched(alt_addrs[0])
+        assert s_warm.rpc_ctx.exact.is_touched(payer_pool[0])
+        assert s_warm.rpc_ctx.exact.layer_fit(exact_slot, tip_slot) == tap.LayerFit.Clean
+        assert warm_recent.len() == MT_RECENT_BLOCKS_CAP
+        assert warm_recent[0].slot == tip_slot
+
+        // Measure pure replay + seed_recent_blocks delta (excluding constant store open).
+        let exact_w2 = tap.ExactState.new(exact_slot, exact_slot)
+        let fee_w2 = rpc_chain.FeeOracle.new()
+        let t_wrep = std.sys.Clock.now()
+        let wstats = boot_replay_history_fast_parallel(dir, exact_slot, s_warm.rpc_ctx.store, s_warm.rpc_ctx.hist, mut exact_w2, mut fee_w2, BOOT_FALLBACK_THREADS)
+        let _ = seed_initial_recent_blocks(mut s_warm.rpc_ctx.hist)
+        let warm_replay_ms = std.sys.Clock.now().saturating_sub(t_wrep) / 1_000_000u64
+        assert wstats.checkpoint_loaded
+        assert wstats.restored_exact_blocks == total_blocks
+        assert wstats.replayed_blocks == 0u64
+
+        // 3. Measure AFTER (cold crash fallback: remove `boot_checkpoint.bin` -> fast parallel no-names cached-ALT fallback)!
+        let _ = try std.sys.Fs.remove(std.path.join(dir, BOOT_CHECKPOINT_FILE))
+        let t_cold = std.sys.Clock.now()
+        let s_cold = StateServer.open_parallel(cfg)?
+        let cold_recent = seed_initial_recent_blocks(mut s_cold.rpc_ctx.hist)
+        let cold_ms = std.sys.Clock.now().saturating_sub(t_cold) / 1_000_000u64
+        assert s_cold.rpc_ctx.exact.contiguous_slot == tip_slot
+        assert s_cold.rpc_ctx.exact.is_touched(alt_addrs[0])
+        assert s_cold.rpc_ctx.exact.is_touched(payer_pool[0])
+        assert cold_recent.len() == MT_RECENT_BLOCKS_CAP
+
+        let exact_c2 = tap.ExactState.new(exact_slot, exact_slot)
+        let fee_c2 = rpc_chain.FeeOracle.new()
+        let t_crep = std.sys.Clock.now()
+        let cstats = boot_replay_history_fast_parallel(dir, exact_slot, s_cold.rpc_ctx.store, s_cold.rpc_ctx.hist, mut exact_c2, mut fee_c2, BOOT_FALLBACK_THREADS)
+        let _ = seed_initial_recent_blocks(mut s_cold.rpc_ctx.hist)
+        let cold_replay_ms = std.sys.Clock.now().saturating_sub(t_crep) / 1_000_000u64
+        assert !cstats.checkpoint_loaded
+        assert cstats.replayed_blocks == total_blocks
+
+        std.sys.Stdio.eprintln(
+            "BENCH 16,384 blocks: BEFORE(total=${before_ms}ms replay+seed=${before_replay_ms}ms) AFTER_WARM(total=${warm_ms}ms replay+seed=${warm_replay_ms}ms) AFTER_COLD(total=${cold_ms}ms replay+seed=${cold_replay_ms}ms)",
+        )
+        // Warm restart MUST be dramatically faster than legacy 16,384-block replay and well under 10s!
+        assert warm_replay_ms < before_replay_ms
+        assert warm_ms < before_ms
+        assert warm_ms < 10_000u64
+        assert cold_ms < 10_000u64
+    }
+}
+
+// ============================================================================
+// Test 5: Full Graceful `run_server_loop_with_control` Stop/Restart + `REPLAY_URL` Intact
+// ============================================================================
+
+priv linear struct WaitSlotStopArg {
+    port_rx: std.sync.Receiver<u16>
+    rule_lock: std.sync.Shared<std.sync.Mutex<MockEngineRule>>
+    target_asked_slot: u64
+    stop: evloop.StopFlag
+}
+
+priv fn release_wait_slot_stop_arg(move arg: WaitSlotStopArg) {
+    let WaitSlotStopArg { port_rx, rule_lock, target_asked_slot: _, stop } = move arg
+    port_rx.release()
+    std.sync.Shared.release_mutex(move rule_lock)
+    stop.release()
+}
+
+priv fn wait_slot_stop_entry(move arg: WaitSlotStopArg) -> bool needs { std.sys.Clock } {
+    let WaitSlotStopArg { port_rx, rule_lock, target_asked_slot, stop } = move arg
+    defer port_rx.release()
+    defer std.sync.Shared.release_mutex(move rule_lock)
+    defer stop.release()
+    let _ = port_rx.recv_timeout(5_000_000_000u64)
+    let dl = std.sys.Clock.now().saturating_add(8_000_000_000u64)
+    let saw = false
+    while std.sys.Clock.now() < dl {
+        saw = rule_lock.with_mutex { r =>
+            let found = false
+            for i in 0u64..r.requests.len() {
+                if r.requests[i].0 == target_asked_slot { found = true; break }
+            }
+            found
+        }
+        if saw { break }
+        rs_sleep_ms(25u64)
+    }
+    // Brief grace window so `engine-listener` finishes inserting the frame into `waiting_lock`.
+    rs_sleep_ms(60u64)
+    stop.trigger()
+    saw
+}
+
+test "restart_state: graceful server stop persists waiting_frames.bin + boot_checkpoint.bin and preserves REPLAY_URL stand-in" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = rs_test_temp_dir("graceful_replay_restart")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let x0 = 5_000u64
+        let s1 = 5_001u64
+        let s2 = 5_002u64
+        let s3 = 5_003u64
+        let payer = rs_key(0x91u8, 1u64)
+        let recip = rs_key(0x92u8, 2u64)
+        let bh0 = rs_key(0x93u8, x0)
+        let bh1 = rs_key(0x93u8, s1)
+        let bh2 = rs_key(0x93u8, s2)
+        let bh3 = rs_key(0x93u8, s3)
+        let sig1 = rs_sig(s1, 0u32)
+        let sig2 = rs_sig(s2, 0u32)
+        let sig3 = rs_sig(s3, 0u32)
+        let raw1 = rs_make_transfer_with_cu_tx(sig1, payer, recip, bh0, 10_000u64, 5_000u64)
+        let raw2 = rs_make_transfer_with_cu_tx(sig2, payer, recip, bh1, 10_000u64, 5_000u64)
+        let raw3 = rs_make_transfer_with_cu_tx(sig3, payer, recip, bh2, 10_000u64, 5_000u64)
+
+        // Seed store at X0 + 3 canonical blocks (s1, s2, s3) on disk.
+        let cfg0 = ServerConfig.default_with_dir(dir)
+        let s0 = StateServer.open(cfg0)?
+        let p_acc = codec.StoredAccount { lamports: 1_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let r_acc = codec.StoredAccount { lamports: 50_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let lth = hash.LtHash.identity()
+        lth.add_account(payer.bytes, p_acc.owner.bytes, p_acc.lamports, false, [])
+        lth.add_account(recip.bytes, r_acc.owner.bytes, r_acc.lamports, false, [])
+        s0.rpc_ctx.store.write_base_shard(accounts.key_shard(payer), [(payer, p_acc)])?
+        s0.rpc_ctx.store.write_base_shard(accounts.key_shard(recip), [(recip, r_acc)])?
+        s0.rpc_ctx.store.commit_full_base(x0, lth)?
+        s0.rpc_ctx.idx.rebuild_from_accounts(s0.rpc_ctx.store)?
+        s0.rpc_ctx.idx.save()?
+        s0.rpc_ctx.exact = tap.ExactState.new(x0, x0)
+        s0.rpc_ctx.exact.seed_full_accounts([payer, recip])
+        s0.rpc_ctx.bank_state.slot = x0
+        s0.rpc_ctx.bank_state.block_height = x0
+        er_record_block(mut s0.rpc_ctx.hist, s1, x0, bh1, [(0u32, sig1, raw1)])
+        er_record_block(mut s0.rpc_ctx.hist, s2, s1, bh2, [(0u32, sig2, raw2)])
+        er_record_block(mut s0.rpc_ctx.hist, s3, s2, bh3, [(0u32, sig3, raw3)])
+        s0.rpc_ctx.exact.record_block(s1, x0, bh1, [payer, recip], true)
+        s0.rpc_ctx.exact.record_block(s2, s1, bh2, [payer, recip], true)
+        s0.rpc_ctx.exact.record_block(s3, s2, bh3, [payer, recip], true)
+        s0.flush_all()
+
+        // Run #1: mock primary engine serves s1 & s2 (NOT s3 yet).
+        let eff1 = er_make_bres_effect(0u32, 1_000_000u64, 50_000u64, 985_000u64, 60_000u64, 5_000u64, .None, .Some([b"Program log: run1 s1".to_vec()]))
+        let eff2 = er_make_bres_effect(0u32, 985_000u64, 60_000u64, 970_000u64, 70_000u64, 5_000u64, .None, .Some([b"Program log: run1 s2".to_vec()]))
+        let eff3 = er_make_bres_effect(0u32, 970_000u64, 70_000u64, 955_000u64, 80_000u64, 5_000u64, .None, .Some([b"Program log: replay s3".to_vec()]))
+
+        let prim_rule = MockEngineRule {
+            frames: [
+                (s1, tap.encode_bres_frame(2u8, x0, 0u64, s1, x0, bh1, [(sig1, eff1)])),
+                (s2, tap.encode_bres_frame(2u8, x0, 0u64, s2, s1, bh2, [(sig2, eff2)])),
+            ],
+            initial_404s: Map.new(),
+            redirect_slot: .None,
+            response_delay_ms: 0u64,
+            requests: [],
+            peak_concurrent: 0u64,
+            total_requests: 0u64,
+        }
+        let cfg1 = ServerConfig.default_with_dir(dir)
+        cfg1.host = "127.0.0.1"
+        cfg1.port = 0u16
+        cfg1.state_effects = true
+        let srv1 = StateServer.open_parallel(cfg1)?
+
+        let prim_lock = std.sync.Shared.new_mutex(move prim_rule)
+        let prim_stop = evloop.StopFlag.new()
+        let (prim_port, prim_th) = er_start_mock_engine(prim_lock, prim_stop)
+        srv1.config.node_url = "http://127.0.0.1:${prim_port}"
+        let srv1_stop = evloop.StopFlag.new()
+        let port1_ch = std.sync.Channel.new<u16>(2u64)
+        let port1_rx = port1_ch.with_receiver { r => r.share() }
+        let coord1_th: Option<std.sys.Thread<bool>> = match std.sys.Thread.spawn(
+            WaitSlotStopArg {
+                port_rx: move port1_rx,
+                rule_lock: prim_lock.share(),
+                target_asked_slot: s2,
+                stop: srv1_stop.share(),
+            },
+            std.sys.Thread.Options { name: .Some("coord-run1"), stack_bytes: .None },
+            wait_slot_stop_entry,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_wait_slot_stop_arg(move ret)
+                .None
+            },
+        }
+        let res1 = try run_server_loop_with_control(mut srv1, srv1_stop, .Some(port1_ch.sink()))
+        srv1_stop.release()
+        let saw1 = match move coord1_th { .Some(t) => t.join(), .None => false }
+        port1_ch.release()
+        prim_stop.trigger()
+        er_join_opt_thread(move prim_th)
+        std.sync.Shared.release_mutex(move prim_lock)
+        prim_stop.release()
+        assert res1.is_ok()
+        assert saw1
+
+        // Verify graceful shutdown automatically persisted BOTH `waiting_frames.bin` (with s1 & s2)
+        // AND `boot_checkpoint.bin`!
+        assert (try std.sys.Fs.stat(std.path.join(dir, WAITING_FRAMES_FILE))).is_ok()
+        assert (try std.sys.Fs.stat(std.path.join(dir, BOOT_CHECKPOINT_FILE))).is_ok()
+        let check_hist = history.HistoryStore.open(std.path.join(dir, "history"), 0u64)?
+        let (restored_w, wrep) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, x0, check_hist)
+        assert wrep.restored_frames == 2u64
+        assert restored_w.contains(s1)
+        assert restored_w.contains(s2)
+
+        // Run #2: primary `NODE_URL` is unreachable/broken (port 1), while `REPLAY_URL` serves s3!
+        // Proves: (a) s1 & s2 restored from `waiting_frames.bin`, (b) `REPLAY_URL` stand-in
+        // seamlessly fetches s3 after restart, and (c) graceful stop saves all 3 frames [s1, s2, s3]!
+        let rep_rule = MockEngineRule {
+            frames: [
+                (s3, tap.encode_bres_frame(2u8, x0, 0u64, s3, s2, bh3, [(sig3, eff3)])),
+            ],
+            initial_404s: Map.new(),
+            redirect_slot: .None,
+            response_delay_ms: 0u64,
+            requests: [],
+            peak_concurrent: 0u64,
+            total_requests: 0u64,
+        }
+        let cfg2 = ServerConfig.default_with_dir(dir)
+        cfg2.host = "127.0.0.1"
+        cfg2.port = 0u16
+        cfg2.node_url = "http://127.0.0.1:1"
+        cfg2.state_effects = true
+        let srv2 = StateServer.open_parallel(cfg2)?
+
+        let rep_lock = std.sync.Shared.new_mutex(move rep_rule)
+        let rep_stop = evloop.StopFlag.new()
+        let (rep_port, rep_th) = er_start_mock_engine(rep_lock, rep_stop)
+        srv2.config.replay_url = "http://127.0.0.1:${rep_port}"
+        let srv2_stop = evloop.StopFlag.new()
+        let port2_ch = std.sync.Channel.new<u16>(2u64)
+        let port2_rx = port2_ch.with_receiver { r => r.share() }
+        let coord2_th: Option<std.sys.Thread<bool>> = match std.sys.Thread.spawn(
+            WaitSlotStopArg {
+                port_rx: move port2_rx,
+                rule_lock: rep_lock.share(),
+                target_asked_slot: s3,
+                stop: srv2_stop.share(),
+            },
+            std.sys.Thread.Options { name: .Some("coord-run2"), stack_bytes: .None },
+            wait_slot_stop_entry,
+        ) {
+            .Ok(t) => .Some(move t),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                release_wait_slot_stop_arg(move ret)
+                .None
+            },
+        }
+        let res2 = try run_server_loop_with_control(mut srv2, srv2_stop, .Some(port2_ch.sink()))
+        srv2_stop.release()
+        let saw2 = match move coord2_th { .Some(t) => t.join(), .None => false }
+        port2_ch.release()
+        rep_stop.trigger()
+        er_join_opt_thread(move rep_th)
+        std.sync.Shared.release_mutex(move rep_lock)
+        rep_stop.release()
+        assert res2.is_ok()
+        assert saw2
+
+        // After Run #2 stops, `waiting_frames.bin` MUST contain ALL 3 frames [s1, s2, s3]!
+        let (final_w, final_rep) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, x0, check_hist)
+        assert final_rep.restored_frames == 3u64
+        assert final_w.contains(s1)
+        assert final_w.contains(s2)
+        assert final_w.contains(s3)
+    }
+}
+
+// ============================================================================
+// Test 6: Regression — Multi-Layer Overlay Composition (`X0 -> X1 -> X2`)
+// ============================================================================
+
+test "restart_state: multi-layer PrevLayerDiffStore does not leak L1-created Mint or ALT backwards into X0 overlay" {
+    provide { std.sys.Host } {
+        let dir = rs_test_temp_dir("multilayer_overlay_noleak")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let k_mint = rs_key(0xA1u8, 1u64)
+        let k_alt = rs_key(0xA2u8, 2u64)
+        let k_acct = rs_key(0xA3u8, 3u64)
+        let alt_t0 = rs_key(0xA4u8, 1u64)
+        let alt_t1 = rs_key(0xA4u8, 2u64)
+
+        // L1 (100 -> 110): k_mint, k_alt, k_acct did NOT exist at X0 = 100.
+        let diff_l1 = build_prev_layer_diff_from_old_rows(
+            100u64, 110u64, 100u64, 100u64, true, [],
+            [(k_mint, .None), (k_alt, .None), (k_acct, .None)],
+            .None,
+        )
+
+        // L2 (110 -> 120): modifies k_mint, extends k_alt, closes k_acct.
+        let mint_110 = codec.StoredAccount {
+            lamports: 1_461_600u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: rs_make_spl_mint_data(6u8),
+        }
+        let alt_110 = codec.StoredAccount {
+            lamports: 2_000_000u64,
+            owner: codec.ALT_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: rs_make_alt_account_data([alt_t0]),
+        }
+        let acct_110 = codec.StoredAccount {
+            lamports: 5_000_000u64,
+            owner: codec.SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: [],
+        }
+        let diff_l2 = build_prev_layer_diff_from_old_rows(
+            110u64, 120u64, 100u64, 100u64, true, [],
+            [
+                (k_mint, .Some(accounts.clone_stored_account(mint_110))),
+                (k_alt, .Some(accounts.clone_stored_account(alt_110))),
+                (k_acct, .Some(accounts.clone_stored_account(acct_110))),
+            ],
+            .None,
+        )
+
+        let store = accounts.AccountStore.open(std.path.join(dir, "accounts"))?
+        let alt_120 = codec.StoredAccount {
+            lamports: 2_000_000u64,
+            owner: codec.ALT_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: rs_make_alt_account_data([alt_t0, alt_t1]),
+        }
+        let lth = hash.LtHash.identity()
+        lth.add_account(k_mint.bytes, mint_110.owner.bytes, mint_110.lamports, false, mint_110.data.view_of())
+        lth.add_account(k_alt.bytes, alt_120.owner.bytes, alt_120.lamports, false, alt_120.data.view_of())
+        store.write_base_shard(accounts.key_shard(k_mint), [(k_mint, accounts.clone_stored_account(mint_110))])?
+        store.write_base_shard(accounts.key_shard(k_alt), [(k_alt, accounts.clone_stored_account(alt_120))])?
+        store.commit_full_base(120u64, lth)?
+
+        let pstore = PrevLayerDiffStore.new()
+        pstore.push_diff(move diff_l1)
+        pstore.push_diff(move diff_l2)
+        save_prev_layer_diffs_file(dir, pstore)?
+
+        let loaded = load_prev_layer_diffs_file(dir)
+        let ovs = loaded.valid_chain_for(120u64, 100u64, 0u64)
+        assert ovs.len() == 2u64
+        let ov1 = ovs.pop()?
+        let ov0 = ovs.pop()?
+        assert ov0.prev_slot == 100u64
+        assert ov1.prev_slot == 110u64
+
+        let view120 = store.view()
+        assert ov1.stands.get_cloned(k_acct) == .Some(tap.Stand.sol(5_000_000u64))
+        let ov1_opt: Option<PrevLayerStandOverlay> = .Some(move ov1)
+        assert eng_lookup_decimals_in_view_or_overlay(k_mint, view120, ov1_opt) == .Some(6u8)
+        let alt110_got = eng_lookup_alt_in_view_or_overlay(k_alt, view120, ov1_opt)
+        assert alt110_got.len() == 1u64 && alt110_got[0] == alt_t0
+
+        // X0 = 100 overlay MUST show all three as non-existent (zero leak from L2!).
+        assert ov0.stands.get_cloned(k_acct) == .Some(tap.Stand.empty())
+        assert ov0.stands.get_cloned(k_mint) == .Some(tap.Stand.empty())
+        assert ov0.stands.get_cloned(k_alt) == .Some(tap.Stand.empty())
+        let ov0_opt: Option<PrevLayerStandOverlay> = .Some(move ov0)
+        assert eng_lookup_decimals_in_view_or_overlay(k_mint, view120, ov0_opt).is_none()
+        assert eng_lookup_alt_in_view_or_overlay(k_alt, view120, ov0_opt).is_empty()
+    }
+}
+
+// ============================================================================
+// Test 7: Regression — Stale `boot_checkpoint.bin` Rejected on `exact_slot` Mismatch
+// ============================================================================
+
+test "restart_state: stale boot_checkpoint.bin from older exact_slot is rejected and falls back cleanly" {
+    provide { std.sys.Host } {
+        let dir = rs_test_temp_dir("stale_boot_cp")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let payer = rs_key(0xB1u8, 1u64)
+        let alt_key = rs_key(0xB2u8, 2u64)
+        let alt_target = rs_key(0xB3u8, 42u64)
+
+        let store = accounts.AccountStore.open(std.path.join(dir, "accounts"))?
+        let payer_acc = codec.StoredAccount {
+            lamports: 10_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [],
+        }
+        let lth0 = hash.LtHash.identity()
+        lth0.add_account(payer.bytes, payer_acc.owner.bytes, payer_acc.lamports, false, [])
+        store.write_base_shard(accounts.key_shard(payer), [(payer, accounts.clone_stored_account(payer_acc))])?
+        store.commit_full_base(1_000u64, lth0)?
+
+        let hist = history.HistoryStore.open(std.path.join(dir, "history"), 0u64)?
+        for slot in 1_001u64..=1_040u64 {
+            let bh = rs_key(0xB4u8, slot)
+            let sig = rs_sig(slot, 0u32)
+            let raw_tx = if slot == 1_040u64 {
+                rs_make_v0_alt_tx(sig, payer, bh, alt_key, 0u8)
+            } else {
+                er_make_transfer_tx(sig, payer, rs_key(0xB5u8, slot), bh, 1_000u64)
+            }
+            er_record_block(mut hist, slot, slot - 1u64, bh, [(0u32, sig, move raw_tx)])
+        }
+        hist.flush()?
+
+        // At exact_slot = 1000, ALT is absent -> slot 1040 is open, contiguous_slot = 1039.
+        let ex_1000 = tap.ExactState.new(1_000u64, 1_000u64)
+        ex_1000.set_full_slot(1_000u64)
+        let fee_1000 = rpc_chain.FeeOracle.new()
+        let _ = boot_replay_history_fast(dir, 1_000u64, store, hist, mut ex_1000, mut fee_1000)
+        assert ex_1000.copy_open_blocks().len() == 1u64
+        assert ex_1000.contiguous_slot == 1_039u64
+        save_boot_checkpoint_file(dir, ex_1000, fee_1000, hist)?
+
+        // Simulate rollback/layer advance moving AccountStore to exact_slot = 1030 (with ALT created!).
+        let alt_acc = codec.StoredAccount {
+            lamports: 2_000_000u64, owner: codec.ALT_PROGRAM_ID, executable: false, rent_epoch: 0u64,
+            data: rs_make_alt_account_data([alt_target]),
+        }
+        let lth1 = hash.LtHash.identity()
+        lth1.add_account(payer.bytes, payer_acc.owner.bytes, payer_acc.lamports, false, [])
+        lth1.add_account(alt_key.bytes, alt_acc.owner.bytes, alt_acc.lamports, false, alt_acc.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 1_000u64,
+            slot: 1_030u64,
+            changes: [accounts.AccountChange { key: alt_key, account: .Some(move alt_acc) }],
+            expected_lthash: .Some(lth1),
+        })?
+
+        // Boot at exact_slot = 1030 with stale boot_checkpoint.bin (exact_slot = 1000):
+        // MUST reject & remove stale checkpoint, resolve ALT cleanly -> contiguous_slot = 1040, 0 open blocks!
+        let ex_1030 = tap.ExactState.new(1_030u64, 1_000u64)
+        ex_1030.set_full_slot(1_000u64)
+        let fee_1030 = rpc_chain.FeeOracle.new()
+        let rep = boot_replay_history_fast(dir, 1_030u64, store, hist, mut ex_1030, mut fee_1030)
+        assert !rep.checkpoint_loaded
+        assert ex_1030.contiguous_slot == 1_040u64
+        assert ex_1030.copy_open_blocks().is_empty()
+        assert ex_1030.written_slot(alt_target) == .Some(1_040u64)
+        assert (try std.sys.Fs.stat(std.path.join(dir, BOOT_CHECKPOINT_FILE))).is_err()
+    }
+}
+
+// ============================================================================
+// Test 8: Regression — Unjudged Window Hydrates FirstWordStore, Fetches Missing/Forked Slot,
+//         and Proves Full Window + Clamps Future `last_judged_exact` on Rewound Store
+// ============================================================================
+
+test "restart_state: unjudged pre-restart window hydrates FirstWordStore, fetches missing/forked slot, and proves full window" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = rs_test_temp_dir("unjudged_window_missing_slot")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let payer = rs_key(0xC1u8, 1u64)
+        let dst = rs_key(0xC2u8, 2u64)
+
+        let store = accounts.AccountStore.open(std.path.join(dir, "accounts"))?
+        let payer_100 = codec.StoredAccount { lamports: 10_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let dst_100 = codec.StoredAccount { lamports: 1_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let payer_200 = codec.StoredAccount { lamports: 8_990_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let dst_200 = codec.StoredAccount { lamports: 2_000_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 0u64, data: [] }
+        let sys_acc = codec.StoredAccount { lamports: 1u64, owner: codec.SYSTEM_PROGRAM_ID, executable: true, rent_epoch: 0u64, data: [] }
+        let lth = hash.LtHash.identity()
+        lth.add_account(payer.bytes, payer_200.owner.bytes, payer_200.lamports, false, [])
+        lth.add_account(dst.bytes, dst_200.owner.bytes, dst_200.lamports, false, [])
+        lth.add_account(codec.SYSTEM_PROGRAM_ID.bytes, sys_acc.owner.bytes, sys_acc.lamports, true, [])
+        store.write_base_shard(accounts.key_shard(codec.SYSTEM_PROGRAM_ID), [(codec.SYSTEM_PROGRAM_ID, sys_acc)])?
+        store.write_base_shard(accounts.key_shard(payer), [(payer, accounts.clone_stored_account(payer_200))])?
+        store.write_base_shard(accounts.key_shard(dst), [(dst, accounts.clone_stored_account(dst_200))])?
+        store.commit_full_base(200u64, lth)?
+
+        let idx = index.IndexStore.open(std.path.join(dir, "indexes"))?
+        idx.rebuild_from_accounts(store)?
+
+        let hist = history.HistoryStore.open(std.path.join(dir, "history"), 0u64)?
+        let bh150 = rs_key(0xC3u8, 150u64)
+        let bh180 = rs_key(0xC3u8, 180u64)
+        let bh180_fork = rs_key(0xCEu8, 180u64)
+        let bh200 = rs_key(0xC3u8, 200u64)
+        let sig150 = rs_sig(150u64, 0u32)
+        let sig180 = rs_sig(180u64, 0u32)
+        er_record_block(mut hist, 150u64, 100u64, bh150, [(0u32, sig150, er_make_transfer_tx(sig150, payer, dst, bh150, 500_000u64))])
+        er_record_block(mut hist, 180u64, 150u64, bh180, [(0u32, sig180, er_make_transfer_tx(sig180, payer, dst, bh180, 500_000u64))])
+        er_record_block(mut hist, 200u64, 180u64, bh200, [])
+        for peer in ["http://198.51.100.1:8899", "http://198.51.100.2:8899"] {
+            let _ = hist.record_peer_block(peer, 150u64, bh150, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig150), err_json: .None }])
+            let _ = hist.record_peer_block(peer, 180u64, bh180, [history.ToldEnding { rank: 0u32, sig_prefix: rs_sig_prefix20(sig180), err_json: .None }])
+            let _ = hist.record_peer_block(peer, 200u64, bh200, [])
+        }
+        hist.refresh_settled()
+        hist.flush()?
+
+        let eff150 = er_make_bres_effect(0u32, 10_000_000u64, 1_000_000u64, 9_495_000u64, 1_500_000u64, 5_000u64, .None, .Some([b"Program log: slot 150".to_vec()]))
+        let eff180 = er_make_bres_effect(0u32, 9_495_000u64, 1_500_000u64, 8_990_000u64, 2_000_000u64, 5_000u64, .None, .Some([b"Program log: slot 180".to_vec()]))
+        let frame150 = tap.encode_bres_frame(2u8, 100u64, 0u64, 150u64, 100u64, bh150, [(sig150, eff150)])
+        let frame180_fork = tap.encode_bres_frame(2u8, 100u64, 0u64, 180u64, 150u64, bh180_fork, [(sig180, tap.clone_bres_effect(eff180))])
+        let frame180_canon = tap.encode_bres_frame(2u8, 100u64, 0u64, 180u64, 150u64, bh180, [(sig180, eff180)])
+        let frame200 = tap.encode_bres_frame(2u8, 100u64, 0u64, 200u64, 180u64, bh200, [])
+
+        // First verify Minor Edge Case 2: a stale future `last_judged_exact > hist.tip_slot()`
+        // on a rewound store is clamped and does NOT drop valid frames!
+        let w_future = EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES)
+        w_future.set_last_judged_exact_slot(999_999u64)
+        w_future.put(tap.parse_engine_frame_head(frame150.view_of())?, pack.zstd_compress(frame150.view_of(), 1)?)
+        save_waiting_frames_file(dir, w_future)?
+        let (w_rewound, rep_rewound) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, 100u64, hist)
+        assert rep_rewound.restored_frames == 1u64
+        assert w_rewound.contains(150u64)
+        assert w_rewound.last_judged_exact_slot() == 100u64
+
+        // Now save realistic pre-restart state: 150 valid, 180 forked, 200 valid + judge_prev 100->200.
+        let wait_save = EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES)
+        wait_save.set_last_judged_exact_slot(100u64)
+        wait_save.put(tap.parse_engine_frame_head(frame150.view_of())?, pack.zstd_compress(frame150.view_of(), 1)?)
+        wait_save.put(tap.parse_engine_frame_head(frame180_fork.view_of())?, pack.zstd_compress(frame180_fork.view_of(), 1)?)
+        wait_save.put(tap.parse_engine_frame_head(frame200.view_of())?, pack.zstd_compress(frame200.view_of(), 1)?)
+        save_waiting_frames_file(dir, wait_save)?
+
+        let pd_save = PrevLayerDiffStore.new()
+        pd_save.push_diff(build_prev_layer_diff_from_old_rows(
+            100u64, 200u64, 100u64, 100u64, true, [],
+            [(payer, .Some(payer_100)), (dst, .Some(dst_100))],
+            .None,
+        ))
+        save_prev_layer_diffs_file(dir, pd_save)?
+
+        let loaded_pd = load_prev_layer_diffs_file(dir)
+        let anchor = loaded_pd.anchor_slot_for(200u64, 100u64, peek_waiting_last_judged_slot(dir))
+        assert anchor == 100u64
+        let (restored_w, wrep) = load_waiting_frames_file(dir, ENGINE_MOST_WAITING_BYTES, anchor, hist)
+        assert wrep.restored_frames == 2u64
+        assert wrep.dropped_forked == 1u64
+
+        let rule = MockEngineRule {
+            frames: [(180u64, move frame180_canon)],
+            initial_404s: Map.new(),
+            redirect_slot: .None,
+            response_delay_ms: 0u64,
+            requests: [],
+            peak_concurrent: 0u64,
+            total_requests: 0u64,
+        }
+        let rule_lock = std.sync.Shared.new_mutex(move rule)
+        let mock_stop = evloop.StopFlag.new()
+        let (mock_port, mock_th) = er_start_mock_engine(rule_lock, mock_stop)
+
+        let exact = tap.ExactState.new(200u64, 100u64)
+        exact.set_full_slot(100u64)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: store.view(),
+            idx_view: idx.snapshot_view(),
+            lthash_hex: proof.encode_hex(store.lthash().checksum()),
+        })
+        let bm = bank.BankManifest.empty()
+        bm.slot = 200u64
+        let send_cfg = send.SendConfig.empty()
+        let cm = ChainMetaState {
+            exact: exact.clone_state(),
+            mirror: ExactMirror.new(200u64, 100u64, 100u64, 200u64),
+            bank_state: move bm,
+            sched: leaders.LeaderScheduleCache.empty(),
+            active_bls: .None,
+            recent_blocks: [],
+            fee_oracle: rpc_chain.FeeOracle.new(),
+            proof_signer: .Some(proof.ProofSigner.from_seed([0x33u8; 32])),
+            proof_store: proof.ShredProofStore.new(),
+            send_engine: send.SendEngine.new(send_cfg, send.JitoRelay.from_send_config(send_cfg)),
+            store_exact_slot: 200u64,
+            snapshot_status: "ready",
+            snapshot_last_error: .None,
+            snapshot_accounts_loaded: 2u64,
+            snapshot_bytes_loaded: 0u64,
+            first_slot: 100u64,
+            settled_slot: 200u64,
+            deadline_slot: 200u64,
+            hist_tip_slot: 200u64,
+            blocks_ingested: 3u64,
+            txs_ingested: 2u64,
+            early_slots_seen: 0u64,
+            early_batches_seen: 0u64,
+            early_entries_seen: 0u64,
+            slot_aborts_seen: 0u64,
+            cached_supply: .None,
+            absent_corrected_base: 0u64,
+            last_window: tap.LastWindow.empty(std.sys.Clock.now()),
+        }
+        let meta_cell = evloop.PublishedCell.new(snapshot_chain_meta_view(mut cm))
+        let chain_lock = std.sync.Shared.new_mutex(move cm)
+        let hist_lock = std.sync.Shared.new_mutex(move hist)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(move restored_w)
+        let prev_diffs_lock = std.sync.Shared.new_mutex(move loaded_pd)
+        let stop_flag = evloop.StopFlag.new()
+        let stats = EngineListenerStats.new()
+
+        let cfg = ServerConfig.default_with_dir(dir)
+        cfg.node_url = "http://127.0.0.1:${mock_port}"
+        cfg.state_effects = true
+        let timing = EngineListenerTiming.production()
+        timing.next_block_ms = 20u64
+        timing.no_answer_ms = 50u64
+        timing.judge_look_every_ms = 25u64
+        timing.judge_patience_ms = 400u64
+
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        let pd_opt: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>> = .Some(prev_diffs_lock.share())
+        let th_opt = start_live_engine_results_listener_with_restart(
+            cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+            first_words_lock, engine_wrong, waiting_lock, pd_opt, .None, no_votor, stats, stop_flag,
+        )
+        eng_release_opt_prev_diffs(move pd_opt)
+        eng_release_opt_atomic(move no_votor)
+
+        rs_sleep_ms(120u64)
+        let hydrated_150 = first_words_lock.with_mutex { fw => fw.first_word(150u64, bh150, 0u32).is_some() }
+
+        let deadline = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            if stats.snapshot().windows_judged >= 1u64 { break }
+            rs_sleep_ms(25u64)
+        }
+        let judged = stats.snapshot().windows_judged
+        let fetched_180 = rule_lock.with_mutex { r =>
+            let hit = false
+            for s in r.requests {
+                if s.0 == 180u64 { hit = true }
+            }
+            hit
+        }
+
+        stop_flag.trigger()
+        er_join_opt_thread(move th_opt)
+        mock_stop.trigger()
+        er_join_opt_thread(move mock_th)
+
+        let stored_150 = hist_lock.with_mutex { h =>
+            match try h.get_effects(150u64, 0u32) { .Ok(.Some(_)) => true, _ => false }
+        }
+        let stored_180 = hist_lock.with_mutex { h =>
+            match try h.get_effects(180u64, 0u32) { .Ok(.Some(_)) => true, _ => false }
+        }
+
+        stats.release()
+        stop_flag.release()
+        mock_stop.release()
+        std.sync.Shared.release_mutex(move rule_lock)
+        std.sync.Shared.release_mutex(move prev_diffs_lock)
+        std.sync.Shared.release_mutex(move waiting_lock)
+        std.sync.Shared.release_atomic(move engine_wrong)
+        std.sync.Shared.release_mutex(move first_words_lock)
+        std.sync.Shared.release_mutex(move hist_write_lock)
+        std.sync.Shared.release_mutex(move hist_lock)
+        std.sync.Shared.release_mutex(move chain_lock)
+        meta_cell.release()
+        stores_cell.release()
+
+        assert hydrated_150
+        assert fetched_180
+        assert judged >= 1u64
+        assert stored_150
+        assert stored_180
+    }
+}

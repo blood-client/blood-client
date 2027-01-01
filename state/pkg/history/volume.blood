@@ -85,6 +85,15 @@ pub struct VolumeState {
     pub unflushed_txs: u64
     /// The logs up to some point are being sorted beside the writer (`index_runs.blood`). Nobody else may sort or cut them meanwhile.
     pub run_under_way: bool = false
+    /// A full volume's runs are being merged into one off-lock (`index_runs.blood`).
+    pub seal_under_way: bool = false
+    /// Lengths last durably synced to disk and named in `vol.desc` (tracks deferred `tap-writer` appends).
+    pub synced_heads_len: u64 = 0u64
+    pub synced_names_len: u64 = 0u64
+    pub synced_bodies_len: u64 = 0u64
+    pub synced_sigs_len: u64 = 0u64
+    pub synced_lists_len: u64 = 0u64
+    pub vol_desc_dirty: bool = false
     pub sig_runs: Vec<PagedSigIndexMeta>
     pub list_runs: Vec<PagedListIndexMeta>
     pub effect_runs: Vec<PagedEffectIndexMeta>
@@ -162,35 +171,64 @@ pub fn io_err_to_history(op: str, e: std.sys.IoError) -> HistoryError {
     HistoryError.Io { msg: "${op}: ${e.kind} (${e.path})" }
 }
 
-priv fn ensure_empty_file(path: str) needs { std.sys.Fs } fails { HistoryError } {
+priv fn ensure_empty_file_nosync(path: str) -> bool needs { std.sys.Fs } fails { HistoryError } {
     let exists: bool = try {
         std.sys.Fs.exists(path)?
     } catch {
         e => fail io_err_to_history("ensure_empty_file exists", e),
     }
-    if !exists {
-        let empty: Vec<u8> = []
-        try {
-            let _ = safe.append_and_sync(path, empty.view_of())?
-        } catch {
-            e => fail safe_err_to_history("ensure_empty_file create", e),
-        }
+    if exists {
+        return false
     }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_err_to_history("ensure_empty_file create", e),
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_err_to_history("ensure_empty_file close", e),
+    }
+    true
 }
 
-/// Ensures `<root>/vol_<from>/` and its core files exist on disk.
+/// Ensures `<root>/vol_<from>/` and its core files exist on disk with at most 2 directory syncs
+/// (instead of 10 individual file + directory fsyncs).
 pub fn ensure_volume_dir(root: str, vol: VolumeState) needs { std.sys.Fs } fails { HistoryError } {
     let vdir: str = volume_dir_path(root, vol.from)
-    try {
-        std.sys.Fs.make_dir_all(vdir)?
+    let dir_existed: bool = try {
+        std.sys.Fs.exists(vdir)?
     } catch {
-        e => fail io_err_to_history("ensure_volume_dir mkdir", e),
+        e => fail io_err_to_history("ensure_volume_dir exists", e),
     }
-    ensure_empty_file(std.path.join(vdir, "heads.bin"))?
-    ensure_empty_file(std.path.join(vdir, "names.bin"))?
-    ensure_empty_file(std.path.join(vdir, "bodies.bin"))?
-    ensure_empty_file(std.path.join(vdir, "sigs.idx"))?
-    ensure_empty_file(std.path.join(vdir, "lists.idx"))?
+    if !dir_existed {
+        try {
+            std.sys.Fs.make_dir_all(vdir)?
+        } catch {
+            e => fail io_err_to_history("ensure_volume_dir mkdir", e),
+        }
+    }
+    let created_any: bool = false
+    if ensure_empty_file_nosync(std.path.join(vdir, "heads.bin"))? { created_any = true }
+    if ensure_empty_file_nosync(std.path.join(vdir, "names.bin"))? { created_any = true }
+    if ensure_empty_file_nosync(std.path.join(vdir, "bodies.bin"))? { created_any = true }
+    if ensure_empty_file_nosync(std.path.join(vdir, "sigs.idx"))? { created_any = true }
+    if ensure_empty_file_nosync(std.path.join(vdir, "lists.idx"))? { created_any = true }
+    if created_any || !dir_existed {
+        try {
+            safe.sync_dir(vdir)?
+        } catch {
+            e => fail safe_err_to_history("ensure_volume_dir sync vdir", e),
+        }
+    }
+    if !dir_existed {
+        try {
+            safe.sync_dir(root)?
+        } catch {
+            e => fail safe_err_to_history("ensure_volume_dir sync root", e),
+        }
+    }
 }
 
 priv fn encode_vol_ext(next_run_id: u64, effects_flushed_len: u64) -> Vec<u8> {
@@ -436,6 +474,58 @@ pub fn volume_append_file(
     }
     if new_end != cur_len + data.len() {
         fail HistoryError.Corrupt { msg: "volume_append_file: unexpected end offset on ${path}" }
+    }
+    let new_crc: u32 = hash.crc32c_update(cur_crc, data)
+    (off, new_end, new_crc)
+}
+
+/// Appends raw bytes to a file inside a volume WITHOUT per-block `fsync`, returning
+/// `(offset, new_len, new_crc)`. Callers MUST flush via `safe.sync_path` BEFORE writing `vol.desc`
+/// or any chain record referencing these bytes.
+pub fn volume_append_file_nosync(
+    path: str,
+    cur_len: u64,
+    cur_crc: u32,
+    data: [u8],
+) -> (u64, u64, u32) needs { std.sys.Fs } fails { HistoryError } {
+    let off: u64 = cur_len
+    if data.is_empty() {
+        return (off, cur_len, cur_crc)
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail io_err_to_history("volume_append_file_nosync exists", e),
+    }
+    if exists {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail io_err_to_history("volume_append_file_nosync stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail HistoryError.Corrupt { msg: "volume_append_file_nosync: not a regular file: ${path}" }
+        }
+        if st.len < cur_len {
+            fail HistoryError.Corrupt { msg: "volume_append_file_nosync: file shorter than committed length on ${path}" }
+        }
+        if st.len > cur_len {
+            try {
+                safe.truncate_log_tail(path, cur_len)?
+            } catch {
+                e => fail safe_err_to_history("volume_append_file_nosync truncate stale tail", e),
+            }
+        }
+    } else if cur_len > 0u64 {
+        fail HistoryError.Corrupt { msg: "volume_append_file_nosync: missing file with non-zero committed length: ${path}" }
+    }
+    let new_end: u64 = try {
+        safe.append_nosync(path, data)?
+    } catch {
+        e => fail safe_err_to_history("volume_append_file_nosync", e),
+    }
+    if new_end != cur_len + data.len() {
+        fail HistoryError.Corrupt { msg: "volume_append_file_nosync: unexpected end offset on ${path}" }
     }
     let new_crc: u32 = hash.crc32c_update(cur_crc, data)
     (off, new_end, new_crc)
@@ -1021,6 +1111,12 @@ pub fn flush_active_volume_runs(root: str, mut vol: VolumeState) -> bool needs {
     }
     vol.unflushed_blocks = 0u64
     vol.unflushed_txs = 0u64
+    vol.synced_heads_len = vol.heads_len
+    vol.synced_names_len = vol.names_len
+    vol.synced_bodies_len = vol.bodies_len
+    vol.synced_sigs_len = vol.sigs_len
+    vol.synced_lists_len = vol.lists_len
+    vol.vol_desc_dirty = false
     true
 }
 
@@ -1220,6 +1316,12 @@ pub fn seal_volume(root: str, mut vol: VolumeState) needs { std.sys.Fs } fails {
     vol.effects_index = std.Map.new<u64, EffectLoc>()
     vol.unflushed_blocks = 0u64
     vol.unflushed_txs = 0u64
+    vol.synced_heads_len = vol.heads_len
+    vol.synced_names_len = vol.names_len
+    vol.synced_bodies_len = vol.bodies_len
+    vol.synced_sigs_len = vol.sigs_len
+    vol.synced_lists_len = vol.lists_len
+    vol.vol_desc_dirty = false
 }
 
 // ============================================================================
@@ -2249,6 +2351,12 @@ pub fn open_and_verify_volume(root: str, mut vol: VolumeState) -> Option<str> ne
     }
 
     vol.damaged = false
+    vol.synced_heads_len = vol.heads_len
+    vol.synced_names_len = vol.names_len
+    vol.synced_bodies_len = vol.bodies_len
+    vol.synced_sigs_len = vol.sigs_len
+    vol.synced_lists_len = vol.lists_len
+    vol.vol_desc_dirty = false
     .None
 }
 

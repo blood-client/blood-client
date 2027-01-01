@@ -1,0 +1,2196 @@
+/// Zero-loss restart persistence and fast boot recovery ("Package 3: A restart that costs nothing").
+///
+/// All three sidecar files live optionally inside `<state_dir>/` with CRC32C checksums, strict
+/// pre-allocation bounds, and atomic write-temp + fsync + rename durability. Existing binaries
+/// ignore them cleanly (100% backward and forward compatible):
+/// 1. `waiting_frames.bin` (`BEWF` v1): persists `EngineWaitingFrames` (buffered zstd `BRES`
+///    frames, `last_judged_exact`, `retracted_ranges`, `emitted_certain_slots`, and engine fault
+///    flags). Restores ONLY frames whose inner `BRES` blockhash STILL matches our canonical chain.
+/// 2. `judge_prev.bin` (`BJPR` v1, zstd): persists up to 3 unjudged previous-layer undo diffs
+///    (`PrevLayerDiff`: pre-layer `tap.Stand`s, mint decimals, closed/changed ALTs, rent sysvar,
+///    and doubt set) so restarting mid-window proves ALL pre-restart blocks with zero lost balances.
+/// 3. `boot_checkpoint.bin` (`BBC1` v1, key-dictionary + zstd): persists post-`exact_slot`
+///    `ExactState` recorded blocks/open blocks/ALT appends and `FeeOracle` samples, validated
+///    against `HistoryStore` canonical blockhashes on startup, with an incremental tail catch-up
+///    and a cached-ALT, no-`names.bin`, parallel fast fallback path.
+namespace state_app
+
+pub const WAITING_FRAMES_FILE: str = "waiting_frames.bin"
+pub const JUDGE_PREV_FILE: str = "judge_prev.bin"
+pub const BOOT_CHECKPOINT_FILE: str = "boot_checkpoint.bin"
+
+priv const WAITING_MAGIC: [u8; 4] = b"BEWF"
+priv const WAITING_VERSION: u32 = 1u32
+priv const WAITING_MAX_FILE_BYTES: u64 = 553_648_128u64 // 528 MiB
+priv const WAITING_MAX_FRAMES: u64 = 4_096u64
+priv const WAITING_MAX_EMITTED: u64 = 4_096u64
+
+priv const JUDGE_PREV_MAGIC: [u8; 4] = b"BJPR"
+priv const JUDGE_PREV_VERSION: u32 = 1u32
+priv const JUDGE_PREV_MAX_FILE_BYTES: u64 = 134_217_728u64     // 128 MiB compressed
+priv const JUDGE_PREV_MAX_UNPACKED_BYTES: u64 = 536_870_912u64 // 512 MiB unpacked
+priv const JUDGE_PREV_MAX_DIFFS: u64 = 3u64
+priv const JUDGE_PREV_MAX_STANDS: u64 = 4_000_000u64
+priv const JUDGE_PREV_MAX_LOST: u64 = 1_000_000u64
+priv const JUDGE_PREV_MAX_MINTS: u64 = 500_000u64
+priv const JUDGE_PREV_MAX_ALTS: u64 = 65_536u64
+priv const JUDGE_PREV_MAX_ALT_ADDRS: u64 = 256u64
+
+priv const BOOT_CP_MAGIC: [u8; 4] = b"BBC1"
+priv const BOOT_CP_VERSION: u32 = 1u32
+priv const BOOT_CP_MAX_FILE_BYTES: u64 = 268_435_456u64        // 256 MiB compressed
+priv const BOOT_CP_MAX_UNPACKED_BYTES: u64 = 1_073_741_824u64  // 1 GiB unpacked
+priv const BOOT_CP_MAX_DICT_KEYS: u64 = 8_000_000u64
+priv const BOOT_CP_MAX_BLOCKS: u64 = 32_768u64
+priv const BOOT_CP_MAX_OPEN_BLOCKS: u64 = 4_096u64
+priv const BOOT_CP_MAX_APPENDED_TABLES: u64 = 4_096u64
+priv const BOOT_CP_MAX_FEE_BLOCKS: u64 = 256u64
+priv const BOOT_CP_MAX_FEE_SAMPLES: u64 = 131_072u64
+priv const BOOT_FALLBACK_THREADS: u64 = 8u64
+priv const BOOT_FALLBACK_PARALLEL_MIN_BLOCKS: u64 = 64u64
+
+// ============================================================================
+// Binary Bounds Helpers
+// ============================================================================
+
+priv fn rs_read_u8(buf: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= buf.len() { return .None }
+    let v = buf[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn rs_read_u32(buf: [u8], mut pos: u64) -> Option<u32> {
+    if buf.len() - pos < 4u64 { return .None }
+    let v = std.bytes.load_u32_le(buf, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn rs_read_u64(buf: [u8], mut pos: u64) -> Option<u64> {
+    if buf.len() - pos < 8u64 { return .None }
+    let v = std.bytes.load_u64_le(buf, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn rs_read_key(buf: [u8], mut pos: u64) -> Option<codec.Key> {
+    if buf.len() - pos < 32u64 { return .None }
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { b[i] = buf[pos + i] }
+    pos += 32u64
+    .Some(codec.Key { bytes: b })
+}
+
+// ============================================================================
+// 1. `EngineWaitingFrames` Persistence (`waiting_frames.bin`, `BEWF` v1)
+// ============================================================================
+
+/// Telemetry returned by `load_waiting_frames_file`.
+@derive(Copy, Eq)
+pub struct WaitingRestoreReport {
+    pub restored_frames: u64
+    pub dropped_stale: u64
+    pub dropped_forked: u64
+    pub dropped_corrupt: u64
+    pub restored_fault: bool
+}
+
+pub fn WaitingRestoreReport.empty() -> WaitingRestoreReport {
+    WaitingRestoreReport {
+        restored_frames: 0u64,
+        dropped_stale: 0u64,
+        dropped_forked: 0u64,
+        dropped_corrupt: 0u64,
+        restored_fault: false,
+    }
+}
+
+/// Raw snapshot of `EngineWaitingFrames` internals for lock-free encoding.
+pub struct WaitingFramesRawSnapshot {
+    pub last_judged_exact: u64
+    pub judge_wrong: bool
+    pub wrong_since_slot: u64
+    pub active_retraction_slot: u64
+    pub retracted_ranges: Vec<(u64, u64)>
+    pub emitted_certain: Vec<(u64, codec.Key)>
+    pub frames: Vec<(u64, Vec<u8>)>
+}
+
+/// Encodes a `WaitingFramesRawSnapshot` into a CRC32C-checksummed `BEWF` v1 binary envelope.
+pub fn encode_waiting_frames_snapshot(snap: WaitingFramesRawSnapshot) -> Vec<u8> {
+    let est: u64 = 128u64
+        + snap.retracted_ranges.len() * 16u64
+        + snap.emitted_certain.len() * 40u64
+    for i in 0u64..snap.frames.len() {
+        est = est.saturating_add(12u64).saturating_add(snap.frames[i].1.len())
+    }
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_bytes(WAITING_MAGIC)
+    out.push_u32_le(WAITING_VERSION)
+    out.push_u64_le(snap.last_judged_exact)
+    out.push_byte(if snap.judge_wrong { 1u8 } else { 0u8 })
+    out.push_u64_le(snap.wrong_since_slot)
+    out.push_u64_le(snap.active_retraction_slot)
+
+    let r_cnt = std.num.min(snap.retracted_ranges.len(), ENG_MAX_RETRACTED_RANGES)
+    out.push_u32_le(r_cnt.to_u32())
+    for i in 0u64..r_cnt {
+        out.push_u64_le(snap.retracted_ranges[i].0)
+        out.push_u64_le(snap.retracted_ranges[i].1)
+    }
+
+    let e_cnt = std.num.min(snap.emitted_certain.len(), WAITING_MAX_EMITTED)
+    out.push_u32_le(e_cnt.to_u32())
+    for i in 0u64..e_cnt {
+        out.push_u64_le(snap.emitted_certain[i].0)
+        out.push_bytes(snap.emitted_certain[i].1.bytes)
+    }
+
+    let f_cnt = std.num.min(snap.frames.len(), WAITING_MAX_FRAMES)
+    out.push_u32_le(f_cnt.to_u32())
+    for i in 0u64..f_cnt {
+        let bs = snap.frames[i].1.view_of()
+        out.push_u64_le(snap.frames[i].0)
+        out.push_u32_le(bs.len().to_u32())
+        if !bs.is_empty() {
+            out.push_bytes(bs)
+        }
+    }
+
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    out.into_vec()
+}
+
+/// Encodes `EngineWaitingFrames` into a `BEWF` v1 binary envelope.
+pub fn encode_waiting_frames(w: EngineWaitingFrames) -> Vec<u8> {
+    encode_waiting_frames_snapshot(w.snapshot_for_persist())
+}
+
+/// Decodes and CRC32C-verifies a `BEWF` v1 binary envelope with strict pre-allocation bounds.
+pub fn decode_waiting_frames_snapshot(raw: [u8]) -> Option<WaitingFramesRawSnapshot> {
+    if raw.len() < 49u64 { return .None }
+    if raw[0] != WAITING_MAGIC[0]
+        || raw[1] != WAITING_MAGIC[1]
+        || raw[2] != WAITING_MAGIC[2]
+        || raw[3] != WAITING_MAGIC[3]
+    {
+        return .None
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc {
+        return .None
+    }
+    let body = raw[0u64..body_len]
+    let pos: u64 = 4u64
+    let .Some(ver) = rs_read_u32(body, mut pos) else { return .None }
+    if ver != WAITING_VERSION { return .None }
+
+    let .Some(last_judged_exact) = rs_read_u64(body, mut pos) else { return .None }
+    let .Some(jw_b) = rs_read_u8(body, mut pos) else { return .None }
+    if jw_b > 1u8 { return .None }
+    let .Some(wrong_since_slot) = rs_read_u64(body, mut pos) else { return .None }
+    let .Some(active_retraction_slot) = rs_read_u64(body, mut pos) else { return .None }
+
+    let .Some(r_cnt_u32) = rs_read_u32(body, mut pos) else { return .None }
+    let r_cnt = r_cnt_u32.to_u64()
+    if r_cnt > ENG_MAX_RETRACTED_RANGES || r_cnt > (body.len() - pos) / 16u64 {
+        return .None
+    }
+    let retracted_ranges: Vec<(u64, u64)> = Vec.with_capacity(r_cnt)
+    for _ in 0u64..r_cnt {
+        let .Some(lo) = rs_read_u64(body, mut pos) else { return .None }
+        let .Some(hi) = rs_read_u64(body, mut pos) else { return .None }
+        if lo <= hi {
+            retracted_ranges.push((lo, hi))
+        }
+    }
+
+    let .Some(e_cnt_u32) = rs_read_u32(body, mut pos) else { return .None }
+    let e_cnt = e_cnt_u32.to_u64()
+    if e_cnt > WAITING_MAX_EMITTED || e_cnt > (body.len() - pos) / 40u64 {
+        return .None
+    }
+    let emitted_certain: Vec<(u64, codec.Key)> = Vec.with_capacity(e_cnt)
+    for _ in 0u64..e_cnt {
+        let .Some(eslot) = rs_read_u64(body, mut pos) else { return .None }
+        let .Some(ebh) = rs_read_key(body, mut pos) else { return .None }
+        emitted_certain.push((eslot, ebh))
+    }
+
+    let .Some(f_cnt_u32) = rs_read_u32(body, mut pos) else { return .None }
+    let f_cnt = f_cnt_u32.to_u64()
+    if f_cnt > WAITING_MAX_FRAMES || f_cnt > (body.len() - pos) / 12u64 {
+        return .None
+    }
+    let frames: Vec<(u64, Vec<u8>)> = Vec.with_capacity(f_cnt)
+    let cum_bytes: u64 = 0u64
+    for _ in 0u64..f_cnt {
+        let .Some(fslot) = rs_read_u64(body, mut pos) else { return .None }
+        let .Some(flen_u32) = rs_read_u32(body, mut pos) else { return .None }
+        let flen = flen_u32.to_u64()
+        if flen == 0u64 || flen > ENGINE_MAX_HTTP_BODY_BYTES || flen > body.len() - pos {
+            return .None
+        }
+        if cum_bytes > WAITING_MAX_FILE_BYTES - flen {
+            return .None
+        }
+        cum_bytes += flen
+        let packed = std.slice.to_vec(body[pos..(pos + flen)])
+        pos += flen
+        frames.push((fslot, move packed))
+    }
+    if pos != body.len() { return .None }
+
+    .Some(WaitingFramesRawSnapshot {
+        last_judged_exact,
+        judge_wrong: jw_b == 1u8,
+        wrong_since_slot,
+        active_retraction_slot,
+        retracted_ranges: move retracted_ranges,
+        emitted_certain: move emitted_certain,
+        frames: move frames,
+    })
+}
+
+/// Durably persists a `WaitingFramesRawSnapshot` into `<state_dir>/waiting_frames.bin` via atomic
+/// temp file + fsync + rename (or removes any stale file when completely empty and unfaulted).
+pub fn save_waiting_frames_snapshot_file(
+    state_dir: str,
+    snap: WaitingFramesRawSnapshot,
+) needs { std.sys.Fs } fails { AppError } {
+    if state_dir.is_empty() { return }
+    let path = std.path.join(state_dir, WAITING_FRAMES_FILE)
+    let empty_clean = snap.frames.is_empty()
+        && !snap.judge_wrong
+        && snap.active_retraction_slot == 0u64
+        && snap.retracted_ranges.is_empty()
+        && snap.emitted_certain.is_empty()
+        && snap.last_judged_exact == 0u64
+    if empty_clean {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    let encoded = encode_waiting_frames_snapshot(snap)
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+    } catch {
+        _ => fail AppError.Io { msg: "failed persisting ${path}" },
+    }
+}
+
+/// Durably persists `EngineWaitingFrames` into `<state_dir>/waiting_frames.bin`.
+pub fn save_waiting_frames_file(
+    state_dir: str,
+    w: EngineWaitingFrames,
+) needs { std.sys.Fs } fails { AppError } {
+    save_waiting_frames_snapshot_file(state_dir, w.snapshot_for_persist())?
+}
+
+/// Peeks ONLY `last_judged_exact` from `<state_dir>/waiting_frames.bin` (returns `0` on missing/corrupt).
+pub fn peek_waiting_last_judged_slot(state_dir: str) -> u64 needs { std.sys.Fs } {
+    if state_dir.is_empty() { return 0u64 }
+    let path = std.path.join(state_dir, WAITING_FRAMES_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, WAITING_MAX_FILE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = move raw_opt else { return 0u64 }
+    match decode_waiting_frames_snapshot(raw.view_of()) {
+        .Some(snap) => snap.last_judged_exact,
+        .None => 0u64,
+    }
+}
+
+/// Loads `<state_dir>/waiting_frames.bin` and strictly validates EVERY buffered frame against
+/// `hist`'s canonical chain blockhash AND inner `BRES` bounds before restoring into `EngineWaitingFrames`.
+/// Rejects older-than-anchor/judged, retracted, missing-from-chain, forked-blockhash, and corrupt frames.
+pub fn load_waiting_frames_file(
+    state_dir: str,
+    max_bytes: u64,
+    anchor_slot: u64,
+    hist: history.HistoryStore,
+) -> (EngineWaitingFrames, WaitingRestoreReport) needs { std.sys.Fs } {
+    let out = EngineWaitingFrames.new(max_bytes)
+    let rep = WaitingRestoreReport.empty()
+    if state_dir.is_empty() {
+        return (move out, rep)
+    }
+    let path = std.path.join(state_dir, WAITING_FRAMES_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, WAITING_MAX_FILE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = move raw_opt else {
+        return (move out, rep)
+    }
+    let .Some(snap) = decode_waiting_frames_snapshot(raw.view_of()) else {
+        return (move out, rep)
+    }
+
+    // Clamp stale future `last_judged_exact` if the store/history was rewound behind it.
+    let htip = hist.tip_slot()
+    let eff_last_judged = if htip > 0u64 && snap.last_judged_exact > htip {
+        anchor_slot
+    } else {
+        snap.last_judged_exact
+    }
+
+    // Restore trust/retraction metadata (never silently clearing an active engine fault!).
+    let min_keep = if anchor_slot < std.u64.MAX { anchor_slot + 1u64 } else { anchor_slot }
+    let valid_emitted: Vec<(u64, codec.Key)> = []
+    for i in 0u64..snap.emitted_certain.len() {
+        let (eslot, ebh) = snap.emitted_certain[i]
+        if eslot > anchor_slot {
+            if hist.block_meta_at(eslot) is .Some((_, chain_bh, _)) && chain_bh == ebh {
+                valid_emitted.push((eslot, ebh))
+            }
+        }
+    }
+    out.restore_meta_fields(
+        eff_last_judged,
+        snap.judge_wrong,
+        snap.wrong_since_slot,
+        snap.active_retraction_slot,
+        snap.retracted_ranges,
+        valid_emitted,
+        min_keep,
+    )
+    rep.restored_fault = out.has_active_fault()
+
+    let floor = std.num.max(anchor_slot, eff_last_judged)
+    for pair in move snap.frames {
+        let fslot = pair.0
+        let packed = move pair.1
+        if fslot <= floor || out.is_retracted(fslot) {
+            rep.dropped_stale += 1u64
+            continue
+        }
+        let chain_bh: codec.Key = match hist.block_meta_at(fslot) {
+            .Some((_, bh, _)) => bh,
+            .None => {
+                // Slot not in our canonical chain (aborted fork or unrecorded) -> never trust!
+                rep.dropped_forked += 1u64
+                continue
+            },
+        }
+        // Decompress & strictly validate inner BRES frame bounds + exact slot + exact blockhash!
+        let unpacked = match try pack.zstd_decompress(packed.view_of(), ENGINE_MAX_HTTP_BODY_BYTES) {
+            .Ok(u) => move u,
+            .Err(_) => {
+                rep.dropped_corrupt += 1u64
+                continue
+            },
+        }
+        let head = match validate_bres_frame_bounds(unpacked.view_of()) {
+            .Ok(h) => h,
+            .Err(_) => {
+                rep.dropped_corrupt += 1u64
+                continue
+            },
+        }
+        if head.slot != fslot {
+            rep.dropped_corrupt += 1u64
+            continue
+        }
+        let .Some(frame_bh) = eng_bres_blockhash_opt(unpacked.view_of()) else {
+            rep.dropped_corrupt += 1u64
+            continue
+        }
+        if frame_bh != chain_bh {
+            // Forked / mismatched blockhash -> strictly reject (Rule 3)!
+            rep.dropped_forked += 1u64
+            continue
+        }
+        out.put_restored_frame(fslot, move packed)
+        rep.restored_frames += 1u64
+    }
+
+    (move out, rep)
+}
+
+// ============================================================================
+// 2. Previous-Layer Proof State (`judge_prev.bin`, `BJPR` v1)
+// ============================================================================
+
+/// Compact undo diff capturing everything `engine-judge` needs from `prev_slot` when the
+/// committed `AccountStore` has already moved forward to `next_slot` (and beyond):
+/// pre-layer `tap.Stand` (24B per changed/closed key), mint decimals, closed/changed ALTs,
+/// rent sysvar, and pre-layer `covers_all` + `lost` doubt set.
+pub struct PrevLayerDiff {
+    pub prev_slot: u64
+    pub next_slot: u64
+    pub prev_base_slot: u64
+    pub prev_full_slot: u64
+    pub prev_covers_all: bool
+    pub prev_lost: Vec<codec.Key>
+    pub prev_rent: Option<codec.Rent>
+    pub prev_stands: Vec<(codec.Key, tap.Stand)>
+    pub prev_mint_decimals: Vec<(codec.Key, u8)>
+    pub prev_alts: Vec<(codec.Key, Vec<codec.Key>)>
+}
+
+/// Composed O(1)-lookup read overlay turning `AccountSnapshotView` at `cur_exact_slot` back into
+/// the exact account stands / mint decimals / ALTs / rent / doubt set at `prev_slot`.
+pub struct PrevLayerStandOverlay {
+    pub prev_slot: u64
+    pub prev_full_slot: u64
+    pub covers_all: bool
+    pub lost: Map<codec.Key, bool>
+    pub rent: Option<codec.Rent>
+    pub stands: Map<codec.Key, tap.Stand>
+    pub mint_decimals: Map<codec.Key, u8>
+    pub alts: Map<codec.Key, Vec<codec.Key>>
+}
+
+priv fn clone_prev_layer_diff(d: PrevLayerDiff) -> PrevLayerDiff {
+    let alts_c: Vec<(codec.Key, Vec<codec.Key>)> = Vec.with_capacity(d.prev_alts.len())
+    for i in 0u64..d.prev_alts.len() {
+        alts_c.push((d.prev_alts[i].0, d.prev_alts[i].1.view_of().to_vec()))
+    }
+    PrevLayerDiff {
+        prev_slot: d.prev_slot,
+        next_slot: d.next_slot,
+        prev_base_slot: d.prev_base_slot,
+        prev_full_slot: d.prev_full_slot,
+        prev_covers_all: d.prev_covers_all,
+        prev_lost: d.prev_lost.view_of().to_vec(),
+        prev_rent: d.prev_rent,
+        prev_stands: d.prev_stands.view_of().to_vec(),
+        prev_mint_decimals: d.prev_mint_decimals.view_of().to_vec(),
+        prev_alts: move alts_c,
+    }
+}
+
+/// Bounded chain of up to `JUDGE_PREV_MAX_DIFFS` (`3`) unjudged previous-layer undo diffs.
+pub struct PrevLayerDiffStore {
+    priv diffs: Vec<PrevLayerDiff>
+}
+
+pub fn PrevLayerDiffStore.new() -> PrevLayerDiffStore {
+    PrevLayerDiffStore { diffs: [] }
+}
+
+pub fn PrevLayerDiffStore.len(s: PrevLayerDiffStore) -> u64 {
+    s.diffs.len()
+}
+
+pub fn PrevLayerDiffStore.clone_store(s: PrevLayerDiffStore) -> PrevLayerDiffStore {
+    let out: Vec<PrevLayerDiff> = Vec.with_capacity(s.diffs.len())
+    for i in 0u64..s.diffs.len() {
+        out.push(clone_prev_layer_diff(s.diffs[i]))
+    }
+    PrevLayerDiffStore { diffs: move out }
+}
+
+/// Appends a new layer undo diff `prev_slot -> next_slot`, clearing disconnected or superseded
+/// full-snapshot history and bounding chain depth to `JUDGE_PREV_MAX_DIFFS`.
+pub fn PrevLayerDiffStore.push_diff(mut s: PrevLayerDiffStore, move diff: PrevLayerDiff) {
+    if diff.prev_slot == 0u64 || diff.next_slot <= diff.prev_slot {
+        return
+    }
+    if !s.diffs.is_empty() {
+        let last = s.diffs[s.diffs.len() - 1u64]
+        if last.next_slot != diff.prev_slot || last.prev_full_slot != diff.prev_full_slot {
+            s.diffs.clear()
+        }
+    }
+    while s.diffs.len() >= JUDGE_PREV_MAX_DIFFS {
+        let _ = try s.diffs.remove(0u64)
+    }
+    s.diffs.push(move diff)
+}
+
+/// Drops all diffs whose target window has already been judged (`next_slot <= judged_slot`).
+pub fn PrevLayerDiffStore.prune_up_to(mut s: PrevLayerDiffStore, judged_slot: u64) {
+    if s.diffs.is_empty() || judged_slot == 0u64 { return }
+    let kept: Vec<PrevLayerDiff> = Vec.with_capacity(s.diffs.len())
+    let old = std.mem.replace(mut s.diffs, [])
+    for d in move old {
+        if d.next_slot > judged_slot {
+            kept.push(move d)
+        }
+    }
+    s.diffs = move kept
+}
+
+/// Computes the longest valid contiguous unjudged chain ending at `cur_exact_slot` (matching
+/// `cur_full_slot` and strictly above `last_judged_slot`) and returns composed `PrevLayerStandOverlay`s
+/// in ascending `prev_slot` order.
+pub fn PrevLayerDiffStore.valid_chain_for(
+    s: PrevLayerDiffStore,
+    cur_exact_slot: u64,
+    cur_full_slot: u64,
+    last_judged_slot: u64,
+) -> Vec<PrevLayerStandOverlay> {
+    if cur_exact_slot == 0u64 || s.diffs.is_empty() {
+        return []
+    }
+    // Walk backwards from the end to locate a contiguous suffix ending at `cur_exact_slot`.
+    let n = s.diffs.len()
+    let end_idx: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.diffs[i].next_slot == cur_exact_slot {
+            end_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(last_i) = end_idx else {
+        return []
+    }
+
+    let chain_indices: Vec<u64> = []
+    let expected_next = cur_exact_slot
+    let cursor = last_i + 1u64
+    while cursor > 0u64 {
+        cursor -= 1u64
+        let d = s.diffs[cursor]
+        if d.next_slot != expected_next || d.prev_slot == 0u64 || d.prev_slot >= d.next_slot {
+            break
+        }
+        if d.next_slot <= last_judged_slot {
+            break
+        }
+        if cur_full_slot > 0u64 && d.prev_full_slot != cur_full_slot {
+            break
+        }
+        chain_indices.push(cursor)
+        expected_next = d.prev_slot
+    }
+    if chain_indices.is_empty() {
+        return []
+    }
+    // `chain_indices` is currently newest-first (`[last_i, last_i - 1, ...]`).
+    // Compose overlays from newest (`cur_exact_slot`) backwards to oldest so earlier diffs overwrite newer ones!
+    let composed_rev: Vec<PrevLayerStandOverlay> = Vec.with_capacity(chain_indices.len())
+    let acc_stands: Map<codec.Key, tap.Stand> = Map.new()
+    let acc_mints: Map<codec.Key, u8> = Map.new()
+    let acc_alts: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    let acc_rent: Option<codec.Rent> = .None
+
+    for ci in 0u64..chain_indices.len() {
+        let d = s.diffs[chain_indices[ci]]
+        for si in 0u64..d.prev_stands.len() {
+            let k = d.prev_stands[si].0
+            acc_stands.insert(k, d.prev_stands[si].1)
+            // Clear any newer-layer mint decimals or ALT entries for keys touched/created in
+            // this layer so accounts created after `d.prev_slot` never leak backwards.
+            let _ = acc_mints.remove(k)
+            let _ = acc_alts.remove(k)
+        }
+        for mi in 0u64..d.prev_mint_decimals.len() {
+            acc_mints.insert(d.prev_mint_decimals[mi].0, d.prev_mint_decimals[mi].1)
+        }
+        for ai in 0u64..d.prev_alts.len() {
+            acc_alts.insert(d.prev_alts[ai].0, d.prev_alts[ai].1.view_of().to_vec())
+        }
+        if d.prev_rent is .Some(r) {
+            acc_rent = .Some(r)
+        }
+
+        let lost_map: Map<codec.Key, bool> = Map.with_capacity(d.prev_lost.len())
+        for li in 0u64..d.prev_lost.len() {
+            lost_map.insert(d.prev_lost[li], true)
+        }
+
+        // Snapshot current accumulated maps for `d.prev_slot`.
+        let st_copy: Map<codec.Key, tap.Stand> = Map.with_capacity(acc_stands.len())
+        let sk = acc_stands.keys_view()
+        let sv = acc_stands.values_view()
+        for k_i in 0u64..sk.len() { st_copy.insert(sk[k_i], sv[k_i]) }
+
+        let mn_copy: Map<codec.Key, u8> = Map.with_capacity(acc_mints.len())
+        let mk = acc_mints.keys_view()
+        let mv = acc_mints.values_view()
+        for k_i in 0u64..mk.len() { mn_copy.insert(mk[k_i], mv[k_i]) }
+
+        let al_copy: Map<codec.Key, Vec<codec.Key>> = Map.with_capacity(acc_alts.len())
+        let ak = acc_alts.keys_view()
+        let av = acc_alts.values_view()
+        for k_i in 0u64..ak.len() { al_copy.insert(ak[k_i], av[k_i].view_of().to_vec()) }
+
+        composed_rev.push(PrevLayerStandOverlay {
+            prev_slot: d.prev_slot,
+            prev_full_slot: d.prev_full_slot,
+            covers_all: d.prev_covers_all,
+            lost: move lost_map,
+            rent: acc_rent,
+            stands: move st_copy,
+            mint_decimals: move mn_copy,
+            alts: move al_copy,
+        })
+    }
+
+    // Reverse to ascending `prev_slot` order!
+    let out: Vec<PrevLayerStandOverlay> = Vec.with_capacity(composed_rev.len())
+    while !composed_rev.is_empty() {
+        if (try composed_rev.pop()) is .Ok(ov) {
+            out.push(move ov)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Returns the oldest unjudged `prev_slot` in a valid chain ending at `cur_exact_slot`,
+/// or `cur_exact_slot` if no unjudged previous-layer proof state applies.
+pub fn PrevLayerDiffStore.anchor_slot_for(
+    s: PrevLayerDiffStore,
+    cur_exact_slot: u64,
+    cur_full_slot: u64,
+    last_judged_slot: u64,
+) -> u64 {
+    let ovs = s.valid_chain_for(cur_exact_slot, cur_full_slot, last_judged_slot)
+    if ovs.is_empty() { cur_exact_slot } else { ovs[0].prev_slot }
+}
+
+/// Builds a compact `PrevLayerDiff` from a layer's pre-commit `old_rows` (changed + closed accounts).
+pub fn build_prev_layer_diff_from_old_rows(
+    prev_slot: u64,
+    next_slot: u64,
+    prev_base_slot: u64,
+    prev_full_slot: u64,
+    prev_covers_all: bool,
+    prev_lost_entries: [(codec.Key, u64)],
+    old_rows: [(codec.Key, Option<codec.StoredAccount>)],
+    prev_rent_in: Option<codec.Rent>,
+) -> PrevLayerDiff {
+    let prev_lost: Vec<codec.Key> = Vec.with_capacity(prev_lost_entries.len())
+    for i in 0u64..prev_lost_entries.len() {
+        prev_lost.push(prev_lost_entries[i].0)
+    }
+
+    let seen: Map<codec.Key, bool> = Map.with_capacity(old_rows.len())
+    let prev_stands: Vec<(codec.Key, tap.Stand)> = Vec.with_capacity(old_rows.len())
+    let prev_mint_decimals: Vec<(codec.Key, u8)> = []
+    let prev_alts: Vec<(codec.Key, Vec<codec.Key>)> = []
+    let prev_rent = prev_rent_in
+
+    for i in 0u64..old_rows.len() {
+        let k = old_rows[i].0
+        if seen.contains(k) { continue }
+        seen.insert(k, true)
+        match old_rows[i].1 {
+            .Some(acc) => {
+                prev_stands.push((k, eng_stand_of_account(acc)))
+                if acc.lamports > 0u64 {
+                    if tap.mint_decimals_of(acc) is .Some(dec) {
+                        prev_mint_decimals.push((k, dec))
+                    }
+                    if acc.owner == codec.ALT_PROGRAM_ID {
+                        if eng_parse_alt_addresses(acc) is .Some(addrs) {
+                            prev_alts.push((k, move addrs))
+                        }
+                    }
+                    if k == codec.SYSVAR_RENT_ID {
+                        if codec.parse_rent_sysvar(acc.data.view_of()) is .Some(r) {
+                            prev_rent = .Some(r)
+                        }
+                    }
+                }
+            },
+            .None => {
+                prev_stands.push((k, tap.Stand.empty()))
+            },
+        }
+    }
+
+    PrevLayerDiff {
+        prev_slot,
+        next_slot,
+        prev_base_slot,
+        prev_full_slot,
+        prev_covers_all,
+        prev_lost: move prev_lost,
+        prev_rent,
+        prev_stands: move prev_stands,
+        prev_mint_decimals: move prev_mint_decimals,
+        prev_alts: move prev_alts,
+    }
+}
+
+/// Encodes `PrevLayerDiffStore` into a zstd-compressed, CRC32C-verified `BJPR` v1 blob.
+pub fn encode_prev_layer_diffs(store: PrevLayerDiffStore) -> Result<Vec<u8>, str> {
+    let inner = std.bytes.Bytes.with_capacity(4096u64)
+    let cnt = std.num.min(store.diffs.len(), JUDGE_PREV_MAX_DIFFS)
+    inner.push_u32_le(cnt.to_u32())
+    for i in 0u64..cnt {
+        let d = store.diffs[i]
+        inner.push_u64_le(d.prev_slot)
+        inner.push_u64_le(d.next_slot)
+        inner.push_u64_le(d.prev_base_slot)
+        inner.push_u64_le(d.prev_full_slot)
+        inner.push_byte(if d.prev_covers_all { 1u8 } else { 0u8 })
+        match d.prev_rent {
+            .Some(r) => {
+                inner.push_byte(1u8)
+                inner.push_u64_le(r.lamports_per_byte)
+                inner.push_u64_le(std.f64.to_bits(r.times))
+            },
+            .None => inner.push_byte(0u8),
+        }
+        let lc = std.num.min(d.prev_lost.len(), JUDGE_PREV_MAX_LOST)
+        inner.push_u32_le(lc.to_u32())
+        for j in 0u64..lc { inner.push_bytes(d.prev_lost[j].bytes) }
+
+        let sc = std.num.min(d.prev_stands.len(), JUDGE_PREV_MAX_STANDS)
+        inner.push_u32_le(sc.to_u32())
+        for j in 0u64..sc {
+            let (k, st) = d.prev_stands[j]
+            inner.push_bytes(k.bytes)
+            inner.push_u64_le(st.lamports)
+            inner.push_u64_le(st.purse)
+            inner.push_u64_le(st.amount)
+        }
+
+        let mc = std.num.min(d.prev_mint_decimals.len(), JUDGE_PREV_MAX_MINTS)
+        inner.push_u32_le(mc.to_u32())
+        for j in 0u64..mc {
+            inner.push_bytes(d.prev_mint_decimals[j].0.bytes)
+            inner.push_byte(d.prev_mint_decimals[j].1)
+        }
+
+        let ac = std.num.min(d.prev_alts.len(), JUDGE_PREV_MAX_ALTS)
+        inner.push_u32_le(ac.to_u32())
+        for j in 0u64..ac {
+            inner.push_bytes(d.prev_alts[j].0.bytes)
+            let naddrs = std.num.min(d.prev_alts[j].1.len(), JUDGE_PREV_MAX_ALT_ADDRS)
+            inner.push_u32_le(naddrs.to_u32())
+            for k in 0u64..naddrs {
+                inner.push_bytes(d.prev_alts[j].1[k].bytes)
+            }
+        }
+    }
+
+    let packed = match try pack.zstd_compress(inner.view_of(), 1) {
+        .Ok(p) => move p,
+        .Err(_) => return .Err("failed compressing judge_prev payload"),
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64 + packed.len())
+    out.push_bytes(JUDGE_PREV_MAGIC)
+    out.push_u32_le(JUDGE_PREV_VERSION)
+    out.push_bytes(packed.view_of())
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    .Ok(out.into_vec())
+}
+
+/// Decodes and CRC32C-verifies a `BJPR` v1 blob with strict pre-allocation bounds.
+pub fn decode_prev_layer_diffs(raw: [u8]) -> Option<PrevLayerDiffStore> {
+    if raw.len() < 12u64 { return .None }
+    if raw[0] != JUDGE_PREV_MAGIC[0]
+        || raw[1] != JUDGE_PREV_MAGIC[1]
+        || raw[2] != JUDGE_PREV_MAGIC[2]
+        || raw[3] != JUDGE_PREV_MAGIC[3]
+    {
+        return .None
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != JUDGE_PREV_VERSION {
+        return .None
+    }
+    let unpacked = match try pack.zstd_decompress(raw[8u64..body_len], JUDGE_PREV_MAX_UNPACKED_BYTES) {
+        .Ok(u) => move u,
+        .Err(_) => return .None,
+    }
+    let buf = unpacked.view_of()
+    let pos: u64 = 0u64
+    let .Some(cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let cnt = cnt_u32.to_u64()
+    if cnt > JUDGE_PREV_MAX_DIFFS { return .None }
+
+    let diffs: Vec<PrevLayerDiff> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(prev_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(next_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(prev_base_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(prev_full_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(cov_b) = rs_read_u8(buf, mut pos) else { return .None }
+        if cov_b > 1u8 { return .None }
+        let .Some(has_rent) = rs_read_u8(buf, mut pos) else { return .None }
+        let prev_rent: Option<codec.Rent> = if has_rent == 0u8 {
+            .None
+        } else if has_rent == 1u8 {
+            let .Some(lpb) = rs_read_u64(buf, mut pos) else { return .None }
+            let .Some(tb) = rs_read_u64(buf, mut pos) else { return .None }
+            .Some(codec.Rent { lamports_per_byte: lpb, times: std.f64.from_bits(tb) })
+        } else {
+            return .None
+        }
+
+        let .Some(lc_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let lc = lc_u32.to_u64()
+        if lc > JUDGE_PREV_MAX_LOST || lc > (buf.len() - pos) / 32u64 { return .None }
+        let prev_lost: Vec<codec.Key> = Vec.with_capacity(lc)
+        for _ in 0u64..lc {
+            let .Some(k) = rs_read_key(buf, mut pos) else { return .None }
+            prev_lost.push(k)
+        }
+
+        let .Some(sc_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let sc = sc_u32.to_u64()
+        if sc > JUDGE_PREV_MAX_STANDS || sc > (buf.len() - pos) / 56u64 { return .None }
+        let prev_stands: Vec<(codec.Key, tap.Stand)> = Vec.with_capacity(sc)
+        for _ in 0u64..sc {
+            let .Some(k) = rs_read_key(buf, mut pos) else { return .None }
+            let .Some(lam) = rs_read_u64(buf, mut pos) else { return .None }
+            let .Some(purse) = rs_read_u64(buf, mut pos) else { return .None }
+            let .Some(amt) = rs_read_u64(buf, mut pos) else { return .None }
+            prev_stands.push((k, tap.Stand { lamports: lam, purse, amount: amt }))
+        }
+
+        let .Some(mc_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let mc = mc_u32.to_u64()
+        if mc > JUDGE_PREV_MAX_MINTS || mc > (buf.len() - pos) / 33u64 { return .None }
+        let prev_mint_decimals: Vec<(codec.Key, u8)> = Vec.with_capacity(mc)
+        for _ in 0u64..mc {
+            let .Some(k) = rs_read_key(buf, mut pos) else { return .None }
+            let .Some(dec) = rs_read_u8(buf, mut pos) else { return .None }
+            prev_mint_decimals.push((k, dec))
+        }
+
+        let .Some(ac_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let ac = ac_u32.to_u64()
+        if ac > JUDGE_PREV_MAX_ALTS || ac > (buf.len() - pos) / 36u64 { return .None }
+        let prev_alts: Vec<(codec.Key, Vec<codec.Key>)> = Vec.with_capacity(ac)
+        for _ in 0u64..ac {
+            let .Some(tbl) = rs_read_key(buf, mut pos) else { return .None }
+            let .Some(na_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let na = na_u32.to_u64()
+            if na > JUDGE_PREV_MAX_ALT_ADDRS || na > (buf.len() - pos) / 32u64 { return .None }
+            let addrs: Vec<codec.Key> = Vec.with_capacity(na)
+            for _ in 0u64..na {
+                let .Some(ak) = rs_read_key(buf, mut pos) else { return .None }
+                addrs.push(ak)
+            }
+            prev_alts.push((tbl, move addrs))
+        }
+
+        diffs.push(PrevLayerDiff {
+            prev_slot,
+            next_slot,
+            prev_base_slot,
+            prev_full_slot,
+            prev_covers_all: cov_b == 1u8,
+            prev_lost: move prev_lost,
+            prev_rent,
+            prev_stands: move prev_stands,
+            prev_mint_decimals: move prev_mint_decimals,
+            prev_alts: move prev_alts,
+        })
+    }
+    if pos != buf.len() { return .None }
+    .Some(PrevLayerDiffStore { diffs: move diffs })
+}
+
+/// Durably persists `PrevLayerDiffStore` to `<state_dir>/judge_prev.bin` (removing any stale file if empty).
+pub fn save_prev_layer_diffs_file(
+    state_dir: str,
+    store: PrevLayerDiffStore,
+) needs { std.sys.Fs } fails { AppError } {
+    if state_dir.is_empty() { return }
+    let path = std.path.join(state_dir, JUDGE_PREV_FILE)
+    if store.diffs.is_empty() {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    let encoded = match encode_prev_layer_diffs(store) {
+        .Ok(b) => move b,
+        .Err(emsg) => fail AppError.Io { msg: move emsg },
+    }
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+    } catch {
+        _ => fail AppError.Io { msg: "failed persisting ${path}" },
+    }
+}
+
+/// Loads `<state_dir>/judge_prev.bin` if present and valid; returns empty store on missing/corrupt.
+pub fn load_prev_layer_diffs_file(state_dir: str) -> PrevLayerDiffStore needs { std.sys.Fs } {
+    if state_dir.is_empty() { return PrevLayerDiffStore.new() }
+    let path = std.path.join(state_dir, JUDGE_PREV_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, JUDGE_PREV_MAX_FILE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = move raw_opt else { return PrevLayerDiffStore.new() }
+    decode_prev_layer_diffs(raw.view_of()) ?? PrevLayerDiffStore.new()
+}
+
+// ============================================================================
+// 3. Compact Boot Checkpoint (`boot_checkpoint.bin`, `BBC1` v1) & Fast Boot Replay
+// ============================================================================
+
+/// Telemetry returned by `boot_replay_history_fast` / `boot_replay_history_fast_parallel`.
+@derive(Copy, Eq)
+pub struct BootReplayStats {
+    pub checkpoint_loaded: bool
+    pub restored_exact_blocks: u64
+    pub restored_fee_blocks: u64
+    pub replayed_blocks: u64
+    pub skipped_forked_blocks: u64
+}
+
+priv struct BootCpFeeBlock {
+    slot: u64
+    blockhash: codec.Key
+    block_time_ms: Option<u64>
+    total_txs: u64
+    samples: Vec<rpc_chain.FeeTxSample>
+}
+
+priv struct DecodedBootCheckpoint {
+    exact_slot: u64
+    tip_slot: u64
+    exact_blocks: Vec<tap.RecordedBlock>
+    open_blocks: Vec<tap.OpenBlock>
+    appended_tables: Vec<(codec.Key, Vec<(u64, codec.Key)>)>
+    fee_blocks: Vec<BootCpFeeBlock>
+}
+
+priv fn dict_intern(mut dict_map: Map<codec.Key, u32>, mut dict_vec: Vec<codec.Key>, k: codec.Key) -> u32 {
+    if dict_map.get_cloned(k) is .Some(idx) {
+        return idx
+    }
+    let idx = dict_vec.len().to_u32()
+    dict_vec.push(k)
+    dict_map.insert(k, idx)
+    idx
+}
+
+/// Encodes post-`exact_slot` `ExactState` recorded blocks, open blocks, ALT appends, and
+/// `FeeOracle` samples into a key-dictionary + zstd-1 + CRC32C `BBC1` v1 checkpoint.
+pub fn encode_boot_checkpoint(
+    exact: tap.ExactState,
+    fee_oracle: rpc_chain.FeeOracle,
+    hist: history.HistoryStore,
+) -> Result<Vec<u8>, str> {
+    let rec_blocks = exact.recorded_blocks()
+    let open_blocks = exact.copy_open_blocks()
+    let app_tables = exact.copy_appended_tables()
+
+    let dict_map: Map<codec.Key, u32> = Map.with_capacity(4_096u64)
+    let dict_vec: Vec<codec.Key> = Vec.with_capacity(4_096u64)
+
+    // Pre-encode block sections into a body buffer while building the shared key dictionary.
+    let sections = std.bytes.Bytes.with_capacity(8_192u64)
+
+    // Section A: Recorded blocks above exact_slot (deduplicating keys per block).
+    let b_cnt = std.num.min(rec_blocks.len(), BOOT_CP_MAX_BLOCKS)
+    sections.push_u32_le(b_cnt.to_u32())
+    for bi in 0u64..b_cnt {
+        let rb = rec_blocks[bi]
+        sections.push_u64_le(rb.slot)
+        sections.push_u64_le(rb.parent_slot)
+        sections.push_bytes(rb.blockhash.bytes)
+        sections.push_byte(if rb.is_complete { 1u8 } else { 0u8 })
+        let seen_k: Map<codec.Key, bool> = Map.with_capacity(rb.keys.len())
+        let idxs: Vec<u32> = Vec.with_capacity(rb.keys.len())
+        for ki in 0u64..rb.keys.len() {
+            let k = rb.keys[ki]
+            if !seen_k.contains(k) {
+                seen_k.insert(k, true)
+                idxs.push(dict_intern(mut dict_map, mut dict_vec, k))
+            }
+        }
+        sections.push_u32_le(idxs.len().to_u32())
+        for ii in 0u64..idxs.len() {
+            sections.push_u32_le(idxs[ii])
+        }
+    }
+
+    // Section B: Open blocks (unresolved ALT lookups).
+    let o_cnt = std.num.min(open_blocks.len(), BOOT_CP_MAX_OPEN_BLOCKS)
+    sections.push_u32_le(o_cnt.to_u32())
+    for oi in 0u64..o_cnt {
+        let ob = open_blocks[oi]
+        sections.push_u64_le(ob.slot)
+        sections.push_u64_le(ob.parent_slot)
+        sections.push_bytes(ob.blockhash.bytes)
+        sections.push_u32_le(ob.lookups.len().to_u32())
+        for li in 0u64..ob.lookups.len() {
+            let lkp = ob.lookups[li]
+            let tidx = dict_intern(mut dict_map, mut dict_vec, lkp.table)
+            sections.push_u32_le(tidx)
+            sections.push_u32_le(lkp.indexes.len().to_u32())
+            if !lkp.indexes.is_empty() {
+                sections.push_bytes(lkp.indexes.view_of())
+            }
+        }
+        sections.push_u32_le(ob.keys.len().to_u32())
+        for ki in 0u64..ob.keys.len() {
+            let kidx = dict_intern(mut dict_map, mut dict_vec, ob.keys[ki])
+            sections.push_u32_le(kidx)
+        }
+    }
+
+    // Section C: Appended ALT entries above exact_slot.
+    let a_cnt = std.num.min(app_tables.len(), BOOT_CP_MAX_APPENDED_TABLES)
+    sections.push_u32_le(a_cnt.to_u32())
+    for ai in 0u64..a_cnt {
+        let tidx = dict_intern(mut dict_map, mut dict_vec, app_tables[ai].0)
+        sections.push_u32_le(tidx)
+        let ents = app_tables[ai].1.view_of()
+        sections.push_u32_le(ents.len().to_u32())
+        for ei in 0u64..ents.len() {
+            sections.push_u64_le(ents[ei].0)
+            let aidx = dict_intern(mut dict_map, mut dict_vec, ents[ei].1)
+            sections.push_u32_le(aidx)
+        }
+    }
+
+    // Section D: FeeOracle blocks (up to 150 newest blocks, tagged with canonical blockhash).
+    let valid_fee_indices: Vec<u64> = []
+    for fi in 0u64..fee_oracle.blocks.len() {
+        let fslot = fee_oracle.blocks[fi].slot
+        if hist.blockhash_at(fslot) is .Some(_) {
+            valid_fee_indices.push(fi)
+        }
+    }
+    let f_cnt = std.num.min(valid_fee_indices.len(), BOOT_CP_MAX_FEE_BLOCKS)
+    sections.push_u32_le(f_cnt.to_u32())
+    for fi in 0u64..f_cnt {
+        let fb = fee_oracle.blocks[valid_fee_indices[fi]]
+        let fbh = hist.blockhash_at(fb.slot) ?? codec.Key.zero()
+        sections.push_u64_le(fb.slot)
+        sections.push_bytes(fbh.bytes)
+        match fb.block_time_ms {
+            .Some(ms) => {
+                sections.push_byte(1u8)
+                sections.push_u64_le(ms)
+            },
+            .None => {
+                sections.push_byte(0u8)
+                sections.push_u64_le(0u64)
+            },
+        }
+        sections.push_u64_le(fb.total_txs)
+        let sc = std.num.min(fb.samples.len(), BOOT_CP_MAX_FEE_SAMPLES)
+        sections.push_u32_le(sc.to_u32())
+        for si in 0u64..sc {
+            let smp = fb.samples[si]
+            sections.push_u64_le(smp.micro_lamports_per_cu)
+            sections.push_u32_le(smp.writable_accounts.len().to_u32())
+            for wi in 0u64..smp.writable_accounts.len() {
+                let widx = dict_intern(mut dict_map, mut dict_vec, smp.writable_accounts[wi])
+                sections.push_u32_le(widx)
+            }
+        }
+    }
+
+    if dict_vec.len() > BOOT_CP_MAX_DICT_KEYS {
+        return .Err("boot checkpoint key dictionary exceeds limit")
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(20u64 + dict_vec.len() * 32u64 + sections.len())
+    inner.push_u64_le(exact.exact_slot)
+    inner.push_u64_le(exact.tip_slot)
+    inner.push_u32_le(dict_vec.len().to_u32())
+    for di in 0u64..dict_vec.len() {
+        inner.push_bytes(dict_vec[di].bytes)
+    }
+    inner.push_bytes(sections.view_of())
+
+    let packed = match try pack.zstd_compress(inner.view_of(), 1) {
+        .Ok(p) => move p,
+        .Err(_) => return .Err("failed compressing boot checkpoint"),
+    }
+    let out = std.bytes.Bytes.with_capacity(12u64 + packed.len())
+    out.push_bytes(BOOT_CP_MAGIC)
+    out.push_u32_le(BOOT_CP_VERSION)
+    out.push_bytes(packed.view_of())
+    let crc = hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    .Ok(out.into_vec())
+}
+
+priv fn decode_boot_checkpoint(raw: [u8]) -> Option<DecodedBootCheckpoint> {
+    if raw.len() < 12u64 { return .None }
+    if raw[0] != BOOT_CP_MAGIC[0]
+        || raw[1] != BOOT_CP_MAGIC[1]
+        || raw[2] != BOOT_CP_MAGIC[2]
+        || raw[3] != BOOT_CP_MAGIC[3]
+    {
+        return .None
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = std.bytes.load_u32_le(raw, body_len)
+    if hash.crc32c(raw[0u64..body_len]) != stored_crc {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != BOOT_CP_VERSION {
+        return .None
+    }
+    let unpacked = match try pack.zstd_decompress(raw[8u64..body_len], BOOT_CP_MAX_UNPACKED_BYTES) {
+        .Ok(u) => move u,
+        .Err(_) => return .None,
+    }
+    let buf = unpacked.view_of()
+    let pos: u64 = 0u64
+
+    let .Some(exact_slot) = rs_read_u64(buf, mut pos) else { return .None }
+    let .Some(tip_slot) = rs_read_u64(buf, mut pos) else { return .None }
+    let .Some(d_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let d_cnt = d_cnt_u32.to_u64()
+    if d_cnt > BOOT_CP_MAX_DICT_KEYS || d_cnt > (buf.len() - pos) / 32u64 {
+        return .None
+    }
+    let dict: Vec<codec.Key> = Vec.with_capacity(d_cnt)
+    for _ in 0u64..d_cnt {
+        let .Some(k) = rs_read_key(buf, mut pos) else { return .None }
+        dict.push(k)
+    }
+
+    // Section A: Recorded blocks
+    let .Some(b_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let b_cnt = b_cnt_u32.to_u64()
+    if b_cnt > BOOT_CP_MAX_BLOCKS || b_cnt > (buf.len() - pos) / 53u64 {
+        return .None
+    }
+    let exact_blocks: Vec<tap.RecordedBlock> = Vec.with_capacity(b_cnt)
+    for _ in 0u64..b_cnt {
+        let .Some(slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(parent_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(blockhash) = rs_read_key(buf, mut pos) else { return .None }
+        let .Some(comp_b) = rs_read_u8(buf, mut pos) else { return .None }
+        if comp_b > 1u8 { return .None }
+        let .Some(k_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let k_cnt = k_cnt_u32.to_u64()
+        if k_cnt > (buf.len() - pos) / 4u64 { return .None }
+        let keys: Vec<codec.Key> = Vec.with_capacity(k_cnt)
+        for _ in 0u64..k_cnt {
+            let .Some(idx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let idx = idx_u32.to_u64()
+            if idx >= dict.len() { return .None }
+            keys.push(dict[idx])
+        }
+        exact_blocks.push(tap.RecordedBlock {
+            slot,
+            parent_slot,
+            blockhash,
+            keys: move keys,
+            is_complete: comp_b == 1u8,
+        })
+    }
+
+    // Section B: Open blocks
+    let .Some(o_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let o_cnt = o_cnt_u32.to_u64()
+    if o_cnt > BOOT_CP_MAX_OPEN_BLOCKS || o_cnt > (buf.len() - pos) / 56u64 {
+        return .None
+    }
+    let open_blocks: Vec<tap.OpenBlock> = Vec.with_capacity(o_cnt)
+    for _ in 0u64..o_cnt {
+        let .Some(slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(parent_slot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(blockhash) = rs_read_key(buf, mut pos) else { return .None }
+        let .Some(l_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let l_cnt = l_cnt_u32.to_u64()
+        if l_cnt > (buf.len() - pos) / 8u64 { return .None }
+        let lookups: Vec<tap.OpenLookup> = Vec.with_capacity(l_cnt)
+        for _ in 0u64..l_cnt {
+            let .Some(tidx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let tidx = tidx_u32.to_u64()
+            if tidx >= dict.len() { return .None }
+            let .Some(ilen_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let ilen = ilen_u32.to_u64()
+            if ilen > buf.len() - pos { return .None }
+            let idxs = std.slice.to_vec(buf[pos..(pos + ilen)])
+            pos += ilen
+            lookups.push(tap.OpenLookup { table: dict[tidx], indexes: move idxs })
+        }
+        let .Some(k_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let k_cnt = k_cnt_u32.to_u64()
+        if k_cnt > (buf.len() - pos) / 4u64 { return .None }
+        let keys: Vec<codec.Key> = Vec.with_capacity(k_cnt)
+        for _ in 0u64..k_cnt {
+            let .Some(kidx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let kidx = kidx_u32.to_u64()
+            if kidx >= dict.len() { return .None }
+            keys.push(dict[kidx])
+        }
+        open_blocks.push(tap.OpenBlock {
+            slot,
+            parent_slot,
+            blockhash,
+            lookups: move lookups,
+            keys: move keys,
+        })
+    }
+
+    // Section C: Appended ALT entries
+    let .Some(a_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let a_cnt = a_cnt_u32.to_u64()
+    if a_cnt > BOOT_CP_MAX_APPENDED_TABLES || a_cnt > (buf.len() - pos) / 8u64 {
+        return .None
+    }
+    let appended_tables: Vec<(codec.Key, Vec<(u64, codec.Key)>)> = Vec.with_capacity(a_cnt)
+    for _ in 0u64..a_cnt {
+        let .Some(tidx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let tidx = tidx_u32.to_u64()
+        if tidx >= dict.len() { return .None }
+        let .Some(ec_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let ec = ec_u32.to_u64()
+        if ec > (buf.len() - pos) / 12u64 { return .None }
+        let ents: Vec<(u64, codec.Key)> = Vec.with_capacity(ec)
+        for _ in 0u64..ec {
+            let .Some(eslot) = rs_read_u64(buf, mut pos) else { return .None }
+            let .Some(aidx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let aidx = aidx_u32.to_u64()
+            if aidx >= dict.len() { return .None }
+            ents.push((eslot, dict[aidx]))
+        }
+        appended_tables.push((dict[tidx], move ents))
+    }
+
+    // Section D: FeeOracle blocks
+    let .Some(f_cnt_u32) = rs_read_u32(buf, mut pos) else { return .None }
+    let f_cnt = f_cnt_u32.to_u64()
+    if f_cnt > BOOT_CP_MAX_FEE_BLOCKS || f_cnt > (buf.len() - pos) / 61u64 {
+        return .None
+    }
+    let fee_blocks: Vec<BootCpFeeBlock> = Vec.with_capacity(f_cnt)
+    for _ in 0u64..f_cnt {
+        let .Some(fslot) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(fbh) = rs_read_key(buf, mut pos) else { return .None }
+        let .Some(has_bt) = rs_read_u8(buf, mut pos) else { return .None }
+        if has_bt > 1u8 { return .None }
+        let .Some(bt_val) = rs_read_u64(buf, mut pos) else { return .None }
+        let block_time_ms: Option<u64> = if has_bt == 1u8 { .Some(bt_val) } else { .None }
+        let .Some(total_txs) = rs_read_u64(buf, mut pos) else { return .None }
+        let .Some(sc_u32) = rs_read_u32(buf, mut pos) else { return .None }
+        let sc = sc_u32.to_u64()
+        if sc > BOOT_CP_MAX_FEE_SAMPLES || sc > (buf.len() - pos) / 12u64 {
+            return .None
+        }
+        let samples: Vec<rpc_chain.FeeTxSample> = Vec.with_capacity(sc)
+        for _ in 0u64..sc {
+            let .Some(cu) = rs_read_u64(buf, mut pos) else { return .None }
+            let .Some(wc_u32) = rs_read_u32(buf, mut pos) else { return .None }
+            let wc = wc_u32.to_u64()
+            if wc > (buf.len() - pos) / 4u64 { return .None }
+            let wkeys: Vec<codec.Key> = Vec.with_capacity(wc)
+            for _ in 0u64..wc {
+                let .Some(widx_u32) = rs_read_u32(buf, mut pos) else { return .None }
+                let widx = widx_u32.to_u64()
+                if widx >= dict.len() { return .None }
+                wkeys.push(dict[widx])
+            }
+            samples.push(rpc_chain.FeeTxSample {
+                micro_lamports_per_cu: cu,
+                writable_accounts: move wkeys,
+            })
+        }
+        fee_blocks.push(BootCpFeeBlock {
+            slot: fslot,
+            blockhash: fbh,
+            block_time_ms,
+            total_txs,
+            samples: move samples,
+        })
+    }
+
+    if pos != buf.len() { return .None }
+    .Some(DecodedBootCheckpoint {
+        exact_slot,
+        tip_slot,
+        exact_blocks: move exact_blocks,
+        open_blocks: move open_blocks,
+        appended_tables: move appended_tables,
+        fee_blocks: move fee_blocks,
+    })
+}
+
+/// Durably persists `<state_dir>/boot_checkpoint.bin` via atomic write-temp + fsync + rename.
+pub fn save_boot_checkpoint_file(
+    state_dir: str,
+    exact: tap.ExactState,
+    fee_oracle: rpc_chain.FeeOracle,
+    hist: history.HistoryStore,
+) needs { std.sys.Fs } fails { AppError } {
+    if state_dir.is_empty() { return }
+    let encoded = match encode_boot_checkpoint(exact, fee_oracle, hist) {
+        .Ok(b) => move b,
+        .Err(emsg) => fail AppError.Io { msg: move emsg },
+    }
+    let path = std.path.join(state_dir, BOOT_CHECKPOINT_FILE)
+    try {
+        safe.write_atomic_durable(path, encoded.view_of())?
+    } catch {
+        _ => fail AppError.Io { msg: "failed persisting ${path}" },
+    }
+}
+
+priv fn load_boot_checkpoint_file(state_dir: str) -> Option<DecodedBootCheckpoint> needs { std.sys.Fs } {
+    if state_dir.is_empty() { return .None }
+    let path = std.path.join(state_dir, BOOT_CHECKPOINT_FILE)
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, BOOT_CP_MAX_FILE_BYTES)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    decode_boot_checkpoint(raw.view_of())
+}
+
+// ============================================================================
+// Fast Cached-ALT, No-`names.bin`, Per-Volume-FD (and Parallel) Boot Replay
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct MissingBootRow {
+    row: history.ChainRow
+    need_exact: bool
+    need_fee: bool
+}
+
+priv struct ParsedFeeTxRaw {
+    cu_price: u64
+    static_wkeys: Vec<codec.Key>
+    alt_lookups: Vec<tap.OpenLookup>
+}
+
+priv struct ParsedBootBlock {
+    slot: u64
+    parent_slot: u64
+    blockhash: codec.Key
+    block_time: Option<i64>
+    total_tx_count: u32
+    need_exact: bool
+    need_fee: bool
+    all_read: bool
+    static_wkeys: Vec<codec.Key>
+    alt_lookups: Vec<tap.OpenLookup>
+    appended: Vec<(codec.Key, Vec<codec.Key>)>
+    fee_txs: Vec<ParsedFeeTxRaw>
+}
+
+priv fn boot_resolve_alt_cached(
+    tbl: codec.Key,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Vec<codec.Key>>,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    if alt_cache.get_view(tbl) is .Some(cached) {
+        return cached.view_of().to_vec()
+    }
+    let entries = streams.resolve_alt_entries(tbl, store, hist)
+    alt_cache.insert(tbl, entries.view_of().to_vec())
+    entries
+}
+
+priv fn rs_close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move opt is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn rs_put_opt_fd(mut opt: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut opt, .Some(move fd))
+    rs_close_opt_fd(move prev)
+}
+
+/// Reads and parses a slice of `MissingBootRow`s using ONE open FD pair (`heads.bin` + `bodies.bin`)
+/// per volume (ZERO `names.bin` reads, ZERO LRU cache churn!). Pure off-store read-only work.
+priv fn parse_missing_boot_rows_worker(
+    hist_dir: str,
+    rows: [MissingBootRow],
+) -> Vec<ParsedBootBlock> needs { std.sys.Fs } {
+    let out: Vec<ParsedBootBlock> = Vec.with_capacity(rows.len())
+    if rows.is_empty() { return out }
+
+    let cur_vol: u64 = 0u64
+    let has_vol = false
+    let hfd_opt: Option<std.os.Fd> = .None
+    let bfd_opt: Option<std.os.Fd> = .None
+
+    defer rs_close_opt_fd(move hfd_opt)
+    defer rs_close_opt_fd(move bfd_opt)
+
+    for i in 0u64..rows.len() {
+        let mr = rows[i]
+        let row = mr.row
+        if !has_vol || row.vol_from != cur_vol {
+            rs_close_opt_fd(std.mem.replace(mut hfd_opt, .None))
+            rs_close_opt_fd(std.mem.replace(mut bfd_opt, .None))
+            let vdir = history.volume_dir_path(hist_dir, row.vol_from)
+            let oh = try std.sys.Fs.open(std.path.join(vdir, "heads.bin"), std.sys.OpenHow.ReadNonBlockNoFollow)
+            let ob = try std.sys.Fs.open(std.path.join(vdir, "bodies.bin"), std.sys.OpenHow.ReadNonBlockNoFollow)
+            match (move oh, move ob) {
+                (.Ok(hf), .Ok(bf)) => {
+                    rs_put_opt_fd(mut hfd_opt, move hf)
+                    rs_put_opt_fd(mut bfd_opt, move bf)
+                    cur_vol = row.vol_from
+                    has_vol = true
+                },
+                (.Ok(hf), .Err(_)) => {
+                    std.sys.Fs.close_quiet(move hf)
+                    has_vol = false
+                    continue
+                },
+                (.Err(_), .Ok(bf)) => {
+                    std.sys.Fs.close_quiet(move bf)
+                    has_vol = false
+                    continue
+                },
+                (.Err(_), .Err(_)) => {
+                    has_vol = false
+                    continue
+                },
+            }
+        }
+
+        let hraw_opt: Option<Vec<u8>> = match std.mem.replace(mut hfd_opt, .None) {
+            .Some(hfd) => {
+                let r: Option<Vec<u8>> = match try std.sys.Fs.read_exact_at(hfd, row.head_offset, row.head_len.to_u64()) {
+                    .Ok(v) => .Some(move v),
+                    .Err(_) => .None,
+                }
+                rs_put_opt_fd(mut hfd_opt, move hfd)
+                move r
+            },
+            .None => .None,
+        }
+        let .Some(hraw) = move hraw_opt else { continue }
+        let .Ok(head) = try history.decode_head_record(hraw.view_of()) else { continue }
+        let braw_opt: Option<Vec<u8>> = match std.mem.replace(mut bfd_opt, .None) {
+            .Some(bfd) => {
+                let r: Option<Vec<u8>> = match try std.sys.Fs.read_exact_at(bfd, head.body_offset, head.body_len.to_u64()) {
+                    .Ok(v) => .Some(move v),
+                    .Err(_) => .None,
+                }
+                rs_put_opt_fd(mut bfd_opt, move bfd)
+                move r
+            },
+            .None => .None,
+        }
+        let .Some(braw) = move braw_opt else { continue }
+        let .Ok(tx_raws) = try history.unpack_block_tx_messages_no_names(head, braw.view_of()) else { continue }
+
+        let all_read = true
+        let seen_k: Map<codec.Key, bool> = Map.new()
+        let static_wkeys: Vec<codec.Key> = []
+        let alt_lookups: Vec<tap.OpenLookup> = []
+        let appended: Vec<(codec.Key, Vec<codec.Key>)> = []
+        let fee_txs: Vec<ParsedFeeTxRaw> = if mr.need_fee { Vec.with_capacity(tx_raws.len()) } else { [] }
+
+        for ti in 0u64..tx_raws.len() {
+            match try codec.parse_transaction(tx_raws[ti].view_of()) {
+                .Ok(ptx) => {
+                    let sw = codec.tx_writable_static_keys(ptx)
+                    if mr.need_exact {
+                        for wi in 0u64..sw.len() {
+                            let k = sw[wi]
+                            if !seen_k.contains(k) {
+                                seen_k.insert(k, true)
+                                static_wkeys.push(k)
+                            }
+                        }
+                        for t in move tap.appended_tables_of(ptx) {
+                            appended.push(move t)
+                        }
+                    }
+                    let tx_lkps: Vec<tap.OpenLookup> = []
+                    for li in 0u64..ptx.address_table_lookups.len() {
+                        let lkp = ptx.address_table_lookups[li]
+                        if lkp.writable_indexes.is_empty() { continue }
+                        if mr.need_exact {
+                            alt_lookups.push(tap.OpenLookup {
+                                table: lkp.account_key,
+                                indexes: lkp.writable_indexes.view_of().to_vec(),
+                            })
+                        }
+                        if mr.need_fee {
+                            tx_lkps.push(tap.OpenLookup {
+                                table: lkp.account_key,
+                                indexes: lkp.writable_indexes.view_of().to_vec(),
+                            })
+                        }
+                    }
+                    if mr.need_fee {
+                        let cu = rpc_chain.tx_cu_price_micro_lamports(ptx)
+                        fee_txs.push(ParsedFeeTxRaw {
+                            cu_price: cu,
+                            static_wkeys: move sw,
+                            alt_lookups: move tx_lkps,
+                        })
+                    }
+                },
+                .Err(_) => {
+                    all_read = false
+                },
+            }
+        }
+
+        out.push(ParsedBootBlock {
+            slot: row.slot,
+            parent_slot: row.parent_slot,
+            blockhash: row.blockhash,
+            block_time: row.block_time_opt(),
+            total_tx_count: row.total_tx_count,
+            need_exact: mr.need_exact,
+            need_fee: mr.need_fee,
+            all_read,
+            static_wkeys: move static_wkeys,
+            alt_lookups: move alt_lookups,
+            appended: move appended,
+            fee_txs: move fee_txs,
+        })
+    }
+    out
+}
+
+priv fn apply_parsed_boot_block(
+    move pb: ParsedBootBlock,
+    exact_slot: u64,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut alt_cache: Map<codec.Key, Vec<codec.Key>>,
+    mut exact: tap.ExactState,
+    mut fee_oracle: rpc_chain.FeeOracle,
+) needs { std.sys.Fs } {
+    if pb.need_fee {
+        let fee_samples: Vec<rpc_chain.FeeTxSample> = Vec.with_capacity(pb.fee_txs.len())
+        for ft in move pb.fee_txs {
+            let wkeys = move ft.static_wkeys
+            for lkp in move ft.alt_lookups {
+                let entries = boot_resolve_alt_cached(lkp.table, store, hist, mut alt_cache)
+                if exact.name_lookup(lkp, entries.view_of(), exact.exact_slot) is .Some(ks) {
+                    for ki in 0u64..ks.len() { wkeys.push(ks[ki]) }
+                }
+            }
+            fee_samples.push(rpc_chain.FeeTxSample {
+                micro_lamports_per_cu: ft.cu_price,
+                writable_accounts: move wkeys,
+            })
+        }
+        let bt_ms: Option<u64> = match pb.block_time {
+            .Some(bt) => if bt > 0i64 { .Some(bt.to_u64().saturating_mul(1000u64)) } else { .None },
+            .None => .None,
+        }
+        fee_oracle.record_block(pb.slot, bt_ms, pb.total_tx_count.to_u64(), move fee_samples)
+    }
+
+    if pb.need_exact && exact_slot > 0u64 && pb.slot > exact_slot {
+        let seen: Map<codec.Key, bool> = Map.with_capacity(pb.static_wkeys.len() + pb.alt_lookups.len() * 2u64)
+        let wkeys: Vec<codec.Key> = Vec.with_capacity(pb.static_wkeys.len())
+        for ki in 0u64..pb.static_wkeys.len() {
+            let k = pb.static_wkeys[ki]
+            if !seen.contains(k) {
+                seen.insert(k, true)
+                wkeys.push(k)
+            }
+        }
+        let open: Vec<tap.OpenLookup> = []
+        for lkp in move pb.alt_lookups {
+            let entries = boot_resolve_alt_cached(lkp.table, store, hist, mut alt_cache)
+            match exact.name_lookup(lkp, entries.view_of(), exact.exact_slot) {
+                .Some(ks) => {
+                    for ki in 0u64..ks.len() {
+                        let k = ks[ki]
+                        if !seen.contains(k) {
+                            seen.insert(k, true)
+                            wkeys.push(k)
+                        }
+                    }
+                },
+                .None => open.push(move lkp),
+            }
+        }
+        let is_complete = pb.all_read && open.is_empty()
+        exact.record_block(pb.slot, pb.parent_slot, pb.blockhash, wkeys.view_of(), is_complete)
+        if pb.all_read && !is_complete {
+            exact.keep_open_block(tap.OpenBlock {
+                slot: pb.slot,
+                parent_slot: pb.parent_slot,
+                blockhash: pb.blockhash,
+                lookups: move open,
+                keys: [],
+            })
+        }
+        for ai in 0u64..pb.appended.len() {
+            exact.record_table_append(pb.slot, pb.appended[ai].0, pb.appended[ai].1.view_of())
+        }
+    }
+}
+
+priv fn boot_prepare_checkpoint_and_missing(
+    state_dir: str,
+    exact_slot: u64,
+    hist: history.HistoryStore,
+    mut exact: tap.ExactState,
+    mut fee_oracle: rpc_chain.FeeOracle,
+) -> (Vec<MissingBootRow>, BootReplayStats) needs { std.sys.Fs } {
+    let stats = BootReplayStats {
+        checkpoint_loaded: false,
+        restored_exact_blocks: 0u64,
+        restored_fee_blocks: 0u64,
+        replayed_blocks: 0u64,
+        skipped_forked_blocks: 0u64,
+    }
+    let htip = hist.tip_slot()
+    let hfirst = hist.first_available_slot()
+    if htip == 0u64 || hfirst == 0u64 || hfirst > htip {
+        return ([], stats)
+    }
+
+    let fee_floor = if htip > 150u64 { std.num.max(hfirst, htip - 150u64) } else { hfirst }
+    let replay_start = if exact_slot > 0u64 {
+        std.num.min(fee_floor, std.num.max(hfirst, exact_slot + 1u64))
+    } else {
+        fee_floor
+    }
+    let bounded_start = if htip > BOOT_BLOCKS_BACK {
+        std.num.max(replay_start, htip - BOOT_BLOCKS_BACK)
+    } else {
+        replay_start
+    }
+
+    let canon_rows = hist.canonical_rows_in_range(bounded_start, htip)
+    if canon_rows.is_empty() {
+        return ([], stats)
+    }
+    let canon_by_slot: Map<u64, history.ChainRow> = Map.with_capacity(canon_rows.len())
+    for ci in 0u64..canon_rows.len() {
+        canon_by_slot.insert(canon_rows[ci].slot, canon_rows[ci])
+    }
+
+    let restored_exact_slots: Map<u64, bool> = Map.new()
+    let restored_fee_slots: Map<u64, bool> = Map.new()
+
+    if load_boot_checkpoint_file(state_dir) is .Some(cp) {
+        if cp.exact_slot == exact_slot {
+            stats.checkpoint_loaded = true
+            for rb in move cp.exact_blocks {
+                if exact_slot == 0u64 || rb.slot <= exact_slot || rb.slot < bounded_start || rb.slot > htip {
+                    continue
+                }
+                match canon_by_slot.get_cloned(rb.slot) {
+                    .Some(row) => {
+                        if row.blockhash == rb.blockhash && row.parent_slot == rb.parent_slot {
+                            exact.record_block(rb.slot, rb.parent_slot, rb.blockhash, rb.keys.view_of(), rb.is_complete)
+                            if !restored_exact_slots.contains(rb.slot) {
+                                restored_exact_slots.insert(rb.slot, true)
+                                stats.restored_exact_blocks += 1u64
+                            }
+                        } else {
+                            stats.skipped_forked_blocks += 1u64
+                        }
+                    },
+                    .None => {
+                        stats.skipped_forked_blocks += 1u64
+                    },
+                }
+            }
+            for ob in move cp.open_blocks {
+                if restored_exact_slots.contains(ob.slot) {
+                    if canon_by_slot.get_cloned(ob.slot) is .Some(row) {
+                        if row.blockhash == ob.blockhash && row.parent_slot == ob.parent_slot {
+                            exact.keep_open_block(move ob)
+                        }
+                    }
+                }
+            }
+            for pair in move cp.appended_tables {
+                let tbl = pair.0
+                for ent in move pair.1 {
+                    if restored_exact_slots.contains(ent.0) {
+                        exact.record_table_append(ent.0, tbl, [ent.1])
+                    }
+                }
+            }
+            for fb in move cp.fee_blocks {
+                if fb.slot < fee_floor || fb.slot > htip { continue }
+                if canon_by_slot.get_cloned(fb.slot) is .Some(row) {
+                    if row.blockhash == fb.blockhash {
+                        fee_oracle.record_block(fb.slot, fb.block_time_ms, fb.total_txs, move fb.samples)
+                        restored_fee_slots.insert(fb.slot, true)
+                        stats.restored_fee_blocks += 1u64
+                    } else {
+                        stats.skipped_forked_blocks += 1u64
+                    }
+                }
+            }
+        } else {
+            // Stale checkpoint written for a different `exact_slot` (e.g. after layer advance
+            // without shutdown flush or after a rollback-and-upgrade): remove and fall back cleanly.
+            let _ = try std.sys.Fs.remove(std.path.join(state_dir, BOOT_CHECKPOINT_FILE))
+        }
+    }
+
+    let fee_row_start = canon_rows.len().saturating_sub(150u64)
+    let missing: Vec<MissingBootRow> = []
+    for ci in 0u64..canon_rows.len() {
+        let row = canon_rows[ci]
+        let need_exact = exact_slot > 0u64 && row.slot > exact_slot && !restored_exact_slots.contains(row.slot)
+        let need_fee = ci >= fee_row_start && row.slot >= fee_floor && !restored_fee_slots.contains(row.slot)
+        if need_exact || need_fee {
+            missing.push(MissingBootRow { row, need_exact, need_fee })
+        }
+    }
+    stats.replayed_blocks = missing.len()
+    (move missing, stats)
+}
+
+/// Fast single-threaded boot replay: restores from `<state_dir>/boot_checkpoint.bin` (validating
+/// canonical blockhashes), then incrementally replays ONLY missing/forked blocks via cached ALTs,
+/// single FD-pair per volume, and zero `names.bin` reads.
+pub fn boot_replay_history_fast(
+    state_dir: str,
+    exact_slot: u64,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut exact: tap.ExactState,
+    mut fee_oracle: rpc_chain.FeeOracle,
+) -> BootReplayStats needs { std.sys.Fs } {
+    let (missing, stats) = boot_prepare_checkpoint_and_missing(state_dir, exact_slot, hist, mut exact, mut fee_oracle)
+    if missing.is_empty() {
+        return stats
+    }
+    let parsed = parse_missing_boot_rows_worker(hist.dir, missing.view_of())
+    let alt_cache: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    for pb in move parsed {
+        apply_parsed_boot_block(move pb, exact_slot, store, hist, mut alt_cache, mut exact, mut fee_oracle)
+    }
+    stats
+}
+
+priv struct BootParseShardArg {
+    hist_dir: str
+    rows: Vec<MissingBootRow>
+}
+
+priv fn boot_parse_shard_entry(move arg: BootParseShardArg) -> Vec<ParsedBootBlock> needs { std.sys.Fs } {
+    parse_missing_boot_rows_worker(arg.hist_dir, arg.rows.view_of())
+}
+
+priv linear enum BootShardSlot {
+    Spawned { th: std.sys.Thread<Vec<ParsedBootBlock>> }
+    Fallback { rows: Vec<MissingBootRow> }
+}
+
+/// Parallel boot replay (used by `StateServer.open_parallel`): restores from `boot_checkpoint.bin`
+/// and runs any cold/crash fallback decompression + tx parsing across up to `threads` OS threads!
+pub fn boot_replay_history_fast_parallel(
+    state_dir: str,
+    exact_slot: u64,
+    store: accounts.AccountStore,
+    hist: history.HistoryStore,
+    mut exact: tap.ExactState,
+    mut fee_oracle: rpc_chain.FeeOracle,
+    threads: u64,
+) -> BootReplayStats needs { std.sys.Fs, std.sys.Threads } {
+    let (missing, stats) = boot_prepare_checkpoint_and_missing(state_dir, exact_slot, hist, mut exact, mut fee_oracle)
+    if missing.is_empty() {
+        return stats
+    }
+    let n = missing.len()
+    let workers = std.num.min(if threads == 0u64 { 1u64 } else { threads }, BOOT_FALLBACK_THREADS)
+    if workers <= 1u64 || n < BOOT_FALLBACK_PARALLEL_MIN_BLOCKS {
+        let parsed = parse_missing_boot_rows_worker(hist.dir, missing.view_of())
+        let alt_cache: Map<codec.Key, Vec<codec.Key>> = Map.new()
+        for pb in move parsed {
+            apply_parsed_boot_block(move pb, exact_slot, store, hist, mut alt_cache, mut exact, mut fee_oracle)
+        }
+        return stats
+    }
+
+    let eff_workers = std.num.min(workers, n)
+    let chunk = (n + eff_workers - 1u64) / eff_workers
+    let shard_slots: Vec<BootShardSlot> = Vec.new_linear()
+
+    let start: u64 = 0u64
+    while start < n {
+        let end = std.num.min(start + chunk, n)
+        let part: Vec<MissingBootRow> = Vec.with_capacity(end - start)
+        for i in start..end { part.push(missing[i]) }
+        let arg = BootParseShardArg { hist_dir: hist.dir.clone(), rows: move part }
+        match std.sys.Thread.spawn(
+            move arg,
+            std.sys.Thread.Options { name: .Some("boot-replay"), stack_bytes: .None },
+            boot_parse_shard_entry,
+        ) {
+            .Ok(t) => shard_slots.push_linear(.Spawned { th: move t }),
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                shard_slots.push_linear(.Fallback { rows: move ret.rows })
+            },
+        }
+        start = end
+    }
+
+    // Drain chunks strictly in ascending chunk index order regardless of spawn failures.
+    let alt_cache: Map<codec.Key, Vec<codec.Key>> = Map.new()
+    shard_slots.drain_with { move slot =>
+        let parsed_part: Vec<ParsedBootBlock> = match move slot {
+            .Spawned { th } => th.join(),
+            .Fallback { rows } => parse_missing_boot_rows_worker(hist.dir, rows.view_of()),
+        }
+        for pb in move parsed_part {
+            apply_parsed_boot_block(move pb, exact_slot, store, hist, mut alt_cache, mut exact, mut fee_oracle)
+        }
+    }
+    stats
+}
+
+// ============================================================================
+// 4. Parallel `StateServer.open_parallel` (Concurrent Store Open + Fast Boot)
+// ============================================================================
+
+priv struct OpenIdxArg {
+    idx_dir: str
+}
+
+priv fn open_idx_worker(move arg: OpenIdxArg) -> Result<index.IndexStore, AppError> needs { std.sys.Fs } {
+    try {
+        .Ok(index.IndexStore.open(arg.idx_dir)?)
+    } catch {
+        _ => .Err(AppError.Index { msg: "failed opening IndexStore in ${arg.idx_dir}" }),
+    }
+}
+
+priv struct OpenHistArg {
+    hist_dir: str
+    free_gb: u64
+}
+
+priv fn open_hist_worker(move arg: OpenHistArg) -> Result<history.HistoryStore, AppError> needs { std.sys.Fs } {
+    try {
+        .Ok(history.HistoryStore.open(arg.hist_dir, arg.free_gb)?)
+    } catch {
+        _ => .Err(AppError.History { msg: "failed opening HistoryStore in ${arg.hist_dir}" }),
+    }
+}
+
+priv struct OpenMetaArg {
+    state_dir: str
+}
+
+priv fn open_meta_worker(move arg: OpenMetaArg) -> (Option<PersistedStateMeta>, Option<tap.ExactState>) needs { std.sys.Fs } {
+    let sm = load_state_meta_files(arg.state_dir)
+    let ex = tap.load_exact_meta(arg.state_dir)
+    (move sm, move ex)
+}
+
+/// Opens `StateServer` with parallel store initialization (`AccountStore`, `IndexStore`,
+/// `HistoryStore`, and `state_meta.bin` + `exact_state.bin` concurrently) plus fast checkpointed
+/// (and parallel fallback) boot replay. Preserves identical invariants to `StateServer.open`.
+pub fn StateServer.open_parallel(
+    cfg: ServerConfig,
+) -> StateServer needs { std.sys.Fs, std.sys.Threads } fails { AppError } {
+    if cfg.state_dir.is_empty() {
+        fail AppError.Config { msg: "STATE_DIR must not be empty" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(cfg.state_dir)?
+    } catch {
+        e => fail AppError.Io { msg: "failed creating STATE_DIR ${cfg.state_dir}: ${e.path}" },
+    }
+
+    let accts_dir = std.path.join(cfg.state_dir, "accounts")
+    let idx_dir = std.path.join(cfg.state_dir, "indexes")
+    let hist_dir = std.path.join(cfg.state_dir, "history")
+
+    // Launch IndexStore, HistoryStore, and exact/state_meta loads concurrently while main thread opens AccountStore!
+    let idx_th: Option<std.sys.Thread<Result<index.IndexStore, AppError>>> = match std.sys.Thread.spawn(
+        OpenIdxArg { idx_dir: idx_dir.clone() },
+        std.sys.Thread.Options { name: .Some("boot-index"), stack_bytes: .None },
+        open_idx_worker,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(_) => .None,
+    }
+    let hist_th: Option<std.sys.Thread<Result<history.HistoryStore, AppError>>> = match std.sys.Thread.spawn(
+        OpenHistArg { hist_dir: hist_dir.clone(), free_gb: cfg.history_free_gb },
+        std.sys.Thread.Options { name: .Some("boot-history"), stack_bytes: .None },
+        open_hist_worker,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(_) => .None,
+    }
+    let meta_th: Option<std.sys.Thread<(Option<PersistedStateMeta>, Option<tap.ExactState>)>> = match std.sys.Thread.spawn(
+        OpenMetaArg { state_dir: cfg.state_dir.clone() },
+        std.sys.Thread.Options { name: .Some("boot-meta"), stack_bytes: .None },
+        open_meta_worker,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(_) => .None,
+    }
+
+    // Open AccountStore on current thread in parallel with the 3 helper threads.
+    let acct_res: Result<accounts.AccountStore, AppError> = try {
+        .Ok(accounts.AccountStore.open(accts_dir)?)
+    } catch {
+        _ => .Err(AppError.Accounts { msg: "failed opening AccountStore in $accts_dir" }),
+    }
+
+    // Always join all spawned helper threads before propagating any error!
+    let idx_res: Result<index.IndexStore, AppError> = match move idx_th {
+        .Some(t) => t.join(),
+        .None => open_idx_worker(OpenIdxArg { idx_dir: idx_dir.clone() }),
+    }
+    let hist_res: Result<history.HistoryStore, AppError> = match move hist_th {
+        .Some(t) => t.join(),
+        .None => open_hist_worker(OpenHistArg { hist_dir: hist_dir.clone(), free_gb: cfg.history_free_gb }),
+    }
+    let (meta_opt, exact_opt) = match move meta_th {
+        .Some(t) => t.join(),
+        .None => open_meta_worker(OpenMetaArg { state_dir: cfg.state_dir.clone() }),
+    }
+
+    let store = match move acct_res { .Ok(s) => move s, .Err(e) => fail e }
+    let idx = match move idx_res { .Ok(i) => move i, .Err(e) => fail e }
+    let hist = match move hist_res { .Ok(h) => move h, .Err(e) => fail e }
+    hist.set_chain_delta_compact_interval(CHAIN_DELTA_RECORDS)
+
+    let restored_bank = bank.BankManifest.empty()
+    let snap_accts_loaded: u64 = 0
+    let snap_bytes_loaded: u64 = 0
+    let blks_ingested: u64 = 0
+    let txs_ingested: u64 = 0
+    let restored_full_slot: u64 = 0
+    if move meta_opt is .Some(meta) {
+        restored_bank = move meta.bank
+        snap_accts_loaded = meta.snapshot_accounts_loaded
+        snap_bytes_loaded = meta.snapshot_bytes_loaded
+        blks_ingested = meta.blocks_ingested
+        txs_ingested = meta.txs_ingested
+        restored_full_slot = meta.full_slot
+    }
+
+    let exact_slot = store.exact_slot()
+    let base_slot = store.base_slot()
+    if exact_slot > 0u64 && restored_bank.slot == 0u64 {
+        restored_bank.slot = exact_slot
+        restored_bank.epoch = bank.epoch_of_slot(restored_bank.epoch_schedule, exact_slot)
+    }
+    if restored_bank.slot > 0u64
+        && restored_bank.block_height > 0u64
+        && restored_bank.block_height <= restored_bank.slot
+    {
+        let _ = try hist.note_layer_anchor_ram(
+            restored_bank.slot,
+            restored_bank.block_height,
+            restored_bank.transaction_count,
+        )
+    }
+    if exact_slot > 0u64 && idx.slot == 0u64 {
+        if (try idx.rebuild_from_accounts(store)) is .Ok(_) {
+            if restored_bank.capitalization > 0u64 {
+                idx.set_total_supply(restored_bank.capitalization)
+            }
+            let _ = try idx.save()
+        }
+    }
+    if restored_bank.capitalization > 0u64 {
+        idx.set_total_supply(restored_bank.capitalization)
+    }
+
+    let (exact, restored_exact_ok) = finish_restore_exact_and_prints(
+        move exact_opt, accts_dir, mut store, exact_slot, base_slot, restored_full_slot,
+    )
+    let fee_oracle = rpc_chain.FeeOracle.new()
+    let _ = boot_replay_history_fast_parallel(
+        cfg.state_dir, exact_slot, store, hist, mut exact, mut fee_oracle, BOOT_FALLBACK_THREADS,
+    )
+
+    let htip = hist.tip_slot()
+    if htip > exact.tip_slot {
+        exact.tip_slot = htip
+    }
+    if restored_bank.slot > exact.tip_slot {
+        exact.tip_slot = restored_bank.slot
+    }
+
+    let signer = cfg.build_proof_signer()
+    let send_cfg = cfg.to_send_config()
+    let jito_cfg = cfg.to_jito_config()
+    let relay = match try send.JitoRelay.new(jito_cfg) {
+        .Ok(r) => move r,
+        .Err(_) => send.JitoRelay.from_send_config(send_cfg),
+    }
+    let send_engine = send.SendEngine.new(send_cfg, move relay)
+    let rl = evloop.RateLimiter.new(cfg.rpc_rate_limit_rps, cfg.rpc_rate_limit_burst, RATE_LIMIT_MAX_BUCKETS)
+
+    let snap_status: str = if exact_slot > 0u64 { "ready" } else { "idle" }
+    let idx_ready = idx.slot > 0u64
+    let hub = streams.SubscriptionHub.new()
+    for bi in 0u64..fee_oracle.blocks.len() {
+        let b = fee_oracle.blocks[bi]
+        let ws_samples: Vec<(u64, Vec<codec.Key>)> = Vec.with_capacity(b.samples.len())
+        for si in 0u64..b.samples.len() {
+            ws_samples.push((b.samples[si].micro_lamports_per_cu, b.samples[si].writable_accounts.view_of().to_vec()))
+        }
+        hub.fee_oracle.record_block(b.slot, ws_samples.view_of())
+    }
+    let shredstream = streams.ShredstreamHub.new(cfg.shredstream_max_subs, cfg.grpc_x_token)
+
+    let started_ns: u64 = std.sync.wait_clock_ns()
+    let has_runtime_already = restored_exact_ok && !exact.runtime_written_keys().is_empty()
+    let server = StateServer {
+        config: cfg.duplicate(),
+        rpc_ctx: streams.WsRpcContext {
+            store: move store,
+            idx: move idx,
+            hist: move hist,
+            exact: move exact,
+            bank_state: move restored_bank,
+            sched: leaders.LeaderScheduleCache.empty(),
+        },
+        fee_oracle: move fee_oracle,
+        zk: compressed.ZkState.new(),
+        proof_signer: signer,
+        proof_store: proof.ShredProofStore.new(),
+        hub: move hub,
+        shredstream: move shredstream,
+        rate_limiter: move rl,
+        send_config: move send_cfg,
+        send_engine: move send_engine,
+        active_bls: .None,
+        snapshot_status: snap_status,
+        snapshot_last_error: .None,
+        snapshot_accounts_loaded: snap_accts_loaded,
+        snapshot_bytes_loaded: snap_bytes_loaded,
+        snapshot_active: false,
+        indexes_ready: idx_ready,
+        blocks_ingested: blks_ingested,
+        txs_ingested: txs_ingested,
+        early_slots_seen: 0u64,
+        early_batches_seen: 0u64,
+        early_entries_seen: 0u64,
+        slot_aborts_seen: 0u64,
+        next_ws_client_id: 1u64,
+        last_window: tap.LastWindow.empty(started_ns),
+    }
+    let _ = server.refresh_schedule_from_bank()
+    if !has_runtime_already {
+        server.load_runtime_written_votes()
+    }
+    let boot_head = server.head_slot()
+    if boot_head > 0u64 {
+        server.proof_store.set_indexed_slot(boot_head)
+    }
+    server.sync_local_chain()
+    server
+}
+
+// ============================================================================
+// 5. Legacy Replay Reference (Used Exclusively by BEFORE/AFTER Benchmarks)
+// ============================================================================
+
+/// Exact replica of the pre-Package-3 `StateServer.open` `BOOT_BLOCKS_BACK` replay loop
+/// (`hist.get_block` + uncached `collect_tx_writable_keys`) for honest apples-to-apples benchmarking.
+fn boot_replay_legacy_for_bench(
+    exact_slot: u64,
+    store: accounts.AccountStore,
+    mut hist: history.HistoryStore,
+    mut exact: tap.ExactState,
+    mut fee_oracle: rpc_chain.FeeOracle,
+) needs { std.sys.Fs } {
+    let htip = hist.tip_slot()
+    let hfirst = hist.first_available_slot()
+    if htip == 0u64 || hfirst == 0u64 || hfirst > htip { return }
+    let fee_floor = if htip > 150u64 { std.num.max(hfirst, htip - 150u64) } else { hfirst }
+    let replay_start = if exact_slot > 0u64 {
+        std.num.min(fee_floor, std.num.max(hfirst, exact_slot + 1u64))
+    } else {
+        fee_floor
+    }
+    let bounded_start = if htip > BOOT_BLOCKS_BACK {
+        std.num.max(replay_start, htip - BOOT_BLOCKS_BACK)
+    } else {
+        replay_start
+    }
+    let cur = bounded_start
+    while cur <= htip {
+        if hist.blockhash_at(cur) is .Some(_) {
+            if (try hist.get_block(cur)) is .Ok(.Some(blk)) {
+                let fee_samples: Vec<rpc_chain.FeeTxSample> = []
+                let written_keys: Vec<codec.Key> = []
+                let all_read = true
+                let open: Vec<tap.OpenLookup> = []
+                let appended: Vec<(codec.Key, Vec<codec.Key>)> = []
+                for ti in 0u64..blk.txs.len() {
+                    match try codec.parse_transaction(blk.txs[ti].raw_tx.view_of()) {
+                        .Ok(ptx) => {
+                            let wkeys = collect_tx_writable_keys(ptx, store, hist, exact, mut open)
+                            for t in move tap.appended_tables_of(ptx) { appended.push(move t) }
+                            for wi in 0u64..wkeys.len() { written_keys.push(wkeys[wi]) }
+                            let cu_price = rpc_chain.tx_cu_price_micro_lamports(ptx)
+                            fee_samples.push(rpc_chain.FeeTxSample {
+                                micro_lamports_per_cu: cu_price,
+                                writable_accounts: move wkeys,
+                            })
+                        },
+                        .Err(_) => { all_read = false },
+                    }
+                }
+                if cur >= fee_floor {
+                    let bt_ms: Option<u64> = match blk.block_time {
+                        .Some(bt) => if bt > 0i64 { .Some(bt.to_u64().saturating_mul(1000u64)) } else { .None },
+                        .None => .None,
+                    }
+                    fee_oracle.record_block(cur, bt_ms, blk.total_tx_count.to_u64(), move fee_samples)
+                }
+                if exact_slot > 0u64 && cur > exact_slot {
+                    let is_complete = all_read && open.is_empty()
+                    exact.record_block(cur, blk.parent_slot, blk.blockhash, written_keys.view_of(), is_complete)
+                    if all_read && !is_complete {
+                        exact.keep_open_block(tap.OpenBlock {
+                            slot: cur,
+                            parent_slot: blk.parent_slot,
+                            blockhash: blk.blockhash,
+                            lookups: move open,
+                            keys: [],
+                        })
+                    }
+                    for i in 0u64..appended.len() {
+                        exact.record_table_append(cur, appended[i].0, appended[i].1.view_of())
+                    }
+                }
+            }
+        }
+        if cur == std.u64.MAX { break }
+        cur += 1u64
+    }
+}
+
+/// Exact replica of the pre-Package-3 `seed_initial_recent_blocks` (`hist.get_block` loop)
+/// for honest apples-to-apples benchmarking.
+fn seed_recent_blocks_legacy_for_bench(mut hist: history.HistoryStore) -> Vec<RecentBlockSummary> needs { std.sys.Fs } {
+    let out: Vec<RecentBlockSummary> = []
+    let htip = hist.tip_slot()
+    let hfirst = hist.first_available_slot()
+    if htip == 0u64 || hfirst == 0u64 || hfirst > htip { return out }
+    let scan_floor = if htip > 1_024u64 { std.num.max(hfirst, htip - 1_024u64) } else { hfirst }
+    let cur = htip
+    while cur >= scan_floor && out.len() < MT_RECENT_BLOCKS_CAP {
+        if hist.blockhash_at(cur) is .Some(_) {
+            if (try hist.get_block(cur)) is .Ok(.Some(blk)) {
+                out.push(RecentBlockSummary {
+                    slot: blk.slot,
+                    parent_slot: blk.parent_slot,
+                    blockhash: blk.blockhash,
+                    block_height: hist.block_height_at(blk.slot) ?? 0u64,
+                    block_time: blk.block_time,
+                    tx_count: blk.total_tx_count,
+                    cum_tx_count: hist.transaction_count_at(blk.slot),
+                })
+            }
+        }
+        if cur == 0u64 || cur == scan_floor { break }
+        cur -= 1u64
+    }
+    out
+}

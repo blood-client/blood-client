@@ -1,7 +1,8 @@
 /// `getTransaction`, `TxForm` formatting (`json`/`jsonParsed`/`base64`/`base58`/`base64+zstd`),
 /// exact ALT resolution (live `AccountStore` + `history.get_closed_alt`), key ordering
 /// (`static ++ writable_alt ++ readonly_alt`), `meta` safety (`null` until result known;
-/// `preBalances`/`postBalances`/`preTokenBalances`/`postTokenBalances` NEVER `null`), and `is_lasting`.
+/// `preBalances`/`postBalances` are `[]` until effects arrive, while unknown `preTokenBalances`/
+/// `postTokenBalances` are `null`), and `is_lasting`.
 namespace rpc_chain
 
 priv const TX_TOP_LEVEL: u64 = 1
@@ -509,12 +510,13 @@ pub fn is_unpaid_tx_err(err_json: str) -> bool {
 
 /// Normalizes JSON-serialized `preTokenBalances`/`postTokenBalances` so that any entry with
 /// sum 0 has `uiTokenAmount.uiAmount = null` (`docs/rpc.md` Section 5).
+/// Returns `.Null` when token balances are unknown (`""` or `"null"`), never fabricating `[]`.
 priv fn parse_tx_token_balances_json(raw_json: str) -> codec.JsonValue {
     if raw_json.is_empty() {
-        return .Array([])
+        return .Null
     }
     let .Some(val) = json_parse_str(raw_json) else {
-        return .Array([])
+        return .Null
     }
     match val {
         .Array(items) => {
@@ -524,7 +526,7 @@ priv fn parse_tx_token_balances_json(raw_json: str) -> codec.JsonValue {
             }
             .Array(move out)
         },
-        _ => .Array([]),
+        _ => .Null,
     }
 }
 
@@ -953,12 +955,13 @@ priv fn build_tx_meta(
         codec.SIGNATURE_FEE_LAMPORTS
     }
 
-    // CRITICAL (`docs/rpc.md` Section 4): NEVER `null` for any of the four balance lists!
-    // Use `[]` until verified engine effects are available.
+    // `preBalances`/`postBalances` stay `[]` until verified engine effects arrive (web3.js breaks
+    // on `null` for SOL balances), while `preTokenBalances`/`postTokenBalances` are `null` where
+    // nobody knows them (matching `state/src/rpc/transactions.rs` and Solana RPC).
     let pre_bal_arr: Vec<codec.JsonValue> = []
     let post_bal_arr: Vec<codec.JsonValue> = []
-    let pre_tok_val: codec.JsonValue = .Array([])
-    let post_tok_val: codec.JsonValue = .Array([])
+    let pre_tok_val: codec.JsonValue = .Null
+    let post_tok_val: codec.JsonValue = .Null
 
     if use_effect && (effect_opt is .Some(eff)) {
         for b in eff.pre_balances { pre_bal_arr.push(.Uint(b)) }

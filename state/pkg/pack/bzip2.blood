@@ -726,3 +726,17 @@ pub fn Bzip2StreamDecoder.step_block(mut dec: Bzip2StreamDecoder, mut out: Vec<u
         }
     }
 }
+
+/// Returns true when the streaming bzip2 decoder completed at least one full stream and has no
+/// in-progress stream or unconsumed wire bits/bytes.
+pub fn Bzip2StreamDecoder.at_clean_stream_end(dec: Bzip2StreamDecoder) -> bool {
+    !dec.in_stream && dec.streams_done > 0u64 && bz_is_eof(dec.r, dec.buf.view_of())
+}
+
+/// Verifies that the streaming bzip2 decoder completed at least one full stream with no
+/// truncated trailing stream or leftover unparsed wire bits/bytes.
+pub fn Bzip2StreamDecoder.finish(dec: Bzip2StreamDecoder) fails { PackError } {
+    if !dec.at_clean_stream_end() {
+        fail PackError.Truncated
+    }
+}

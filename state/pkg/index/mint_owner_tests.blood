@@ -1,0 +1,1151 @@
+// Tests for Package 4: Owner in the index by mint (`mint_owner.blood`).
+// Covers:
+// - `.bsio` companion shard write/open/pairing/corruption & `idx_olog` companion delta log
+// - `SetAuthority(AccountOwner)` (owner changes with unchanged mint & amount) across deltas, restart, fold, and concurrent fold
+// - `prefix8` collisions (same & different owners), closes, updates, zero-amount accounts
+// - Legacy `BSIX` v2 backward compatibility (missing `.bsio`), mixed old+new shards, and automatic upgrade on fold
+// - Rollback safety (`index.desc`, `.bsix`, `idx_log` 100% v2/v1 compatible) & roll-forward detection when old binary wrote frames
+// - `getProgramAccounts` / `V2` owner & amount pre-filtering (zero disk reads for non-matching accounts)
+// - `largest_accounts_by_mint` exact tie-breaking & minimal account reads
+// - Bulk 80-byte spill builder (`build_mint_owner_shard_from_spill_with_run_cap`) fast path + multi-run external merge
+namespace index
+
+priv fn mo_key_with_prefix8(p8: u64, tag: u8, tail: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = ((p8 >> 56u64) & 0xffu64).to_u8()
+    b[1] = ((p8 >> 48u64) & 0xffu64).to_u8()
+    b[2] = ((p8 >> 40u64) & 0xffu64).to_u8()
+    b[3] = ((p8 >> 32u64) & 0xffu64).to_u8()
+    b[4] = ((p8 >> 24u64) & 0xffu64).to_u8()
+    b[5] = ((p8 >> 16u64) & 0xffu64).to_u8()
+    b[6] = ((p8 >> 8u64) & 0xffu64).to_u8()
+    b[7] = (p8 & 0xffu64).to_u8()
+    b[8] = tag
+    b[24] = ((tail >> 56u64) & 0xffu64).to_u8()
+    b[25] = ((tail >> 48u64) & 0xffu64).to_u8()
+    b[26] = ((tail >> 40u64) & 0xffu64).to_u8()
+    b[27] = ((tail >> 32u64) & 0xffu64).to_u8()
+    b[28] = ((tail >> 24u64) & 0xffu64).to_u8()
+    b[29] = ((tail >> 16u64) & 0xffu64).to_u8()
+    b[30] = ((tail >> 8u64) & 0xffu64).to_u8()
+    b[31] = (tail & 0xffu64).to_u8()
+    codec.Key { bytes: b }
+}
+
+// ============================================================================
+// Test 1: SetAuthority(AccountOwner) across delta, reopen, fold, and concurrent fold
+// ============================================================================
+
+test "mint_owner: SetAuthority(AccountOwner) updates owner cleanly across deltas, restart, and fold" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-setauth-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = IndexStore.open(idx_dir)?
+
+        let mint = key_in_idx_shard(12u64, 1u64)
+        let o1 = key_in_idx_shard(3u64, 10u64)
+        let o2 = key_in_idx_shard(4u64, 20u64)
+        let o3 = key_in_idx_shard(5u64, 30u64)
+        let k_tok = acct_key_spread(101u64)
+
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 500u64, .None)
+        commit_accounts_base(mut store, 100u64, [(k_tok, clone_account(a1))])?
+        idx.apply_changes(100u64, [(k_tok, .None)], [(k_tok, .Some(clone_account(a1)))])?
+        idx.flush_deltas()?
+
+        // Fold shard 12 -> writes paired .bsix + .bsio!
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 12u64)?
+        assert idx.has_mint_owners_for_shard(12u64)
+        let bsio_meta = idx.mint_owner_shard_meta_cloned(12u64)
+        assert bsio_meta is .Some(_)
+
+        // Verify mint_entries shows owner = o1.
+        let e1 = idx.snapshot_view().mint_entries(mint, 100u64, 0u64)?
+        assert e1.has_all_owners
+        assert e1.filled == 1u64 && e1.items.len() == 1u64
+        assert e1.items[0].amount == 500u64 && e1.items[0].owner == .Some(o1)
+
+        // SetAuthority(AccountOwner): o1 -> o2 while mint=mint and amount=500 stay UNCHANGED!
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, 500u64, .None)
+        let view_before = idx.snapshot_view()
+        idx.apply_changes(101u64, [(k_tok, .Some(clone_account(a1)))], [(k_tok, .Some(clone_account(a2)))])?
+        idx.flush_deltas()?
+
+        // Renewed view must reflect o2 (not o1)!
+        assert idx.can_renew(view_before)
+        let view_renewed = idx.renewed_view(move view_before)
+        let er = view_renewed.mint_entries(mint, 100u64, 0u64)?
+        assert er.has_all_owners && er.filled == 1u64 && er.items.len() == 1u64
+        assert er.items[0].owner == .Some(o2) && er.items[0].amount == 500u64
+
+        // Reopen from disk -> idx_olog must replay SetAuthority cleanly!
+        let idx_re = IndexStore.open(idx_dir)?
+        assert idx_re.has_mint_owners_for_shard(12u64)
+        let e2 = idx_re.snapshot_view().mint_entries(mint, 100u64, 0u64)?
+        assert e2.has_all_owners && e2.filled == 1u64 && e2.items.len() == 1u64
+        assert e2.items[0].owner == .Some(o2) && e2.items[0].amount == 500u64
+
+        // Concurrent SetAuthority(o2 -> o3) DURING an async fold!
+        let begun = idx_re.begin_fold(INDEX_FAMILY_MINT, 12u64)?
+        assert begun is .Some(_)
+        if move begun is .Some(fold) {
+            let a3 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o3, 500u64, .None)
+            idx_re.apply_changes(102u64, [(k_tok, .Some(clone_account(a2)))], [(k_tok, .Some(clone_account(a3)))])?
+            idx_re.flush_deltas()?
+            let made = fold.write()?
+            let retired = idx_re.finish_fold(move fold, move made)?
+            remove_paths_quiet(retired.view_of())
+        }
+        let e3 = idx_re.snapshot_view().mint_entries(mint, 100u64, 0u64)?
+        assert e3.has_all_owners && e3.filled == 1u64 && e3.items.len() == 1u64
+        assert e3.items[0].owner == .Some(o3) && e3.items[0].amount == 500u64
+
+        // Reopen again after fold + concurrent SetAuthority.
+        let idx_re2 = IndexStore.open(idx_dir)?
+        assert idx_re2.has_mint_owners_for_shard(12u64)
+        let e4 = idx_re2.snapshot_view().mint_entries(mint, 100u64, 0u64)?
+        assert e4.has_all_owners && e4.filled == 1u64 && e4.items.len() == 1u64
+        assert e4.items[0].owner == .Some(o3) && e4.items[0].amount == 500u64
+    }
+}
+
+// ============================================================================
+// Test 2: prefix8 collisions (different owners & same owner) + zero-amount + close
+// ============================================================================
+
+test "mint_owner: prefix8 collisions, zero-amount accounts, updates, and closes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-collision-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = IndexStore.open(idx_dir)?
+
+        let mint = key_in_idx_shard(7u64, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let o2 = key_in_idx_shard(2u64, 2u64)
+        let shared_p8: u64 = 0x1122_3344_5566_7788u64
+
+        // Three accounts sharing identical prefix8 AND identical amount=777:
+        // k1 & k2 belong to o1 (count=2!), k3 belongs to o2 (count=1!).
+        let k1 = mo_key_with_prefix8(shared_p8, 1u8, 1u64)
+        let k2 = mo_key_with_prefix8(shared_p8, 1u8, 2u64)
+        let k3 = mo_key_with_prefix8(shared_p8, 1u8, 3u64)
+        // Plus a zero-amount account k4 for o2.
+        let k4 = acct_key_spread(500u64)
+
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 777u64, .None)
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 777u64, .None)
+        let a3 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, 777u64, .None)
+        let a4 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, 0u64, .None)
+
+        commit_accounts_base(mut store, 100u64, [
+            (k1, clone_account(a1)),
+            (k2, clone_account(a2)),
+            (k3, clone_account(a3)),
+            (k4, clone_account(a4)),
+        ])?
+        idx.apply_changes(100u64, [], [
+            (k1, .Some(clone_account(a1))),
+            (k2, .Some(clone_account(a2))),
+            (k3, .Some(clone_account(a3))),
+            (k4, .Some(clone_account(a4))),
+        ])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 7u64)?
+
+        let ent = idx.snapshot_view().mint_entries(mint, 100u64, 10u64)?
+        assert ent.has_all_owners
+        assert ent.filled == 3u64
+        assert ent.empty == .Some(1u64)
+        // Sum of amount*count for o1 must be 1554 (2 accounts), o2 must be 777 (1 filled + 1 empty).
+        let o1_sum: u64 = 0u64
+        let o1_cnt: u64 = 0u64
+        let o2_sum: u64 = 0u64
+        let o2_cnt: u64 = 0u64
+        for it in ent.items {
+            if it.amount > 0u64 {
+                if it.owner == .Some(o1) {
+                    o1_sum += it.amount * it.count.to_u64()
+                    o1_cnt += it.count.to_u64()
+                } else if it.owner == .Some(o2) {
+                    o2_sum += it.amount * it.count.to_u64()
+                    o2_cnt += it.count.to_u64()
+                } else {
+                    assert false
+                }
+            }
+        }
+        assert o1_sum == 1_554u64 && o1_cnt == 2u64
+        assert o2_sum == 777u64 && o2_cnt == 1u64
+
+        // Close k1 -> o1 drops to count=1 (777), o2 remains untouched!
+        idx.apply_changes(101u64, [(k1, .Some(clone_account(a1)))], [(k1, .None)])?
+        idx.flush_deltas()?
+        let ent2 = idx.snapshot_view().mint_entries(mint, 100u64, 10u64)?
+        assert ent2.has_all_owners && ent2.filled == 2u64 && ent2.empty == .Some(1u64)
+
+        // Fold again and reopen.
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 7u64)?
+        let idx_re = IndexStore.open(idx_dir)?
+        let ent3 = idx_re.snapshot_view().mint_entries(mint, 100u64, 10u64)?
+        assert ent3.has_all_owners && ent3.filled == 2u64 && ent3.empty == .Some(1u64)
+    }
+}
+
+// ============================================================================
+// Test 3: Legacy BSIX v2 backward compat, mixed old+new shards, and auto-upgrade on fold
+// ============================================================================
+
+test "mint_owner: legacy shard without .bsio reads seamlessly, mixes with new shard, and upgrades on fold" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-legacy-upgrade-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        let tmp_spill = std.path.join(tmp.path(), "spill")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+        std.sys.Fs.make_dir_all(tmp_spill)?
+
+        let sh_old: u64 = 10u64
+        let sh_new: u64 = 25u64
+        let mint_old = key_in_idx_shard(sh_old, 1u64)
+        let mint_new = key_in_idx_shard(sh_new, 1u64)
+        let o1 = key_in_idx_shard(1u64, 11u64)
+        let o2 = key_in_idx_shard(2u64, 22u64)
+        let o3 = key_in_idx_shard(3u64, 33u64)
+        let k1 = acct_key_spread(10u64)
+        let k2 = acct_key_spread(20u64)
+        let k3 = acct_key_spread(30u64)
+
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_old, o1, 1_000u64, .None)
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_old, o2, 2_000u64, .None)
+        let a3 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_new, o3, 3_000u64, .None)
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 200u64, [
+            (k1, clone_account(a1)),
+            (k2, clone_account(a2)),
+            (k3, clone_account(a3)),
+        ])?
+
+        // Build ONLY a legacy 48-byte spill -> BSIX v2 shard (NO .bsio!) for sh_old!
+        let old_spill = std.path.join(tmp_spill, "old_s10.spill")
+        let sbuf = std.bytes.Bytes.with_capacity(96u64)
+        sbuf.push_bytes(mint_old.bytes)
+        sbuf.push_u64_le(1_000u64)
+        sbuf.push_u64_le(key_prefix8(k1))
+        sbuf.push_bytes(mint_old.bytes)
+        sbuf.push_u64_le(2_000u64)
+        sbuf.push_u64_le(key_prefix8(k2))
+        write_file_bytes(old_spill, sbuf.view_of())?
+        let .Some(old_meta) = build_index_shard_from_spill(idx_dir, INDEX_FAMILY_MINT, sh_old, 1u64, 200u64, old_spill, tmp_spill)? else {
+            assert false
+            return
+        }
+
+        // Build a NEW 80-byte owner spill -> paired BSIX v2 + BSIO shard for sh_new!
+        let new_spill = std.path.join(tmp_spill, "new_s25.spill")
+        let nbuf = std.bytes.Bytes.with_capacity(80u64)
+        nbuf.push_bytes(mint_new.bytes)
+        nbuf.push_u64_le(3_000u64)
+        nbuf.push_u64_le(key_prefix8(k3))
+        nbuf.push_bytes(o3.bytes)
+        write_file_bytes(new_spill, nbuf.view_of())?
+        let .Some(new_meta) = build_mint_owner_shard_from_spill(idx_dir, sh_new, 1u64, 200u64, new_spill, tmp_spill)? else {
+            assert false
+            return
+        }
+
+        let idx = IndexStore.open(idx_dir)?
+        idx.install_prebuilt_shards(200u64, 0u64, [move old_meta, move new_meta])?
+
+        // Mixed state: sh_old has NO owners, sh_new HAS owners!
+        assert !idx.has_mint_owners_for_shard(sh_old)
+        assert idx.has_mint_owners_for_shard(sh_new)
+
+        let view = idx.snapshot_view()
+        let e_old = view.mint_entries(mint_old, 100u64, 0u64)?
+        assert !e_old.has_all_owners && e_old.filled == 2u64
+        assert e_old.items[0].owner is .None
+
+        let e_new = view.mint_entries(mint_new, 100u64, 0u64)?
+        assert e_new.has_all_owners && e_new.filled == 1u64
+        assert e_new.items[0].owner == .Some(o3)
+
+        // Apply a SetAuthority(o1 -> o3) on k1 BEFORE upgrading sh_old (testing zero double-counting!).
+        let a1_new = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_old, o3, 1_000u64, .None)
+        let k4 = acct_key_spread(40u64)
+        let a4 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_old, o2, 500u64, .None)
+        let lth = store.lthash()
+        lth.sub_account(k1.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+        lth.add_account(k1.bytes, a1_new.owner.bytes, a1_new.lamports, a1_new.executable, a1_new.data.view_of())
+        lth.add_account(k4.bytes, a4.owner.bytes, a4.lamports, a4.executable, a4.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 200u64,
+            slot: 201u64,
+            expected_lthash: .Some(accounts.clone_lthash(lth)),
+            changes: [
+                accounts.AccountChange { key: k1, account: .Some(clone_account(a1_new)) },
+                accounts.AccountChange { key: k4, account: .Some(clone_account(a4)) },
+            ],
+        })?
+        idx.apply_changes(201u64, [(k1, .Some(clone_account(a1))), (k4, .None)], [(k1, .Some(clone_account(a1_new))), (k4, .Some(clone_account(a4)))])?
+        idx.flush_deltas()?
+
+        // Fold sh_old with AccountSnapshotView -> MUST upgrade automatically to .bsio!
+        let acct_view = store.view()
+        let begun = idx.begin_fold(INDEX_FAMILY_MINT, sh_old)?
+        assert begun is .Some(_)
+        if move begun is .Some(fold) {
+            assert fold.needs_owner_backfill()
+            let made = fold.write_with_accounts(acct_view)?
+            let retired = idx.finish_fold(move fold, move made)?
+            remove_paths_quiet(retired.view_of())
+        }
+
+        // Now sh_old MUST have complete owners!
+        assert idx.has_mint_owners_for_shard(sh_old)
+        let e_up = idx.snapshot_view().mint_entries(mint_old, 100u64, 0u64)?
+        assert e_up.has_all_owners && e_up.filled == 3u64
+        // Ordered by amount DESC: 2000 (o2), 1000 (o3 — updated by SetAuthority!), 500 (o2).
+        assert e_up.items[0].amount == 2_000u64 && e_up.items[0].owner == .Some(o2)
+        assert e_up.items[1].amount == 1_000u64 && e_up.items[1].owner == .Some(o3)
+        assert e_up.items[2].amount == 500u64 && e_up.items[2].owner == .Some(o2)
+
+        // Survives reopen!
+        let idx_re = IndexStore.open(idx_dir)?
+        assert idx_re.has_mint_owners_for_shard(sh_old)
+        assert idx_re.has_mint_owners_for_shard(sh_new)
+    }
+}
+
+// ============================================================================
+// Test 4: getProgramAccounts by mint pre-filters by owner & amount with ZERO non-matching reads
+// ============================================================================
+
+test "mint_owner: getProgramAccounts by mint+owner pre-filters before reading accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-gpa-prefilter-")?
+        defer tmp.close_quiet()
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let idx = IndexStore.open(idx_dir)?
+        let mint = key_in_idx_shard(15u64, 1u64)
+        let target_owner = key_in_idx_shard(2u64, 999u64)
+        let acct_map: Map<codec.Key, codec.StoredAccount> = Map.new()
+
+        // Create 500 token accounts for `mint`: only 2 belong to `target_owner`!
+        // Also give `target_owner` 1,500 OTHER-mint token accounts so planner picks `MintHolders` (500 < 1502)!
+        let new_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let target_k1 = acct_key_spread(10u64)
+        let target_k2 = acct_key_spread(250u64)
+        for i in 1u64..=500u64 {
+            let k = acct_key_spread(i)
+            let owner = if k == target_k1 || k == target_k2 {
+                target_owner
+            } else {
+                key_in_idx_shard(30u64 + (i % 20u64), i)
+            }
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, i * 10u64, .None)
+            acct_map.insert(k, clone_account(a))
+            new_rows.push((k, .Some(move a)))
+        }
+        let other_mint = key_in_idx_shard(16u64, 1u64)
+        for j in 1u64..=1_500u64 {
+            let k = acct_key_spread(10_000u64 + j)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, other_mint, target_owner, 1u64, .None)
+            acct_map.insert(k, clone_account(a))
+            new_rows.push((k, .Some(move a)))
+        }
+
+        idx.apply_changes(100u64, [], new_rows)?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 15u64)?
+        assert idx.compact_one_shard(INDEX_FAMILY_OWNER, 2u64)?
+
+        // Query SPL_TOKEN with memcmp(0, mint) + memcmp(32, target_owner) using instrumented resolver!
+        let filters: Vec<AccountFilter> = [
+            AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() },
+            AccountFilter.Memcmp { offset: 32u64, bytes: target_owner.bytes.to_vec() },
+        ]
+        let p8_to_keys: Map<u64, Vec<codec.Key>> = Map.new()
+        acct_map.for_each { k, _ => p8_to_keys.push_entry(key_prefix8(k), k) }
+
+        let resolved_prefixes: u64 = 0u64
+        let (rows, _, used, _) = exec_program_accounts_streaming_with_owners(
+            idx.dir,
+            idx.is_legacy_v1,
+            idx.shards.view_of(),
+            idx.mint_owner_shards.view_of(),
+            idx.mint_owner_incomplete.view_of(),
+            idx.base_owner_tokens.view_of(),
+            idx.base_delegate_tokens.view_of(),
+            idx.base_program_accounts.view_of(),
+            idx.base_mint_holders.view_of(),
+            idx.base_mint_owners.view_of(),
+            idx.base_fields.view_of(),
+            idx.delta_owner_tokens,
+            idx.delta_delegate_tokens,
+            idx.delta_program_accounts,
+            idx.delta_mint_holders,
+            idx.delta_mint_owners,
+            idx.delta_fields,
+            idx.overlay,
+            codec.SPL_TOKEN_PROGRAM_ID,
+            filters.view_of(),
+            .None,
+            .None,
+            false,
+            MAX_LIST_ACCOUNTS,
+            { items =>
+                resolved_prefixes += items.len()
+                let out: Vec<(codec.Key, codec.StoredAccount)> = []
+                for it in items {
+                    if p8_to_keys.get_view(it.prefix8) is .Some(ks) {
+                        for k in ks.view_of() {
+                            if acct_map.get_view(k) is .Some(a) {
+                                out.push((k, clone_account(a)))
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            { _ => 100u64 },
+        )?
+        assert used == QueryIndexUsed.MintHolders
+        assert rows.len() == 2u64
+        assert rows[0].0 == target_k1 && rows[1].0 == target_k2
+        // MUST have skipped ALL 498 non-matching accounts BEFORE calling resolve_p8!
+        assert resolved_prefixes == 2u64
+
+        // Also test paginated V2 with partial owner memcmp (first 16 bytes of target_owner)!
+        let partial_filters: Vec<AccountFilter> = [
+            AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() },
+            AccountFilter.Memcmp { offset: 32u64, bytes: target_owner.bytes[0u64..16u64].to_vec() },
+        ]
+        let v2_resolved: u64 = 0u64
+        let (v2_rows, v2_next, v2_used, _) = exec_program_accounts_streaming_with_owners(
+            idx.dir,
+            idx.is_legacy_v1,
+            idx.shards.view_of(),
+            idx.mint_owner_shards.view_of(),
+            idx.mint_owner_incomplete.view_of(),
+            idx.base_owner_tokens.view_of(),
+            idx.base_delegate_tokens.view_of(),
+            idx.base_program_accounts.view_of(),
+            idx.base_mint_holders.view_of(),
+            idx.base_mint_owners.view_of(),
+            idx.base_fields.view_of(),
+            idx.delta_owner_tokens,
+            idx.delta_delegate_tokens,
+            idx.delta_program_accounts,
+            idx.delta_mint_holders,
+            idx.delta_mint_owners,
+            idx.delta_fields,
+            idx.overlay,
+            codec.SPL_TOKEN_PROGRAM_ID,
+            partial_filters.view_of(),
+            .None,
+            .None,
+            true,
+            10u64,
+            { items =>
+                v2_resolved += items.len()
+                let out: Vec<(codec.Key, codec.StoredAccount)> = []
+                for it in items {
+                    if p8_to_keys.get_view(it.prefix8) is .Some(ks) {
+                        for k in ks.view_of() {
+                            if acct_map.get_view(k) is .Some(a) {
+                                out.push((k, clone_account(a)))
+                            }
+                        }
+                    }
+                }
+                out
+            },
+            { _ => 100u64 },
+        )?
+        assert v2_used == QueryIndexUsed.MintHolders
+        assert v2_rows.len() == 2u64 && v2_next.is_none()
+        assert v2_resolved == 2u64
+    }
+}
+
+// ============================================================================
+// Test 5: largest_accounts_by_mint exact tie-breaking (pubkey DESC) with minimal reads
+// ============================================================================
+
+test "mint_owner: largest_accounts_by_mint handles 200 tied accounts with exact pubkey DESC order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-largest-tie-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = IndexStore.open(idx_dir)?
+        let mint = key_in_idx_shard(19u64, 1u64)
+
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        let idx_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        // 5 strictly larger accounts (5000..5004) + 200 tied accounts all with amount=1000!
+        for i in 1u64..=5u64 {
+            let k = acct_key_spread(i)
+            let o = key_in_idx_shard(1u64, i)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o, 5_000u64 + i, .None)
+            base_rows.push((k, clone_account(a)))
+            idx_rows.push((k, .Some(move a)))
+        }
+        let tied_keys: Vec<codec.Key> = []
+        for i in 100u64..300u64 {
+            let k = acct_key_spread(i)
+            tied_keys.push(k)
+            let o = key_in_idx_shard(2u64, i)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o, 1_000u64, .None)
+            base_rows.push((k, clone_account(a)))
+            idx_rows.push((k, .Some(move a)))
+        }
+        commit_accounts_base(mut store, 100u64, base_rows)?
+        idx.apply_changes(100u64, [], idx_rows)?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 19u64)?
+
+        let top20 = idx.largest_accounts_by_mint(store, mint, 20u64)?
+        assert top20.len() == 20u64
+        // First 5 must be 5005, 5004, 5003, 5002, 5001
+        for i in 0u64..5u64 {
+            assert top20[i].1 == 5_005u64 - i
+        }
+        // Remaining 15 must be the 15 HIGHEST pubkeys among the 200 tied keys (seq 299 down to 285)!
+        tied_keys.sort_by { a, b => compare_keys(b, a) }
+        for i in 0u64..15u64 {
+            assert top20[5u64 + i].1 == 1_000u64
+            assert top20[5u64 + i].0 == tied_keys[i]
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Rollback format invariants & Roll-forward detection when old binary wrote idx_log
+// ============================================================================
+
+test "mint_owner: rollback format invariants and roll-forward detection after old binary runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-rollback-")?
+        defer tmp.close_quiet()
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let idx = IndexStore.open(idx_dir)?
+        let mint = key_in_idx_shard(22u64, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let k1 = acct_key_spread(1u64)
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 900u64, .None)
+
+        idx.apply_changes(100u64, [], [(k1, .Some(clone_account(a1)))])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 22u64)?
+        assert idx.has_mint_owners_for_shard(22u64)
+
+        // Verify index.desc ONLY lists standard .bsix and idx_log_*.bin files (100% readable by baseline binary!).
+        let .Some(desc) = safe.load_descriptor(idx_dir, INDEX_DESC_FILE) catch { e => fail safe_err_to_index_err("load desc", e) } else {
+            assert false
+            return
+        }
+        for f in desc.files {
+            assert parse_index_shard_filename(f.name).is_some() || parse_idx_log_filename(f.name).is_some()
+        }
+
+        // Simulate rollback -> old binary appends a BSIL frame WITHOUT writing idx_olog!
+        let k2 = acct_key_spread(2u64)
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 400u64, .None)
+        idx.apply_changes(101u64, [], [(k2, .Some(clone_account(a2)))])?
+        idx.flush_deltas()?
+        // Delete idx_olog file to simulate old binary having written idx_log without idx_olog!
+        let olog_path = std.path.join(idx_dir, idx_olog_filename(idx.active_log_segment))
+        let _ = try { std.sys.Fs.remove(olog_path)? } catch { _ => {} }
+
+        // Reopen with new binary: MUST NOT fail, and MUST detect shard 22 is owner-incomplete!
+        let idx_rf = IndexStore.open(idx_dir)?
+        assert !idx_rf.has_mint_owners_for_shard(22u64)
+        let ent = idx_rf.snapshot_view().mint_entries(mint, 100u64, 0u64)?
+        assert !ent.has_all_owners && ent.filled == 2u64
+    }
+}
+
+// ============================================================================
+// Test 7: Bulk 80-byte spill builder (1-pass + forced external multi-run merge)
+// ============================================================================
+
+test "mint_owner: build_mint_owner_shard_from_spill_with_run_cap fast path and external merge parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-spill-builder-")?
+        defer tmp.close_quiet()
+        let d_fast = std.path.join(tmp.path(), "fast")
+        let d_ext = std.path.join(tmp.path(), "ext")
+        let tmp_dir = std.path.join(tmp.path(), "tmp")
+        std.sys.Fs.make_dir_all(d_fast)?
+        std.sys.Fs.make_dir_all(d_ext)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+
+        let sh: u64 = 9u64
+        let m1 = key_in_idx_shard(sh, 1u64)
+        let m2 = key_in_idx_shard(sh, 2u64)
+        let sp = std.path.join(tmp_dir, "m9.spill")
+        let buf = std.bytes.Bytes.with_capacity(600u64 * SPILL_MINT_OWNER_RECORD_BYTES)
+        for i in 0u64..600u64 {
+            let m = if i % 2u64 == 0u64 { m1 } else { m2 }
+            let amt = (i % 50u64) * 10u64
+            let p8 = key_prefix8(acct_key_spread((i * 17u64) % 400u64 + 1u64))
+            let ow = key_in_idx_shard(1u64, (i % 30u64) + 1u64)
+            buf.push_bytes(m.bytes)
+            buf.push_u64_le(amt)
+            buf.push_u64_le(p8)
+            buf.push_bytes(ow.bytes)
+        }
+        write_file_bytes(sp, buf.view_of())?
+
+        let .Some(meta_fast) = build_mint_owner_shard_from_spill_with_run_cap(d_fast, sh, 1u64, 500u64, sp, tmp_dir, SPILL_DEFAULT_RUN_CAP_BYTES)? else {
+            assert false
+            return
+        }
+        // Force external multi-run merge with tiny 4,000-byte run cap (~50 records/run -> 12 runs)!
+        let .Some(meta_ext) = build_mint_owner_shard_from_spill_with_run_cap(d_ext, sh, 1u64, 500u64, sp, tmp_dir, 4_000u64)? else {
+            assert false
+            return
+        }
+        assert meta_fast.entry_count == meta_ext.entry_count
+        assert meta_fast.checksum.crc32c == meta_ext.checksum.crc32c
+
+        let bsio_fast = try_load_mint_owner_shard_meta(d_fast, sh, 1u64, 0u32, meta_fast.checksum)
+        let bsio_ext = try_load_mint_owner_shard_meta(d_ext, sh, 1u64, 0u32, meta_ext.checksum)
+        assert bsio_fast is .Some(_) && bsio_ext is .Some(_)
+        if bsio_fast is .Some(bf) && bsio_ext is .Some(be) {
+            assert bf.entry_count == be.entry_count
+            assert bf.checksum.crc32c == be.checksum.crc32c
+        }
+    }
+}
+
+test "mint_owner audit #1: rollback SetAuthority (Scenario A) and owner-shard log retirement across restart (Scenario B) NEVER trust stale .bsio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-rollback-sa-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let sh_m: u64 = 22u64
+        let mint = key_in_idx_shard(sh_m, 1u64)
+        let o1 = key_in_idx_shard(4u64, 1u64)
+        let o2 = key_in_idx_shard(5u64, 2u64)
+        let k1 = acct_key_spread(101u64)
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 9_000u64, .None)
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 100u64, [(k1, clone_account(a1))])?
+
+        let idx = IndexStore.open(idx_dir)?
+        idx.apply_changes(100u64, [(k1, .None)], [(k1, .Some(clone_account(a1)))])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, sh_m)?
+        assert idx.compact_one_shard(INDEX_FAMILY_OWNER, 4u64)?
+        assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, index_shard_of_key(codec.SPL_TOKEN_PROGRAM_ID))?
+        assert idx.has_mint_owners_for_shard(sh_m)
+
+        // Scenario A: Save pre-rollback `idx_mown.state`, then simulate baseline `f4ca2d8` applying
+        // SetAuthority(o1 -> o2) with same mint & amount (0 family-3 ops!) and folding owner shards
+        // so `is_log_done` retires `idx_log` completely while `idx_f3_*.bsix` stays untouched at gen=1!
+        let old_state_bytes = std.sys.Fs.read(std.path.join(idx_dir, MINT_OWNER_STATE_FILE))?
+        let a1_o2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, 9_000u64, .None)
+        let lth = store.lthash()
+        lth.sub_account(k1.bytes, a1.owner.bytes, a1.lamports, a1.executable, a1.data.view_of())
+        lth.add_account(k1.bytes, a1_o2.owner.bytes, a1_o2.lamports, a1_o2.executable, a1_o2.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            expected_lthash: .Some(accounts.clone_lthash(lth)),
+            changes: [accounts.AccountChange { key: k1, account: .Some(clone_account(a1_o2)) }],
+        })?
+
+        // Apply only the owner-family ops that f4ca2d8 would write (0 mint-family ops!) and fold owner shards.
+        idx.apply_changes(101u64, [(k1, .Some(clone_account(a1)))], [(k1, .Some(clone_account(a1_o2)))])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_OWNER, 4u64)?
+        assert idx.compact_one_shard(INDEX_FAMILY_OWNER, 5u64)?
+        // Restore stale pre-rollback `idx_mown.state` (simulating f4ca2d8 which never updates `idx_mown.state`!)
+        // and remove `idx_olog` so only f4ca2d8's artifacts remain!
+        write_file_bytes(std.path.join(idx_dir, MINT_OWNER_STATE_FILE), old_state_bytes.view_of())?
+
+        // Reopen with new binary: `idx_mown.state` desc_crc mismatches -> MUST NOT trust stale `.bsio` (o1)!
+        let reopened_a = IndexStore.open(idx_dir)?
+        assert !reopened_a.has_mint_owners_for_shard(sh_m)
+        let me_a = reopened_a.mint_entries(mint, 10u64, 0u64)?
+        assert !me_a.has_all_owners && me_a.filled == 1u64
+
+        // Scenario B: Fold an unrelated shard / flush deltas so `idx_log` is gone & `idx_mown.state` is
+        // rewritten, then RESTART again BEFORE mint shard `sh_m` has been backfilled -> `sh_m` MUST
+        // STILL be marked incomplete across the restart!
+        reopened_a.flush_deltas()?
+        let restarted_b = IndexStore.open(idx_dir)?
+        assert !restarted_b.has_mint_owners_for_shard(sh_m)
+
+        // Now backfill `sh_m` with `AccountSnapshotView` -> upgrades cleanly to `.bsio` carrying `o2`!
+        let av = store.view()
+        let begun = restarted_b.begin_fold(INDEX_FAMILY_MINT, sh_m)?
+        assert begun is .Some(_)
+        if move begun is .Some(fold) {
+            assert fold.needs_owner_backfill()
+            let made = fold.write_with_accounts(av)?
+            let retired = restarted_b.finish_fold(move fold, move made)?
+            remove_paths_quiet(retired.view_of())
+        }
+        assert restarted_b.has_mint_owners_for_shard(sh_m)
+
+        // Survives restart with verified owner `o2`!
+        let final_idx = IndexStore.open(idx_dir)?
+        assert final_idx.has_mint_owners_for_shard(sh_m)
+        let me_final = final_idx.mint_entries(mint, 10u64, 0u64)?
+        assert me_final.has_all_owners && me_final.items.len() == 1u64
+        assert me_final.items[0].owner == .Some(o2)
+    }
+}
+
+test "mint_owner audit #2: BSOL header op_count mismatch, duplicate fseq, and mismatched bsil_crc32c are strictly rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-bsol-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        let sh_m: u64 = 25u64
+        let mint = key_in_idx_shard(sh_m, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let o2 = key_in_idx_shard(2u64, 2u64)
+        let k1 = acct_key_spread(11u64)
+
+        // 1. Tampered header `op_count` (bytes 28..36) vs payload `op_count` -> decode MUST fail!
+        let op = MintOwnerDeltaOp { mint, amount: 50u64, prefix8: key_prefix8(k1), owner: o1, delta: 1i64 }
+        let raw = encode_mint_owner_delta_frame(1u32, 100u64, 0x1234_5678u32, [op])
+        let (ds, dslot, dcrc, dops) = decode_mint_owner_delta_frame(raw.view_of())?
+        assert ds == 1u32 && dslot == 100u64 && dcrc == 0x1234_5678u32 && dops.len() == 1u64
+
+        // Rewrite header op_count at offset 28 to 99 and recompute trailer CRC -> decode MUST still fail!
+        let bad = raw.clone()
+        let crc_off = bad.len() - 4u64
+        std.bytes.store_u64_le_slice(mut bad, 28u64, 99u64)
+        let new_crc = hash.crc32c(bad.view_of()[0u64..crc_off])
+        std.bytes.store_u32_le_slice(mut bad, crc_off, new_crc)
+        assert (try decode_mint_owner_delta_frame(bad.view_of())) is .Err(_)
+
+        // 2. Duplicate fseq (`[seq=1, seq=1]`) and wrong `bsil_crc32c` in `idx_olog` -> replay stops cleanly!
+        let expected_frames: Map<u32, (u64, u32)> = Map.new()
+        expected_frames.insert(1u32, (100u64, 0xAAAA_BBBBu32))
+        expected_frames.insert(2u32, (101u64, 0xCCCC_DDDDu32))
+
+        let f1_ok = encode_mint_owner_delta_frame(1u32, 100u64, 0xAAAA_BBBBu32, [op])
+        let f1_dup = encode_mint_owner_delta_frame(1u32, 100u64, 0xAAAA_BBBBu32, [op])
+        let dup_buf = std.bytes.Bytes.with_capacity(f1_ok.len() + f1_dup.len())
+        dup_buf.push_bytes(f1_ok.view_of())
+        dup_buf.push_bytes(f1_dup.view_of())
+        write_file_bytes(std.path.join(dir, idx_olog_filename(0u64)), dup_buf.view_of())?
+
+        let cseq = Vec.filled(INDEX_SHARDS, 0u32)
+        let prev_seq: u32 = 0u32
+        let matched: Set<u32> = Set.new()
+        let deltas: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
+        let end_off = replay_idx_olog_segment(dir, 0u64, 2u32, cseq.view_of(), expected_frames, mut prev_seq, mut matched, mut deltas)
+        // Stopped right after first valid fseq=1; duplicate fseq=1 rejected!
+        assert end_off == f1_ok.len() && prev_seq == 1u32 && matched.contains(1u32) && !matched.contains(2u32)
+
+        // Wrong `bsil_crc32c` on fseq=2 -> rejected and NOT added to `matched`!
+        let f2_wrong_crc = encode_mint_owner_delta_frame(2u32, 101u64, 0x9999_9999u32, [MintOwnerDeltaOp { mint, amount: 50u64, prefix8: key_prefix8(k1), owner: o2, delta: 1i64 }])
+        let mis_buf = std.bytes.Bytes.with_capacity(f1_ok.len() + f2_wrong_crc.len())
+        mis_buf.push_bytes(f1_ok.view_of())
+        mis_buf.push_bytes(f2_wrong_crc.view_of())
+        write_file_bytes(std.path.join(dir, idx_olog_filename(0u64)), mis_buf.view_of())?
+
+        let prev2: u32 = 0u32
+        let matched2: Set<u32> = Set.new()
+        let deltas2: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
+        let end2 = replay_idx_olog_segment(dir, 0u64, 2u32, cseq.view_of(), expected_frames, mut prev2, mut matched2, mut deltas2)
+        assert end2 == f1_ok.len() && matched2.contains(1u32) && !matched2.contains(2u32)
+    }
+}
+
+test "mint_owner audit #3: legacy v1 index.bin store returns exact program_accounts, V2, mint_entries, and largest_accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-v1-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let mint = key_in_idx_shard(12u64, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let o2 = key_in_idx_shard(2u64, 2u64)
+        let k1 = acct_key_spread(1u64)
+        let k2 = acct_key_spread(2u64)
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, 500u64, .None)
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, 300u64, .None)
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 50u64, [(k1, clone_account(a1)), (k2, clone_account(a2))])?
+
+        // Serialize a real legacy v1 `index.bin` (no `index.desc`, no `.bsix`, no `.bsio`)!
+        let mem = IndexStore.empty("")
+        mem.rebuild_from_rows(50u64, [(k1, clone_account(a1)), (k2, clone_account(a2))])
+        let leg_bytes = encode_index_snapshot(mem)
+        write_file_bytes(std.path.join(idx_dir, INDEX_BIN_FILE), leg_bytes.view_of())?
+
+        let v1_idx = IndexStore.open(idx_dir)?
+        assert v1_idx.is_legacy_v1
+        assert !v1_idx.has_mint_owners_for_shard(12u64)
+
+        let filters: Vec<AccountFilter> = [
+            AccountFilter.Memcmp { offset: 0u64, bytes: mint.bytes.to_vec() },
+            AccountFilter.Memcmp { offset: 32u64, bytes: o1.bytes.to_vec() },
+        ]
+        // Previously hardcoded `is_legacy_v1 = false` returned `[]` here!
+        let (rows, _) = v1_idx.program_accounts(store, ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: filters.clone(),
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert rows.len() == 1u64 && rows[0].0 == k1
+
+        let iv = v1_idx.snapshot_view()
+        let av = store.view()
+        let (vrows, _) = iv.program_accounts(av, ProgramQuery {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: filters.clone(),
+            limit: .None,
+            pagination_key: .None,
+            changed_since_slot: .None,
+        })?
+        assert vrows.len() == 1u64 && vrows[0].0 == k1
+
+        let v2p = iv.program_accounts_v2(av, ProgramV2Query {
+            program: codec.SPL_TOKEN_PROGRAM_ID,
+            filters: move filters,
+            limit: .Some(10u64),
+            cursor: .None,
+            changed_since_slot: .None,
+        })?
+        assert v2p.accounts.len() == 1u64 && v2p.accounts[0].0 == k1
+
+        let top = iv.largest_accounts_by_mint(av, mint, 10u64)?
+        assert top.len() == 2u64 && top[0].0 == k1 && top[1].0 == k2
+    }
+}
+
+test "mint_owner audit #4: failed clean backfill does NOT rewrite .bsix, and mint_shard_needing_owners_from round-robins without starvation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-backfill-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let sh1: u64 = 10u64
+        let sh2: u64 = 11u64
+        let m1 = key_in_idx_shard(sh1, 1u64)
+        let m2 = key_in_idx_shard(sh2, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let k1 = acct_key_spread(1u64)
+        let k2 = acct_key_spread(2u64)
+        let a1 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, m1, o1, 100u64, .None)
+        let a2 = token_acct(codec.SPL_TOKEN_PROGRAM_ID, m2, o1, 200u64, .None)
+
+        // Commit ONLY k2 at slot 50 (slot mismatch AND missing k1) to test both abort conditions!
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 50u64, [(k2, clone_account(a2))])?
+
+        let idx = IndexStore.open(idx_dir)?
+        idx.apply_changes(100u64, [(k1, .None), (k2, .None)], [(k1, .Some(clone_account(a1))), (k2, .Some(clone_account(a2)))])?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, sh1)?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, sh2)?
+        // Remove `.bsio` on BOTH shards to simulate legacy shards needing backfill.
+        std.sys.Fs.remove(std.path.join(idx_dir, mint_owner_shard_filename(sh1, 1u64)))?
+        std.sys.Fs.remove(std.path.join(idx_dir, mint_owner_shard_filename(sh2, 1u64)))?
+
+        let idx2 = IndexStore.open(idx_dir)?
+        assert idx2.mint_shard_needing_owners_from(0u64) == .Some(sh1)
+        assert idx2.mint_shard_needing_owners_from(sh1 + 1u64) == .Some(sh2)
+        assert idx2.mint_shard_needing_owners_from(sh2 + 1u64) == .Some(sh1)
+
+        // Clean backfill with mismatched `acct_view.slot` (50 != 100) MUST abort cleanly without writing gen=2 .bsix!
+        let begun = idx2.begin_fold(INDEX_FAMILY_MINT, sh1)?
+        assert begun is .Some(_)
+        if move begun is .Some(fold) {
+            assert (try fold.write_with_accounts(store.view())) is .Err(_)
+            assert !std.sys.Fs.exists(std.path.join(idx_dir, index_shard_filename(INDEX_FAMILY_MINT, sh1, 2u64)))?
+        }
+
+        // Also test slot-aligned `acct_view` where `k1` is missing (`!backfill_ok`) -> MUST abort cleanly without writing gen=2 .bsix!
+        let store2_dir = std.path.join(tmp.path(), "accounts2")
+        std.sys.Fs.make_dir_all(store2_dir)?
+        let store2 = accounts.AccountStore.open(store2_dir)?
+        commit_accounts_base(mut store2, 100u64, [(k2, clone_account(a2))])?
+        let begun2 = idx2.begin_fold(INDEX_FAMILY_MINT, sh1)?
+        assert begun2 is .Some(_)
+        if move begun2 is .Some(fold) {
+            assert (try fold.write_with_accounts(store2.view())) is .Err(_)
+            assert !std.sys.Fs.exists(std.path.join(idx_dir, index_shard_filename(INDEX_FAMILY_MINT, sh1, 2u64)))?
+        }
+    }
+}
+
+test "mint_owner audit #5: colliding LayerOverlay entries sum count so largest_accounts_by_mint picks higher pubkey" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-overlay-tie-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let mint = key_in_idx_shard(14u64, 1u64)
+        let owner = key_in_idx_shard(3u64, 1u64)
+
+        // 19 accounts strictly above cutoff (`amount = 1000`) in base.
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        let idx_rows: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=19u64 {
+            let k = acct_key_spread(i)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 1_000u64, .None)
+            base_rows.push((k, clone_account(a)))
+            idx_rows.push((k, .Some(move a)))
+        }
+        // Two distinct accounts A < B sharing exact `(mint, amount=500, prefix8=P, owner=owner)`!
+        let k_low = mo_key_with_prefix8(0x5544_3322_1100_9988u64, 1u8, 1u64)
+        let k_high = mo_key_with_prefix8(0x5544_3322_1100_9988u64, 2u8, 2u64)
+        assert compare_keys(k_low, k_high) is std.Ordering.Less
+        let a_low = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 500u64, .None)
+        let a_high = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, owner, 500u64, .None)
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 100u64, base_rows)?
+        let idx = IndexStore.open(idx_dir)?
+        idx.apply_changes(100u64, [], idx_rows)?
+        idx.flush_deltas()?
+        assert idx.compact_one_shard(INDEX_FAMILY_MINT, 14u64)?
+
+        // Case 1: BOTH colliding accounts A and B live in `LayerOverlay`!
+        let ov = LayerOverlay.from_changes(101u64, [
+            (k_low, .Some(clone_account(a_low))),
+            (k_high, .Some(clone_account(a_high))),
+        ])
+        idx.set_layer_overlay(move ov)
+        let top20 = idx.largest_accounts_by_mint(store, mint, 20u64)?
+        assert top20.len() == 20u64
+        // Rank 20 MUST be `k_high` (higher pubkey), NOT `k_low`!
+        assert top20[19].0 == k_high && top20[19].1 == 500u64
+
+        // Case 2: `k_low` in base/delta + `k_high` in `LayerOverlay` sharing exact `(amount, prefix8, owner)`!
+        idx.clear_layer_overlay()
+        let lth = store.lthash()
+        lth.add_account(k_low.bytes, a_low.owner.bytes, a_low.lamports, a_low.executable, a_low.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            expected_lthash: .Some(accounts.clone_lthash(lth)),
+            changes: [accounts.AccountChange { key: k_low, account: .Some(clone_account(a_low)) }],
+        })?
+        idx.apply_changes(101u64, [(k_low, .None)], [(k_low, .Some(clone_account(a_low)))])?
+        idx.flush_deltas()?
+        let ov2 = LayerOverlay.from_changes(102u64, [(k_high, .Some(clone_account(a_high)))])
+        idx.set_layer_overlay(move ov2)
+        let top20_b = idx.largest_accounts_by_mint(store, mint, 20u64)?
+        assert top20_b.len() == 20u64
+        assert top20_b[19].0 == k_high && top20_b[19].1 == 500u64
+    }
+}
+
+test "mint_owner audit #6: multi-frame flush_deltas_with_caps aligns BSIL and BSOL frames with exact bsil_crc32c across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-audit-multiframe-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        let sh_m: u64 = 30u64
+        let mint = key_in_idx_shard(sh_m, 1u64)
+        let o1 = key_in_idx_shard(1u64, 1u64)
+        let o2 = key_in_idx_shard(2u64, 2u64)
+
+        let idx = IndexStore.open(dir)?
+        let old1: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let new1: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=12u64 {
+            let k = acct_key_spread(i)
+            let a = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, i * 10u64, .None)
+            old1.push((k, .None))
+            new1.push((k, .Some(move a)))
+        }
+        idx.apply_changes(10u64, old1, new1)?
+        // Force multi-frame flush with tiny `max_ops_per_frame = 3`!
+        flush_deltas_with_caps(mut idx, 3u64, 1_000_000u64)?
+
+        // Now apply 6 SetAuthority ops (0 family-3 BSIL ops, 12 BSOL mint-owner ops!) with tiny cap=2!
+        let old2: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        let new2: Vec<(codec.Key, Option<codec.StoredAccount>)> = []
+        for i in 1u64..=6u64 {
+            let k = acct_key_spread(i)
+            old2.push((k, .Some(token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o1, i * 10u64, .None))))
+            new2.push((k, .Some(token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint, o2, i * 10u64, .None))))
+        }
+        idx.apply_changes(11u64, old2, new2)?
+        flush_deltas_with_caps(mut idx, 2u64, 1_000_000u64)?
+
+        let reopened = IndexStore.open(dir)?
+        assert reopened.has_mint_owners_for_shard(sh_m)
+        let me = reopened.mint_entries(mint, 50u64, 0u64)?
+        assert me.has_all_owners && me.filled == 12u64
+        let c1: u64 = 0u64
+        let c2: u64 = 0u64
+        for it in me.items {
+            if it.owner == .Some(o1) { c1 += 1u64 }
+            else if it.owner == .Some(o2) { c2 += 1u64 }
+            else { assert false }
+        }
+        assert c1 == 6u64 && c2 == 6u64
+    }
+}
+
+test "mint_owner breaker P4-1: concurrent SetAuthority revert and create+close during off-lock fold preserve compensating deltas across live, renewed_view, reopen, and next fold" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mo-breaker-p4-1-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let sh_m: u64 = 19u64
+        let mint_a = key_in_idx_shard(sh_m, 1u64)
+        let mint_b = key_in_idx_shard(sh_m, 2u64)
+        let alice = key_in_idx_shard(1u64, 1u64)
+        let bob = key_in_idx_shard(2u64, 2u64)
+        let tok_a = acct_key_spread(101u64)
+        let tok_b = acct_key_spread(102u64)
+
+        let a_alice = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_a, alice, 1_000u64, .None)
+        let a_bob = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_a, bob, 1_000u64, .None)
+        let b_alice = token_acct(codec.SPL_TOKEN_PROGRAM_ID, mint_b, alice, 500u64, .None)
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        commit_accounts_base(mut store, 100u64, [(tok_a, clone_account(a_alice))])?
+
+        let idx = IndexStore.open(idx_dir)?
+        idx.rebuild_from_accounts(store)?
+        assert idx.has_mint_owners_for_shard(sh_m)
+
+        // Slot 101:
+        // - Scenario A: SetAuthority(tok_a: alice -> bob) with same mint & amount (delta_mint_owners[mint_a] has alice:-1, bob:+1)
+        // - Scenario B: Create tok_b for mint_b owned by alice (delta_mint_holders[mint_b] & delta_mint_owners[mint_b] have +1)
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            expected_lthash: .None,
+            changes: [
+                accounts.AccountChange { key: tok_a, account: .Some(clone_account(a_bob)) },
+                accounts.AccountChange { key: tok_b, account: .Some(clone_account(b_alice)) },
+            ],
+        })?
+        idx.apply_changes(
+            101u64,
+            [(tok_a, .Some(clone_account(a_alice))), (tok_b, .None)],
+            [(tok_a, .Some(clone_account(a_bob))), (tok_b, .Some(clone_account(b_alice)))],
+        )?
+        idx.flush_deltas()?
+
+        // Capture a view BEFORE the concurrent revert layer, then start off-lock fold of shard `sh_m`!
+        let view_before_revert = idx.snapshot_view()
+        let .Some(fold) = idx.begin_fold(INDEX_FAMILY_MINT, sh_m)? else { assert false; return }
+        let made = fold.write()?
+
+        // While `fold.write()` ran off-lock, Slot 102 arrives:
+        // - Scenario A: SetAuthority(tok_a: bob -> alice) -> cancels `delta_mint_owners[mint_a]` to EMPTY!
+        // - Scenario B: Close tok_b -> cancels BOTH `delta_mint_holders[mint_b]` AND `delta_mint_owners[mint_b]` to EMPTY!
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            expected_lthash: .None,
+            changes: [
+                accounts.AccountChange { key: tok_a, account: .Some(clone_account(a_alice)) },
+                accounts.AccountChange { key: tok_b, account: .None },
+            ],
+        })?
+        idx.apply_changes(
+            102u64,
+            [(tok_a, .Some(clone_account(a_bob))), (tok_b, .Some(clone_account(b_alice)))],
+            [(tok_a, .Some(clone_account(a_alice))), (tok_b, .None)],
+        )?
+        idx.flush_deltas()?
+
+        // Capture a second view AFTER the revert (right before `finish_fold`) to test renewal across both versions!
+        let view_after_revert = idx.snapshot_view()
+
+        // Complete the off-lock fold! `take_mint_off` & `take_mint_owner_off` MUST insert compensating
+        // `-folded` deltas (mint_a: alice:+1, bob:-1; mint_b: tok_b:-1) even though both delta maps were empty!
+        let _ = idx.finish_fold(move fold, move made)?
+
+        // 1. Live `IndexStore` checks (Scenario A + Scenario B)
+        let me_a = idx.mint_entries(mint_a, 16u64, 0u64)?
+        assert me_a.has_all_owners && me_a.filled == 1u64 && me_a.items.len() == 1u64
+        assert me_a.items[0].owner == .Some(alice) && me_a.items[0].amount == 1_000u64
+
+        let me_b = idx.mint_entries(mint_b, 16u64, 0u64)?
+        assert me_b.has_all_owners && me_b.filled == 0u64 && me_b.items.is_empty()
+        let hb_b = idx.holders_by_mint(store, mint_b, 16u64)?
+        assert hb_b.is_empty()
+
+        // 2. Renewed views (from BEFORE revert AND from AFTER revert) MUST match live state exactly!
+        let rv1 = idx.renewed_view(move view_before_revert)
+        let rv2 = idx.renewed_view(move view_after_revert)
+        for rv in [rv1, rv2] {
+            let r_a = rv.mint_entries(mint_a, 16u64, 0u64)?
+            assert r_a.has_all_owners && r_a.filled == 1u64 && r_a.items[0].owner == .Some(alice)
+            let r_b = rv.mint_entries(mint_b, 16u64, 0u64)?
+            assert r_b.has_all_owners && r_b.filled == 0u64 && r_b.items.is_empty()
+        }
+
+        // 3. Reopen from disk MUST replay frame 102 over the folded g+1 `.bsix`/`.bsio` and stay exact!
+        let reopened = IndexStore.open(idx_dir)?
+        assert reopened.has_mint_owners_for_shard(sh_m)
+        let ro_a = reopened.mint_entries(mint_a, 16u64, 0u64)?
+        assert ro_a.has_all_owners && ro_a.filled == 1u64 && ro_a.items[0].owner == .Some(alice)
+        let ro_b = reopened.mint_entries(mint_b, 16u64, 0u64)?
+        assert ro_b.has_all_owners && ro_b.filled == 0u64 && ro_b.items.is_empty()
+
+        // 4. Subsequent fold of shard `sh_m` folds the compensating deltas cleanly into `.bsix`/`.bsio`!
+        assert reopened.compact_one_shard(INDEX_FAMILY_MINT, sh_m)?
+        let post_fold = IndexStore.open(idx_dir)?
+        assert post_fold.has_mint_owners_for_shard(sh_m)
+        let pf_a = post_fold.mint_entries(mint_a, 16u64, 0u64)?
+        assert pf_a.has_all_owners && pf_a.filled == 1u64 && pf_a.items[0].owner == .Some(alice)
+        let pf_b = post_fold.mint_entries(mint_b, 16u64, 0u64)?
+        assert pf_b.has_all_owners && pf_b.filled == 0u64 && pf_b.items.is_empty()
+    }
+}

@@ -1,0 +1,481 @@
+// TDD tests for Package 5 (Less written) in `pkg/accounts`:
+// - O(1) per-shard dirty byte/key and per-segment pinning accounting
+// - Most-changed-first shard selection & skipping barely-dirty large shards
+// - Log reclamation balance (folding oldest-segment pinners + sparse GC)
+// - Persisted compaction state/cursor across restarts (Rule 1 optional sidecar)
+// - Optional per-layer `fingerprints.bsfp` persistence toggle
+namespace accounts
+
+priv fn assert_acct_dirty_invariants(s: AccountStore) {
+    let exp_keys: Vec<u64> = Vec.filled(BASE_SHARDS, 0u64)
+    let exp_bytes: Vec<u64> = Vec.filled(BASE_SHARDS, 0u64)
+    let ks = s.log_index.keys_view()
+    let vs = s.log_index.values_view()
+    for i in 0u64..ks.len() {
+        let sh = key_shard(ks[i])
+        exp_keys[sh] += 1u64
+        exp_bytes[sh] += vs[i].len.to_u64()
+    }
+    for sh in 0u64..BASE_SHARDS {
+        assert s.shard_dirty_keys(sh) == exp_keys[sh]
+        assert s.shard_dirty_bytes(sh) == exp_bytes[sh]
+    }
+}
+
+test "less-written accounts: most-changed-first picks hottest shard and skips barely-dirty large shard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-most-changed-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        // Build 3 base shards:
+        // - shard 0: large base (~40 KB)
+        // - shard 5: large base (~40 KB)
+        // - shard 9: medium base (~10 KB)
+        let all_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        let r0: Vec<(codec.Key, codec.StoredAccount)> = []
+        let r5: Vec<(codec.Key, codec.StoredAccount)> = []
+        let r9: Vec<(codec.Key, codec.StoredAccount)> = []
+        for i in 1u64..=40u64 {
+            let k0 = make_key_in_shard(0u64, i)
+            let a0 = make_account(1_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_000u64, i + 100u64))
+            r0.push((k0, clone_stored_account(a0)))
+            all_rows.push((k0, move a0))
+
+            let k5 = make_key_in_shard(5u64, i)
+            let a5 = make_account(1_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_000u64, i + 500u64))
+            r5.push((k5, clone_stored_account(a5)))
+            all_rows.push((k5, move a5))
+        }
+        for i in 1u64..=10u64 {
+            let k9 = make_key_in_shard(9u64, i)
+            let a9 = make_account(1_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_000u64, i + 900u64))
+            r9.push((k9, clone_stored_account(a9)))
+            all_rows.push((k9, move a9))
+        }
+        store.write_base_shard(0u64, r0)?
+        store.write_base_shard(5u64, r5)?
+        store.write_base_shard(9u64, r9)?
+        store.commit_full_base(100u64, lthash_of_pairs(all_rows.view_of()))?
+
+        let policy = AccountFoldPolicy {
+            min_dirty_bytes: 16_384u64,
+            min_dirty_bps: 1_500u64, // 15% of base size
+            small_shard_floor_bytes: 2_048u64,
+            max_healthy_sealed_segments: 8u64,
+            max_healthy_log_bytes: 10_000_000u64,
+            sparse_gc_max_live_pct: 15u64,
+            min_dirty_keys_new_shard: 1u64,
+        }
+
+        // Layer 1: tiny 200-byte change to shard 0 -> far below 15% threshold -> MUST stay Idle (do NOT rewrite shard 0)!
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [AccountChange {
+                key: make_key_in_shard(0u64, 1u64),
+                account: .Some(make_account(2_000u64, 1u8, false, 1u64, make_pseudo_random_data(200u64, 11u64))),
+            }],
+            expected_lthash: .None,
+        })?
+        assert_acct_dirty_invariants(store)
+        assert store.pick_fold_action(policy) is AccountFoldAction.Idle
+
+        // Layer 2: heavy changes to shard 5 (~12 KB) and moderate changes to shard 9 (~4 KB).
+        // Shard 9 has higher dirty/base yield (~40%) than shard 5 (~30%), while shard 0 still has < 1%!
+        let changes2: Vec<AccountChange> = []
+        for i in 1u64..=12u64 {
+            changes2.push(AccountChange {
+                key: make_key_in_shard(5u64, i),
+                account: .Some(make_account(3_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_000u64, 700u64 + i))),
+            })
+        }
+        for i in 1u64..=4u64 {
+            changes2.push(AccountChange {
+                key: make_key_in_shard(9u64, i),
+                account: .Some(make_account(4_000u64 + i, 1u8, false, 1u64, make_pseudo_random_data(1_000u64, 800u64 + i))),
+            })
+        }
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: move changes2,
+            expected_lthash: .None,
+        })?
+        assert_acct_dirty_invariants(store)
+
+        // Shard 5 has ~13 KB dirty vs ~44 KB base (~30%) and shard 9 has ~4.5 KB dirty vs ~11 KB base (~40%).
+        // Because smoothing denominator is 1 MiB, raw dirty_bytes dominates at KB scale so shard 5 (most dirty bytes) wins first,
+        // NOT shard 0!
+        match store.pick_fold_action(policy) {
+            AccountFoldAction.FoldShard { shard, reason, dirty_bytes, .. } => {
+                assert shard == 5u64
+                assert reason == AccountFoldReason.MostChanged
+                assert dirty_bytes >= 12_000u64
+            },
+            _ => assert false,
+        }
+        store.compact_shard(5u64)?
+        assert_acct_dirty_invariants(store)
+        assert store.shard_dirty_keys(5u64) == 0u64
+        assert store.shard_dirty_bytes(5u64) == 0u64
+
+        // Next pick MUST be shard 9 (not barely-dirty shard 0)!
+        match store.pick_fold_action(policy) {
+            AccountFoldAction.FoldShard { shard, reason, .. } => {
+                assert shard == 9u64
+                assert reason == AccountFoldReason.MostChanged
+            },
+            _ => assert false,
+        }
+        store.compact_shard(9u64)?
+        assert_acct_dirty_invariants(store)
+
+        // Now ONLY barely-dirty shard 0 remains -> MUST return Idle instead of rewriting 40 KB for 300 bytes!
+        assert store.pick_fold_action(policy) is AccountFoldAction.Idle
+        assert store.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "less-written accounts: log reclamation folds oldest-segment pinners and reclaims sealed segments via sparse GC" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-reclaim-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(1_200u64)
+        let init_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        for sh in 0u64..6u64 {
+            let k = make_key_in_shard(sh, 1u64)
+            let a = make_account(1_000u64, 1u8, false, 1u64, make_pseudo_random_data(400u64, sh + 1u64))
+            init_rows.push((k, clone_stored_account(a)))
+            store.write_base_shard(sh, [(k, move a)])?
+        }
+        store.commit_full_base(100u64, lthash_of_pairs(init_rows.view_of()))?
+
+        // Layer 101 -> fills seg 0 with shard 2 (heavy in seg 0) and shard 3 (small in seg 0).
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: make_key_in_shard(2u64, 10u64), account: .Some(make_account(500u64, 1u8, false, 1u64, make_pseudo_random_data(500u64, 1u64))) },
+                AccountChange { key: make_key_in_shard(2u64, 11u64), account: .Some(make_account(500u64, 1u8, false, 1u64, make_pseudo_random_data(500u64, 2u64))) },
+                AccountChange { key: make_key_in_shard(3u64, 10u64), account: .Some(make_account(500u64, 1u8, false, 1u64, make_pseudo_random_data(120u64, 3u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        // Layers 102 & 103 -> rotate seg 0, seg 1 into sealed segments while dirtying shard 4 & 5.
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [
+                AccountChange { key: make_key_in_shard(4u64, 10u64), account: .Some(make_account(600u64, 1u8, false, 1u64, make_pseudo_random_data(1_200u64, 4u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 103u64,
+            changes: [
+                AccountChange { key: make_key_in_shard(5u64, 10u64), account: .Some(make_account(700u64, 1u8, false, 1u64, make_pseudo_random_data(1_200u64, 5u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert store.sealed_log_count() >= 2u64
+        assert store.oldest_sealed_segment() == .Some(0u64)
+        assert store.segment_shard_live_bytes(0u64, 2u64) > store.segment_shard_live_bytes(0u64, 3u64)
+        assert_acct_dirty_invariants(store)
+
+        // Trigger log-reclamation pressure (`max_healthy_sealed_segments = 2`):
+        // MUST pick shard 2 (heaviest pinner of oldest sealed segment 0), NOT shard 4 or 5!
+        let pressure_policy = AccountFoldPolicy {
+            min_dirty_bytes: 1_000_000u64,
+            min_dirty_bps: 9_000u64,
+            small_shard_floor_bytes: 1_000_000u64,
+            max_healthy_sealed_segments: 2u64,
+            max_healthy_log_bytes: 100_000_000u64,
+            sparse_gc_max_live_pct: 20u64,
+            min_dirty_keys_new_shard: 1u64,
+        }
+        match store.pick_fold_action(pressure_policy) {
+            AccountFoldAction.FoldShard { shard, reason, .. } => {
+                assert shard == 2u64
+                assert reason == AccountFoldReason.ReclaimOldestSegment
+            },
+            _ => assert false,
+        }
+        store.compact_shard(2u64)?
+        assert_acct_dirty_invariants(store)
+        assert store.segment_shard_live_bytes(0u64, 2u64) == 0u64
+
+        // Now seg 0 has ONLY shard 3's ~225 bytes (< 20% of seg 0's ~1,440 bytes):
+        // Policy MUST recommend cheap sparse GC instead of rewriting shard 3's whole base file!
+        match store.pick_fold_action(pressure_policy) {
+            AccountFoldAction.GcSparseSegments { max_live_pct } => {
+                assert max_live_pct == 20u64
+                let dropped = store.gc_log_segments_with_threshold(max_live_pct)?
+                assert dropped >= 1u64
+            },
+            _ => assert false,
+        }
+        assert store.oldest_sealed_segment() != .Some(0u64)
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), log_segment_filename(0u64)))?
+        assert_acct_dirty_invariants(store)
+
+        // Reopen MUST preserve exact account state AND exact per-shard dirty stats!
+        let reopened = AccountStore.open(tmp.path())?
+        assert_acct_dirty_invariants(reopened)
+        assert reopened.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "less-written accounts: compaction state persists across restarts, ignores corrupt sidecar, and keeps accounts.desc Rule-1 clean" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-persist-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        let init_rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        for sh in 0u64..16u64 {
+            let k = make_key_in_shard(sh, 1u64)
+            let a = make_account(1_000u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, sh + 10u64))
+            init_rows.push((k, clone_stored_account(a)))
+            store.write_base_shard(sh, [(k, move a)])?
+        }
+        store.commit_full_base(100u64, lthash_of_pairs(init_rows.view_of()))?
+
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 105u64,
+            changes: [
+                AccountChange { key: make_key_in_shard(7u64, 1u64), account: .Some(make_account(2_000u64, 1u8, false, 1u64, make_pseudo_random_data(128u64, 77u64))) },
+                AccountChange { key: make_key_in_shard(11u64, 1u64), account: .Some(make_account(2_000u64, 1u8, false, 1u64, make_pseudo_random_data(128u64, 88u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        store.compact_shard(7u64)?
+        let st1 = store.compact_state_snapshot()
+        assert st1.last_shard == 7u64
+        assert st1.cursor == 8u64
+        assert st1.total_folds == 1u64
+        assert st1.last_fold_slot == 105u64
+        assert st1.shard_last_fold_slot[7u64] == 105u64
+
+        // Sidecar file exists on disk, but accounts.desc MUST NOT list it (Rule 1 safety!).
+        let sidecar_path = std.path.join(tmp.path(), ACCT_COMPACT_STATE_FILE)
+        assert std.sys.Fs.exists(sidecar_path)?
+        let .Some(desc) = safe.load_descriptor(tmp.path(), DESCRIPTOR_FILE)? else { assert false; return }
+        for f in desc.files {
+            assert f.name != ACCT_COMPACT_STATE_FILE
+            assert parse_base_shard_filename(f.name).is_some() || parse_log_segment_filename(f.name).is_some()
+        }
+
+        // Reopen MUST restore cursor == 8 (never resets to 0!) and shard_last_fold_slot[7] == 105.
+        let reopened = AccountStore.open(tmp.path())?
+        let st2 = reopened.compact_state_snapshot()
+        assert st2.last_shard == 7u64
+        assert st2.cursor == 8u64
+        assert st2.total_folds == 1u64
+        assert st2.shard_last_fold_slot[7u64] == 105u64
+
+        // Corrupt sidecar MUST NOT break AccountStore.open() — falls back cleanly.
+        safe.write_atomic_durable(sidecar_path, b"CORRUPT-COMPACT-STATE")?
+        let fallback = AccountStore.open(tmp.path())?
+        assert fallback.exact_slot() == 105u64
+        assert fallback.verify_full_lthash()? == store.lthash()
+    }
+}
+
+test "less-written accounts: set_persist_fingerprints_per_layer(false) skips fingerprints.bsfp writes while keeping RAM skips and leave_prints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-nofp-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_persist_fingerprints_per_layer(false)
+        store.commit_full_base(100u64, hash.LtHash.identity())?
+
+        let k1 = make_key_in_shard(1u64, 1u64)
+        let k2 = make_key_in_shard(2u64, 1u64)
+        let a1 = make_account(5_000u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, 1u64))
+        let a2 = make_account(9_000u64, 1u8, false, 1u64, make_pseudo_random_data(64u64, 2u64))
+
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a1)) }],
+            expected_lthash: .None,
+        })?
+        // MUST NOT have written fingerprints.bsfp on disk!
+        let fp_path = std.path.join(tmp.path(), FINGERPRINT_FILE)
+        assert !std.sys.Fs.exists(fp_path)?
+        assert store.fingerprint_count() == 1u64
+
+        // Layer 102 repeats k1 unchanged + adds k2 -> RAM fingerprint cache STILL skips k1!
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [
+                AccountChange { key: k1, account: .Some(clone_stored_account(a1)) },
+                AccountChange { key: k2, account: .Some(clone_stored_account(a2)) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert !std.sys.Fs.exists(fp_path)?
+        assert store.fingerprint_skips() == 1u64
+
+        // Clean shutdown leave_prints STILL works!
+        assert store.leave_prints(100u64)?
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), PRINTS_FILE))?
+        assert !std.sys.Fs.exists(fp_path)?
+    }
+}
+
+test "less-written accounts regression (Bug 3): 3-step off-lock sparse GC processes 1 segment per tick and survives concurrent writes & tombstones" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-bug3-offlock-gc-")?
+        defer tmp.close_quiet()
+
+        let store = AccountStore.open(tmp.path())?
+        store.set_log_segment_cap(900u64)
+        let k_keep = make_key_in_shard(1u64, 1u64)
+        let k_race_upd = make_key_in_shard(2u64, 1u64)
+        let k_race_tomb = make_key_in_shard(3u64, 1u64)
+        let k_base_tomb = make_key_in_shard(4u64, 1u64)
+        let k_fill = make_key_in_shard(5u64, 1u64)
+        let k_fill2 = make_key_in_shard(6u64, 1u64)
+
+        let base_tomb_acc = make_account(9_000u64, 1u8, false, 1u64, make_pseudo_random_data(120u64, 44u64))
+        store.write_base_shard(4u64, [(k_base_tomb, clone_stored_account(base_tomb_acc))])?
+        store.commit_full_base(100u64, lthash_of_pairs([(k_base_tomb, move base_tomb_acc)]))?
+
+        // Layer 101 -> fills seg 0 with 4 records: k_keep, k_race_upd, k_race_tomb, and closed tombstone k_base_tomb!
+        let a_keep = make_account(1_111u64, 1u8, false, 1u64, make_pseudo_random_data(160u64, 1u64))
+        let a_upd_v1 = make_account(2_222u64, 1u8, false, 1u64, make_pseudo_random_data(160u64, 2u64))
+        let a_tomb_v1 = make_account(3_333u64, 1u8, false, 1u64, make_pseudo_random_data(160u64, 3u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            changes: [
+                AccountChange { key: k_keep, account: .Some(clone_stored_account(a_keep)) },
+                AccountChange { key: k_race_upd, account: .Some(clone_stored_account(a_upd_v1)) },
+                AccountChange { key: k_race_tomb, account: .Some(clone_stored_account(a_tomb_v1)) },
+                AccountChange { key: k_base_tomb, account: .None },
+                AccountChange { key: k_fill, account: .Some(make_account(5_000u64, 1u8, false, 1u64, make_pseudo_random_data(300u64, 5u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        // Layer 102 -> seals seg 0, fills seg 1, and overwrites k_fill so seg 0 drops well below 80% live!
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            changes: [
+                AccountChange { key: k_fill, account: .Some(make_account(5_001u64, 1u8, false, 1u64, make_pseudo_random_data(950u64, 6u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        // Layer 103 -> seals seg 1 as well so there are 2 sealed segments!
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 103u64,
+            changes: [
+                AccountChange { key: k_fill2, account: .Some(make_account(6_000u64, 1u8, false, 1u64, make_pseudo_random_data(950u64, 7u64))) },
+            ],
+            expected_lthash: .None,
+        })?
+        assert store.sealed_log_count() == 2u64
+        assert store.oldest_sealed_segment() == .Some(0u64)
+
+        // Step 1 (brief lock): begin_gc_oldest_sealed picks ONLY 1 segment (seg 0)!
+        let .Some(plan) = store.begin_gc_oldest_sealed(100u64) else { assert false; return }
+        assert plan.segment == 0u64
+        assert plan.items.len() == 4u64
+
+        // Step 2 (OFF-LOCK): single-FD sequential read of seg 0's live records!
+        let pre_read = plan.read_offlock()?
+
+        // Simulate CONCURRENT layer 104 arriving WHILE Step 2 ran off-lock:
+        // - overwrites k_race_upd with v2
+        // - closes k_race_tomb
+        let a_upd_v2 = make_account(99_999u64, 2u8, true, 9u64, make_pseudo_random_data(200u64, 99u64))
+        let _ = store.apply_layer(LayerBatch {
+            base_slot: 100u64,
+            slot: 104u64,
+            changes: [
+                AccountChange { key: k_race_upd, account: .Some(clone_stored_account(a_upd_v2)) },
+                AccountChange { key: k_race_tomb, account: .None },
+            ],
+            expected_lthash: .None,
+        })?
+        let expected_lthash = store.lthash()
+
+        // Step 3 (brief lock): finish_gc_segment MUST skip superseded k_race_upd & k_race_tomb,
+        // preserve surviving k_keep and tombstone k_base_tomb, retire ONLY seg 0 (1 segment!),
+        // and NEVER resurrect stale values!
+        assert store.finish_gc_segment(move pre_read)?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), log_segment_filename(0u64)))?
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), log_segment_filename(1u64)))?
+        assert_acct_dirty_invariants(store)
+
+        // Verify live store AND full reopen from disk match 100%!
+        if store.get(k_keep)? is .Some(g) { assert stored_account_eq(g, a_keep) } else { assert false }
+        if store.get(k_race_upd)? is .Some(g) { assert stored_account_eq(g, a_upd_v2) } else { assert false }
+        assert store.get(k_race_tomb)? is .None
+        assert store.get(k_base_tomb)? is .None
+        assert store.verify_full_lthash()? == expected_lthash
+
+        let reopened = AccountStore.open(tmp.path())?
+        assert_acct_dirty_invariants(reopened)
+        if reopened.get(k_keep)? is .Some(g) { assert stored_account_eq(g, a_keep) } else { assert false }
+        if reopened.get(k_race_upd)? is .Some(g) { assert stored_account_eq(g, a_upd_v2) } else { assert false }
+        assert reopened.get(k_race_tomb)? is .None
+        assert reopened.get(k_base_tomb)? is .None
+        assert reopened.verify_full_lthash()? == expected_lthash
+
+        // Folding shard 5 turns sealed seg 1 100% dead -> begin_gc_oldest_sealed(0u64) returns O(1) empty plan!
+        reopened.compact_shard(5u64)?
+        let .Some(dead_plan) = reopened.begin_gc_oldest_sealed(0u64) else { assert false; return }
+        assert dead_plan.segment == 1u64
+        assert dead_plan.items.is_empty()
+        let dead_read = dead_plan.read_offlock()?
+        assert dead_read.raw.is_empty()
+        assert reopened.finish_gc_segment(move dead_read)?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), log_segment_filename(1u64)))?
+        assert reopened.verify_full_lthash()? == expected_lthash
+    }
+}
+
+test "less-written accounts regression: commit_full_base with persist_fingerprints_per_layer(false) unlinks stale same-slot fingerprints.bsfp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acct-lw-stale-fp-")?
+        defer tmp.close_quiet()
+
+        let k1 = make_key_in_shard(1u64, 1u64)
+        let a_old = make_account(1_000_000u64, 1u8, false, 1u64, [1u8; 32].to_vec())
+        let a_mid = make_account(1_111_111u64, 1u8, false, 1u64, [2u8; 32].to_vec())
+        let a_new = make_account(9_999_999u64, 1u8, false, 1u64, [3u8; 32].to_vec())
+
+        let s1 = AccountStore.open(tmp.path())?
+        s1.write_base_shard(1u64, [(k1, clone_stored_account(a_old))])?
+        s1.commit_full_base(90u64, lthash_of_pairs([(k1, clone_stored_account(a_old))]))?
+        let _ = s1.apply_layer(LayerBatch {
+            base_slot: 90u64,
+            slot: 100u64,
+            changes: [AccountChange { key: k1, account: .Some(clone_stored_account(a_mid)) }],
+            expected_lthash: .Some(lthash_of_pairs([(k1, clone_stored_account(a_mid))])),
+        })?
+        let fp = FingerprintCache.new(s1.fingerprint_seed(), 100u64)
+        fp.entries.insert(k1, 0x1234_5678_9abc_def0u64)
+        save_fingerprint_cache(tmp.path(), fp)?
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), FINGERPRINT_FILE))?
+
+        s1.set_persist_fingerprints_per_layer(false)
+        s1.write_base_shard(1u64, [(k1, clone_stored_account(a_new))])?
+        s1.commit_full_base(100u64, lthash_of_pairs([(k1, clone_stored_account(a_new))]))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), FINGERPRINT_FILE))?
+
+        let s2 = AccountStore.open(tmp.path())?
+        assert s2.fingerprint_entries_clone().is_empty()
+    }
+}
+

@@ -768,7 +768,7 @@ pub fn validate_bres_frame_bounds(raw: [u8]) -> Result<tap.EngineFrameHead, str>
 }
 
 /// Extracts the 32-byte blockhash from a validated `BRES` frame header (`offset = 37..69`).
-priv fn eng_bres_blockhash_opt(raw: [u8]) -> Option<codec.Key> {
+fn eng_bres_blockhash_opt(raw: [u8]) -> Option<codec.Key> {
     if raw.len() < ENG_BRES_MIN_FRAME_BYTES {
         return .None
     }
@@ -1940,6 +1940,88 @@ pub fn EngineWaitingFrames.try_clear_wrong_at(mut q: EngineWaitingFrames, clean_
     true
 }
 
+/// Snapshots `EngineWaitingFrames` state under lock for lock-free disk serialization.
+fn EngineWaitingFrames.snapshot_for_persist(q: EngineWaitingFrames) -> WaitingFramesRawSnapshot {
+    let r_copy: Vec<(u64, u64)> = q.retracted_ranges.view_of().to_vec()
+    let em_copy: Vec<(u64, codec.Key)> = Vec.with_capacity(q.emitted_certain_slots.len())
+    let ek = q.emitted_certain_slots.keys_view()
+    let ev = q.emitted_certain_slots.values_view()
+    for i in 0u64..ek.len() {
+        em_copy.push((ek[i], ev[i]))
+    }
+    let slots = q.slots()
+    let frames_copy: Vec<(u64, Vec<u8>)> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        if q.frames.get_view(s) is .Some(bs) {
+            frames_copy.push((s, bs.view_of().to_vec()))
+        }
+    }
+    WaitingFramesRawSnapshot {
+        last_judged_exact: q.last_judged_exact,
+        judge_wrong: q.judge_wrong,
+        wrong_since_slot: q.wrong_since_slot,
+        active_retraction_slot: q.active_retraction_slot,
+        retracted_ranges: move r_copy,
+        emitted_certain: move em_copy,
+        frames: move frames_copy,
+    }
+}
+
+/// Restores persisted trust, retraction, and emitted-certain metadata into a freshly constructed
+/// `EngineWaitingFrames` (pruning ranges/emitted entries below `min_keep`).
+fn EngineWaitingFrames.restore_meta_fields(
+    mut q: EngineWaitingFrames,
+    last_judged: u64,
+    judge_wrong: bool,
+    wrong_since: u64,
+    active_retraction: u64,
+    move retracted_ranges: Vec<(u64, u64)>,
+    move emitted_certain: Vec<(u64, codec.Key)>,
+    min_keep: u64,
+) {
+    q.last_judged_exact = last_judged
+    q.judge_wrong = judge_wrong
+    q.wrong_since_slot = wrong_since
+    q.active_retraction_slot = active_retraction
+    q.retracted_ranges = move retracted_ranges
+    eng_retracted_prune_below(mut q.retracted_ranges, min_keep)
+    q.emitted_certain_slots.clear()
+    for i in 0u64..emitted_certain.len() {
+        if emitted_certain[i].0 >= min_keep {
+            q.emitted_certain_slots.insert(emitted_certain[i].0, emitted_certain[i].1)
+        }
+    }
+}
+
+/// Inserts a validated, restored packed `BRES` frame while enforcing `max_bytes` eviction and
+/// tracking `total_bytes` and `newest_slot_val`.
+fn EngineWaitingFrames.put_restored_frame(mut q: EngineWaitingFrames, slot: u64, move packed: Vec<u8>) {
+    if q.frames.remove(slot) is .Some(old) {
+        q.total_bytes = q.total_bytes.saturating_sub(old.len())
+    }
+    q.total_bytes = q.total_bytes.saturating_add(packed.len())
+    q.frames.insert(slot, move packed)
+    let removed_any = false
+    while q.total_bytes > q.max_bytes && !q.frames.is_empty() {
+        let min_s: u64 = std.u64.MAX
+        for s in q.frames.keys_view() {
+            if s < min_s { min_s = s }
+        }
+        if q.frames.remove(min_s) is .Some(old) {
+            q.total_bytes = q.total_bytes.saturating_sub(old.len())
+            removed_any = true
+        } else {
+            break
+        }
+    }
+    if removed_any {
+        q.recompute_newest_slot()
+    } else if slot > q.newest_slot_val {
+        q.newest_slot_val = slot
+    }
+}
+
 // ============================================================================
 // 7. Off-Lock `JustRun` Reader & Block Applier
 // ============================================================================
@@ -1951,7 +2033,7 @@ priv fn eng_clone_opt_str(opt: Option<str>) -> Option<str> {
     }
 }
 
-priv fn eng_parse_alt_addresses(acc: codec.StoredAccount) -> Option<Vec<codec.Key>> {
+fn eng_parse_alt_addresses(acc: codec.StoredAccount) -> Option<Vec<codec.Key>> {
     if acc.lamports == 0u64 || acc.owner != codec.ALT_PROGRAM_ID || acc.data.len() < ENG_ALT_HEADER_LEN {
         return .None
     }
@@ -2184,6 +2266,19 @@ priv fn read_just_run_offlock_view_inner(
     cached_rev_shared: Option<bool>,
     is_proven: bool,
 ) -> Option<HeardBlock> needs { std.sys.Fs } fails { tap.TapError } {
+    read_just_run_offlock_view_with_overlay(j, stores_cell, hist_lock, exact, registry, cached_rev_shared, is_proven, .None)?
+}
+
+priv fn read_just_run_offlock_view_with_overlay(
+    j: tap.JustRun,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    exact: tap.ExactState,
+    registry: tap.RuntimePayeeRegistry,
+    cached_rev_shared: Option<bool>,
+    is_proven: bool,
+    prev_overlay: Option<PrevLayerStandOverlay>,
+) -> Option<HeardBlock> needs { std.sys.Fs } fails { tap.TapError } {
     if validate_bres_frame_bounds(j.raw.view_of()) is .Err(_) {
         fail tap.TapError.Truncated
     }
@@ -2226,9 +2321,20 @@ priv fn read_just_run_offlock_view_inner(
                     err_json: eng_clone_opt_str(raw_eff.err),
                 })
             }
-            let .Some((parsed, all_keys, loaded_w, loaded_r)) =
+            let resolved_opt = if prev_overlay is .Some(_) {
+                eng_resolve_tx_keys_dual_view_with_overlays(
+                    tx.raw_tx.view_of(),
+                    sv.acct_view,
+                    sv.acct_view,
+                    .None,
+                    prev_overlay,
+                    hist_lock,
+                    mut alt_cache,
+                )
+            } else {
                 eng_resolve_tx_keys_view(tx.raw_tx.view_of(), sv.acct_view, hist_lock, mut alt_cache)
-            else {
+            }
+            let .Some((parsed, all_keys, loaded_w, loaded_r)) = move resolved_opt else {
                 continue
             }
             let .Some(eff) = tap.bres_whole(move raw_eff, parsed, all_keys.view_of(), frame.order) else {
@@ -2269,6 +2375,13 @@ priv fn read_just_run_offlock_view_inner(
                             let loaded_dec: u8 = match try sv.acct_view.get(mint_key) {
                                 .Ok(.Some(acc)) => tap.mint_decimals_of(acc) ?? tap.BRES_NO_DECIMALS,
                                 _ => tap.BRES_NO_DECIMALS,
+                            }
+                            if loaded_dec == tap.BRES_NO_DECIMALS {
+                                if prev_overlay is .Some(pov) {
+                                    if pov.mint_decimals.get_cloned(mint_key) is .Some(pd) {
+                                        loaded_dec = pd
+                                    }
+                                }
                             }
                             dec_cache.insert(mint_key, loaded_dec)
                             loaded_dec
@@ -2468,6 +2581,40 @@ priv fn apply_engine_just_run_offlock_inner(
     stats: Option<EngineListenerStats>,
     is_proven: bool,
 ) -> EngineBlockApplyOutcome needs { std.sys.Fs } {
+    apply_engine_just_run_offlock_with_overlay(
+        j,
+        stores_cell,
+        meta_cell,
+        hist_lock,
+        chain_lock,
+        first_words_lock,
+        engine_wrong,
+        waiting_lock,
+        registry,
+        cached_rev_shared,
+        notify_tx,
+        stats,
+        is_proven,
+        .None,
+    )
+}
+
+priv fn apply_engine_just_run_offlock_with_overlay(
+    j: tap.JustRun,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
+    engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    waiting_lock: Option<std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>>,
+    registry: tap.RuntimePayeeRegistry,
+    cached_rev_shared: Option<bool>,
+    notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
+    stats: Option<EngineListenerStats>,
+    is_proven: bool,
+    prev_overlay: Option<PrevLayerStandOverlay>,
+) -> EngineBlockApplyOutcome needs { std.sys.Fs } {
     // Never submit retracted `ENGINE_WITNESS_ID` votes or first words. What the engine takes back says nothing against the full replay.
     if !is_proven && waiting_lock is .Some(wl) {
         let is_ret = wl.with_mutex { w => w.is_retracted(j.slot) }
@@ -2483,7 +2630,7 @@ priv fn apply_engine_just_run_offlock_inner(
 
     let exact_copy = meta_cell.load()
     let heard_res = exact_copy.with { mv =>
-        try read_just_run_offlock_view_inner(
+        try read_just_run_offlock_view_with_overlay(
             j,
             stores_cell,
             hist_lock,
@@ -2491,6 +2638,7 @@ priv fn apply_engine_just_run_offlock_inner(
             registry,
             cached_rev_shared,
             is_proven,
+            prev_overlay,
         )
     }
     std.sync.Shared.release(move exact_copy)
@@ -2766,7 +2914,7 @@ priv fn eng_purse_fingerprint(mint: codec.Key, owner: codec.Key, program: codec.
     if h == 0u64 { 1u64 } else { h }
 }
 
-priv fn eng_stand_of_account(acc: codec.StoredAccount) -> tap.Stand {
+fn eng_stand_of_account(acc: codec.StoredAccount) -> tap.Stand {
     if acc.lamports == 0u64 {
         return tap.Stand.empty()
     }
@@ -2775,6 +2923,28 @@ priv fn eng_stand_of_account(acc: codec.StoredAccount) -> tap.Stand {
         return tap.Stand.token(acc.lamports, fp, tm.amount)
     }
     tap.Stand.sol(acc.lamports)
+}
+
+priv fn eng_lookup_stand_with_overlay(
+    key: codec.Key,
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    overlay: Option<PrevLayerStandOverlay>,
+) -> Option<tap.Stand> needs { std.sys.Fs } {
+    if overlay is .Some(ov) {
+        if !ov.covers_all || ov.lost.contains(key) {
+            return .None
+        }
+        if ov.stands.get_cloned(key) is .Some(st) {
+            return .Some(st)
+        }
+        return match try acct_view.get(key) {
+            .Ok(.Some(acc)) => .Some(eng_stand_of_account(acc)),
+            .Ok(.None) => .Some(tap.Stand.empty()),
+            .Err(_) => .None,
+        }
+    }
+    eng_lookup_stand(key, acct_view, exact)
 }
 
 priv fn eng_lookup_stand(
@@ -2797,6 +2967,73 @@ priv const ENG_JUDGE_AHEAD: u64 = 16u64
 priv const ENG_STANDS_AT_ONCE: u64 = 8_192u64
 priv const ENG_STANDS_THREADS: u64 = 8u64
 priv const ENG_STANDS_ALONE_BELOW: u64 = 64u64
+
+/// Overlay-aware parallel bulk read of `keys` supporting restored previous-layer proof state.
+priv fn eng_read_stands_with_overlay(
+    keys: [codec.Key],
+    acct_view: accounts.AccountSnapshotView,
+    exact: tap.ExactState,
+    overlay: Option<PrevLayerStandOverlay>,
+    stop_flag: Option<evloop.StopFlag>,
+) -> Map<codec.Key, Option<tap.Stand>> needs { std.sys.Fs, std.sys.Threads } {
+    let .Some(ov) = overlay else {
+        return eng_read_stands(keys, acct_view, exact, stop_flag)
+    }
+    let out: Map<codec.Key, Option<tap.Stand>> = Map.with_capacity(keys.len())
+    if !ov.covers_all {
+        for i in 0u64..keys.len() {
+            out.insert(keys[i], .None)
+        }
+        return out
+    }
+    let disk_keys: Vec<codec.Key> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if ov.lost.contains(k) {
+            out.insert(k, .None)
+        } else if ov.stands.get_cloned(k) is .Some(st) {
+            out.insert(k, .Some(st))
+        } else {
+            disk_keys.push(k)
+        }
+    }
+    let at: u64 = 0u64
+    while at < disk_keys.len() {
+        if eng_opt_stopped(stop_flag) { break }
+        let end = std.num.min(at + ENG_STANDS_AT_ONCE, disk_keys.len())
+        let part = disk_keys.view_of()[at..end]
+        match try acct_view.read_many_with_front_parallel_opts(part, ENG_STANDS_THREADS, ENG_STANDS_ALONE_BELOW) {
+            .Ok(found) => {
+                for i in 0u64..part.len() {
+                    if (i & 63u64) == 0u64 && eng_opt_stopped(stop_flag) { return out }
+                    let st: Option<tap.Stand> = if i < found.len() && found[i] is .Some(acc) {
+                        .Some(eng_stand_of_account(acc))
+                    } else {
+                        match try acct_view.get(part[i]) {
+                            .Ok(.Some(acc)) => .Some(eng_stand_of_account(acc)),
+                            .Ok(.None) => .Some(tap.Stand.empty()),
+                            .Err(_) => .None,
+                        }
+                    }
+                    out.insert(part[i], st)
+                }
+            },
+            .Err(_) => {
+                for i in 0u64..part.len() {
+                    if (i & 63u64) == 0u64 && eng_opt_stopped(stop_flag) { return out }
+                    let st: Option<tap.Stand> = match try acct_view.get(part[i]) {
+                        .Ok(.Some(acc)) => .Some(eng_stand_of_account(acc)),
+                        .Ok(.None) => .Some(tap.Stand.empty()),
+                        .Err(_) => .None,
+                    }
+                    out.insert(part[i], st)
+                }
+            },
+        }
+        at = end
+    }
+    out
+}
 
 /// Bulk parallel read of `keys` (`8,192` keys across `8` threads) matching `eng_lookup_stand`
 /// semantics (returning `.None` when `!exact.covers_all() || exact.is_in_doubt(key)` and
@@ -2888,11 +3125,19 @@ priv fn eng_opt_stopped(stop_flag: Option<evloop.StopFlag>) -> bool {
 priv fn eng_read_rent(
     new_view: accounts.AccountSnapshotView,
     prev_view: accounts.AccountSnapshotView,
+    new_overlay: Option<PrevLayerStandOverlay>,
+    prev_overlay: Option<PrevLayerStandOverlay>,
 ) -> codec.Rent needs { std.sys.Fs } {
+    if new_overlay is .Some(nov) {
+        if nov.rent is .Some(r) { return r }
+    }
     if (try new_view.get(codec.SYSVAR_RENT_ID)) is .Ok(.Some(acc)) {
         if codec.parse_rent_sysvar(acc.data.view_of()) is .Some(r) {
             return r
         }
+    }
+    if prev_overlay is .Some(pov) {
+        if pov.rent is .Some(r) { return r }
     }
     if (try prev_view.get(codec.SYSVAR_RENT_ID)) is .Ok(.Some(acc)) {
         if codec.parse_rent_sysvar(acc.data.view_of()) is .Some(r) {
@@ -3009,10 +3254,49 @@ priv struct JudgedPackedBlock {
     packed_effects: Vec<u8>
 }
 
+priv fn eng_lookup_alt_in_view_or_overlay(
+    tbl_key: codec.Key,
+    view: accounts.AccountSnapshotView,
+    overlay: Option<PrevLayerStandOverlay>,
+) -> Vec<codec.Key> needs { std.sys.Fs } {
+    if overlay is .Some(ov) {
+        if ov.alts.get_view(tbl_key) is .Some(ks) {
+            return ks.view_of().to_vec()
+        }
+        if ov.stands.contains(tbl_key) {
+            return []
+        }
+    }
+    match try view.get(tbl_key) {
+        .Ok(.Some(acc)) => eng_parse_alt_addresses(acc) ?? [],
+        _ => [],
+    }
+}
+
 priv fn eng_resolve_tx_keys_dual_view(
     raw: [u8],
     new_view: accounts.AccountSnapshotView,
     prev_view: accounts.AccountSnapshotView,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+) -> Option<(codec.ParsedTx, Vec<codec.Key>, Vec<codec.Key>, Vec<codec.Key>)> needs { std.sys.Fs } {
+    eng_resolve_tx_keys_dual_view_with_overlays(
+        raw,
+        new_view,
+        prev_view,
+        .None,
+        .None,
+        hist_lock,
+        mut alt_cache,
+    )
+}
+
+priv fn eng_resolve_tx_keys_dual_view_with_overlays(
+    raw: [u8],
+    new_view: accounts.AccountSnapshotView,
+    prev_view: accounts.AccountSnapshotView,
+    new_overlay: Option<PrevLayerStandOverlay>,
+    prev_overlay: Option<PrevLayerStandOverlay>,
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
     mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
 ) -> Option<(codec.ParsedTx, Vec<codec.Key>, Vec<codec.Key>, Vec<codec.Key>)> needs { std.sys.Fs } {
@@ -3040,15 +3324,11 @@ priv fn eng_resolve_tx_keys_dual_view(
             .Some(.Some(ks)) => ks.view_of().to_vec(),
             .Some(.None) => [],
             .None => {
-                let best: Vec<codec.Key> = match try new_view.get(tbl_key) {
-                    .Ok(.Some(acc)) => eng_parse_alt_addresses(acc) ?? [],
-                    _ => [],
-                }
+                let best = eng_lookup_alt_in_view_or_overlay(tbl_key, new_view, new_overlay)
                 if best.is_empty() {
-                    if (try prev_view.get(tbl_key)) is .Ok(.Some(acc)) {
-                        if eng_parse_alt_addresses(acc) is .Some(pks) {
-                            best = move pks
-                        }
+                    let pks = eng_lookup_alt_in_view_or_overlay(tbl_key, prev_view, prev_overlay)
+                    if !pks.is_empty() {
+                        best = move pks
                     }
                     if max_idx >= best.len() || best.is_empty() {
                         let closed_opt = hist_lock.with_mutex { h => h.get_closed_alt(tbl_key) }
@@ -3094,23 +3374,39 @@ priv fn eng_resolve_tx_keys_dual_view(
     .Some((move parsed, move all_keys, move loaded_w, move loaded_r))
 }
 
+priv fn eng_lookup_decimals_in_view_or_overlay(
+    mint: codec.Key,
+    view: accounts.AccountSnapshotView,
+    overlay: Option<PrevLayerStandOverlay>,
+) -> Option<u8> needs { std.sys.Fs } {
+    if overlay is .Some(ov) {
+        if ov.mint_decimals.get_cloned(mint) is .Some(d) {
+            return .Some(d)
+        }
+        if ov.stands.contains(mint) {
+            return .None
+        }
+    }
+    match try view.get(mint) {
+        .Ok(.Some(acc)) => tap.mint_decimals_of(acc),
+        _ => .None,
+    }
+}
+
 priv fn eng_lookup_decimals_dual(
     mint: codec.Key,
     prev_view: accounts.AccountSnapshotView,
     new_view: accounts.AccountSnapshotView,
+    prev_overlay: Option<PrevLayerStandOverlay>,
+    new_overlay: Option<PrevLayerStandOverlay>,
     mut dec_cache: Map<codec.Key, Option<u8>>,
 ) -> Option<u8> needs { std.sys.Fs } {
     if dec_cache.get_cloned(mint) is .Some(cached) {
         return cached
     }
-    let found: Option<u8> = match try prev_view.get(mint) {
-        .Ok(.Some(acc)) => tap.mint_decimals_of(acc),
-        _ => .None,
-    }
+    let found = eng_lookup_decimals_in_view_or_overlay(mint, prev_view, prev_overlay)
     if found is .None {
-        if (try new_view.get(mint)) is .Ok(.Some(acc)) {
-            found = tap.mint_decimals_of(acc)
-        }
+        found = eng_lookup_decimals_in_view_or_overlay(mint, new_view, new_overlay)
     }
     dec_cache.insert(mint, found)
     found
@@ -3264,9 +3560,11 @@ priv fn judge_engine_results_on_layer_inner(
     prev_exact_slot: u64,
     prev_acct_view: accounts.AccountSnapshotView,
     prev_exact: tap.ExactState,
+    prev_overlay: Option<PrevLayerStandOverlay>,
     new_exact_slot: u64,
     new_acct_view: accounts.AccountSnapshotView,
     new_exact: tap.ExactState,
+    new_overlay: Option<PrevLayerStandOverlay>,
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -3441,7 +3739,7 @@ priv fn judge_engine_results_on_layer_inner(
     }
 
     // 3. Build 5-rule `tap.Judge` + caches completely OFF locks.
-    let rent = eng_read_rent(new_acct_view, prev_acct_view)
+    let rent = eng_read_rent(new_acct_view, prev_acct_view, new_overlay, prev_overlay)
     let judge = tap.Judge.new(rent)
     let met_keys: Map<codec.Key, bool> = Map.new()
     let alt_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
@@ -3498,10 +3796,12 @@ priv fn judge_engine_results_on_layer_inner(
                 let .Some(ahead_blk) = eng_load_block_offlock(ahead_slot, ahead_bh, hist_lock) else { break }
                 let ahead_txs: Vec<(codec.ParsedTx, Vec<codec.Key>, Vec<codec.Key>, Vec<codec.Key>, Vec<bool>)> = Vec.with_capacity(ahead_blk.txs.len())
                 for ti in 0u64..ahead_blk.txs.len() {
-                    match eng_resolve_tx_keys_dual_view(
+                    match eng_resolve_tx_keys_dual_view_with_overlays(
                         ahead_blk.txs[ti].raw_tx.view_of(),
                         new_acct_view,
                         prev_acct_view,
+                        new_overlay,
+                        prev_overlay,
                         hist_lock,
                         mut alt_cache,
                     ) {
@@ -3523,7 +3823,7 @@ priv fn judge_engine_results_on_layer_inner(
                     ahead.insert(ahead_slot, (move ahead_blk, move ahead_txs))
                 }
             }
-            stands = eng_read_stands(news.view_of(), prev_acct_view, prev_exact, stop_flag)
+            stands = eng_read_stands_with_overlay(news.view_of(), prev_acct_view, prev_exact, prev_overlay, stop_flag)
             if eng_opt_stopped(stop_flag) {
                 let elapsed_ms = std.sys.Clock.now().saturating_sub(began_ns) / 1_000_000u64
                 return EngineJudgeReport {
@@ -3590,10 +3890,12 @@ priv fn judge_engine_results_on_layer_inner(
         let all_resolved = true
         for ti in 0u64..blk.txs.len() {
             if is_ready { break }
-            match eng_resolve_tx_keys_dual_view(
+            match eng_resolve_tx_keys_dual_view_with_overlays(
                 blk.txs[ti].raw_tx.view_of(),
                 new_acct_view,
                 prev_acct_view,
+                new_overlay,
+                prev_overlay,
                 hist_lock,
                 mut alt_cache,
             ) {
@@ -3672,7 +3974,7 @@ priv fn judge_engine_results_on_layer_inner(
                 met_keys.insert(k, true)
                 let st: Option<tap.Stand> = match stands.get_cloned(k) {
                     .Some(s) => s,
-                    .None => eng_lookup_stand(k, prev_acct_view, prev_exact),
+                    .None => eng_lookup_stand_with_overlay(k, prev_acct_view, prev_exact, prev_overlay),
                 }
                 judge.meet(k, st)
             }
@@ -3810,7 +4112,7 @@ priv fn judge_engine_results_on_layer_inner(
                     if eff.purses[pi].decimals != tap.BRES_NO_DECIMALS {
                         dec_cache.insert(eff.purses[pi].mint, .Some(eff.purses[pi].decimals))
                     } else {
-                        match eng_lookup_decimals_dual(eff.purses[pi].mint, prev_acct_view, new_acct_view, mut dec_cache) {
+                        match eng_lookup_decimals_dual(eff.purses[pi].mint, prev_acct_view, new_acct_view, prev_overlay, new_overlay, mut dec_cache) {
                             .Some(d) => {
                                 let p = eff.purses[pi]
                                 p.decimals = d
@@ -3920,7 +4222,7 @@ priv fn judge_engine_results_on_layer_inner(
     let end_stands: Map<codec.Key, tap.Stand> = Map.with_capacity(met_keys.len())
     let all_met: Vec<codec.Key> = Vec.with_capacity(met_keys.len())
     for k in met_keys.keys_view() { all_met.push(k) }
-    let ends = eng_read_stands(all_met.view_of(), new_acct_view, new_exact, stop_flag)
+    let ends = eng_read_stands_with_overlay(all_met.view_of(), new_acct_view, new_exact, new_overlay, stop_flag)
     if eng_opt_stopped(stop_flag) {
         let elapsed_ms = std.sys.Clock.now().saturating_sub(began_ns) / 1_000_000u64
         return EngineJudgeReport {
@@ -3960,13 +4262,15 @@ priv fn judge_engine_results_on_layer_inner(
     let is_partial = no_result > 0u64
     let streamed = CertainTold { blocks: 0u64, lost: 0u64 }
     if !is_partial || was_terminal {
-        streamed = eng_tell_certain_window(
+        streamed = eng_tell_certain_window_with_overlays(
             prev_exact_slot,
             new_exact_slot,
             packed_blocks.view_of(),
             verdict.counts.view_of(),
             new_acct_view,
             prev_acct_view,
+            new_overlay,
+            prev_overlay,
             mut alt_cache,
             hist_lock,
             waiting_lock,
@@ -4383,9 +4687,11 @@ pub fn judge_engine_results_on_layer_with_stop(
         prev_exact_slot,
         prev_acct_view,
         prev_exact,
+        .None,
         new_exact_slot,
         new_acct_view,
         new_exact,
+        .None,
         waiting_lock,
         hist_lock,
         hist_write_lock,
@@ -4510,15 +4816,34 @@ priv fn eng_release_opt_stats(move s: Option<EngineListenerStats>) {
     }
 }
 
+priv fn eng_release_opt_prev_diffs(
+    move pd: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
+) {
+    match move pd {
+        .Some(s) => std.sync.Shared.release_mutex(move s),
+        .None => {},
+    }
+}
+
+priv fn eng_share_opt_prev_diffs(
+    pd: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
+) -> Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>> {
+    match pd {
+        .Some(s) => .Some(s.share()),
+        .None => .None,
+    }
+}
+
 priv linear struct EngPinnedPicture {
     slot: u64
     full_slot: u64
     mv: std.sync.Shared<LiveMetaView>
     sv: std.sync.Shared<StoreViews>
+    stand_overlay: Option<PrevLayerStandOverlay>
 }
 
 priv fn eng_release_picture(move pic: EngPinnedPicture) {
-    let EngPinnedPicture { slot: _, full_slot: _, mv, sv } = move pic
+    let EngPinnedPicture { slot: _, full_slot: _, mv, sv, stand_overlay: _ } = move pic
     std.sync.Shared.release(move mv)
     std.sync.Shared.release(move sv)
 }
@@ -4597,6 +4922,7 @@ priv fn eng_judge_retry_backoff_ns(timing: EngineListenerTiming, retry_count: u6
 }
 
 priv linear struct EngineJudgeArg {
+    state_dir: str
     timing: EngineListenerTiming
     wake_rx: std.sync.Receiver<u64>
     stores_cell: evloop.PublishedCell<StoreViews>
@@ -4607,6 +4933,7 @@ priv linear struct EngineJudgeArg {
     first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>
     engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>
     notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>
     stats: EngineListenerStats
@@ -4615,6 +4942,7 @@ priv linear struct EngineJudgeArg {
 
 priv fn release_engine_judge_arg(move arg: EngineJudgeArg) {
     let EngineJudgeArg {
+        state_dir: _,
         timing: _,
         wake_rx,
         stores_cell,
@@ -4625,6 +4953,7 @@ priv fn release_engine_judge_arg(move arg: EngineJudgeArg) {
         first_words_lock,
         engine_wrong,
         waiting_lock,
+        prev_diffs_lock,
         notify_tx,
         votor_finalized_slot,
         stats,
@@ -4639,6 +4968,7 @@ priv fn release_engine_judge_arg(move arg: EngineJudgeArg) {
     std.sync.Shared.release_mutex(move first_words_lock)
     std.sync.Shared.release_atomic(move engine_wrong)
     std.sync.Shared.release_mutex(move waiting_lock)
+    eng_release_opt_prev_diffs(move prev_diffs_lock)
     eng_release_opt_notify(move notify_tx)
     eng_release_opt_atomic(move votor_finalized_slot)
     stats.release()
@@ -4646,6 +4976,7 @@ priv fn release_engine_judge_arg(move arg: EngineJudgeArg) {
 }
 
 priv linear struct EngineListenerArg {
+    state_dir: str
     ep: EngineEndpoint
     replay_ep: Option<EngineEndpoint>
     send_key: str
@@ -4659,6 +4990,7 @@ priv linear struct EngineListenerArg {
     first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>
     engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>
     notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>
     stats: EngineListenerStats
@@ -4667,6 +4999,7 @@ priv linear struct EngineListenerArg {
 
 priv fn release_engine_listener_arg(move arg: EngineListenerArg) {
     let EngineListenerArg {
+        state_dir: _,
         ep: _,
         replay_ep: _,
         send_key: _,
@@ -4680,6 +5013,7 @@ priv fn release_engine_listener_arg(move arg: EngineListenerArg) {
         first_words_lock,
         engine_wrong,
         waiting_lock,
+        prev_diffs_lock,
         notify_tx,
         votor_finalized_slot,
         stats,
@@ -4694,6 +5028,7 @@ priv fn release_engine_listener_arg(move arg: EngineListenerArg) {
     std.sync.Shared.release_mutex(move first_words_lock)
     std.sync.Shared.release_atomic(move engine_wrong)
     std.sync.Shared.release_mutex(move waiting_lock)
+    eng_release_opt_prev_diffs(move prev_diffs_lock)
     eng_release_opt_notify(move notify_tx)
     eng_release_opt_atomic(move votor_finalized_slot)
     stats.release()
@@ -4824,6 +5159,29 @@ priv fn eng_ring_push_bounded(mut ring: Vec<EngPinnedPicture>, move pic: EngPinn
 ///   soon as the peer returns and settles those slots (or the hole resolves), the window is
 ///   re-judged and persisted!
 /// - Returns `true` when a window completed cleanly and another queued window may be ready.
+/// Prunes persisted previous-layer undo diffs up to `closed_slot` and writes a low-overhead
+/// checkpoint of remaining `waiting_frames.bin` off-lock whenever a Judge window closes.
+priv fn eng_on_window_closed(
+    state_dir: str,
+    closed_slot: u64,
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+) needs { std.sys.Fs } {
+    if prev_diffs_lock is .Some(pdl) {
+        let pd_snap = pdl.with_mutex { mut pd =>
+            pd.prune_up_to(closed_slot)
+            pd.clone_store()
+        }
+        if !state_dir.is_empty() {
+            let _ = try save_prev_layer_diffs_file(state_dir, pd_snap)
+        }
+    }
+    if !state_dir.is_empty() {
+        let w_snap = waiting_lock.with_mutex { w => w.snapshot_for_persist() }
+        let _ = try save_waiting_frames_snapshot_file(state_dir, w_snap)
+    }
+}
+
 priv fn eng_judge_step(
     mut pinned_ring: Vec<EngPinnedPicture>,
     mut jstate: EngJudgeLoopState,
@@ -4836,6 +5194,48 @@ priv fn eng_judge_step(
     first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
     engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
+    votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    stats_opt: Option<EngineListenerStats>,
+    stop_flag: evloop.StopFlag,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let no_prev: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>> = .None
+    defer eng_release_opt_prev_diffs(move no_prev)
+    eng_judge_step_with_restart(
+        mut pinned_ring,
+        mut jstate,
+        "",
+        timing,
+        stores_cell,
+        meta_cell,
+        hist_lock,
+        hist_write_lock,
+        chain_lock,
+        first_words_lock,
+        engine_wrong,
+        waiting_lock,
+        no_prev,
+        notify_tx,
+        votor_finalized_slot,
+        stats_opt,
+        stop_flag,
+    )
+}
+
+priv fn eng_judge_step_with_restart(
+    mut pinned_ring: Vec<EngPinnedPicture>,
+    mut jstate: EngJudgeLoopState,
+    state_dir: str,
+    timing: EngineListenerTiming,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
+    engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
     notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     stats_opt: Option<EngineListenerStats>,
@@ -4865,6 +5265,47 @@ priv fn eng_judge_step(
     eng_ring_prune_invalidated(mut pinned_ring, cur_full_slot)
 
     if pinned_ring.is_empty() {
+        // On boot/restart, check whether `judge_prev.bin` carries unjudged previous-layer undo
+        // state anchored at `cur_exact_slot` so pre-restart buffered frames can be proved with
+        // ZERO lost balances before advancing the anchor.
+        let last_judged_now = waiting_lock.with_mutex { w => w.last_judged_exact_slot() }
+        let restored_overlays: Vec<PrevLayerStandOverlay> = match prev_diffs_lock {
+            .Some(pdl) => pdl.with_mutex { pd =>
+                pd.valid_chain_for(cur_exact_slot, cur_full_slot, last_judged_now)
+            },
+            .None => [],
+        }
+        if !restored_overlays.is_empty() {
+            let anchor_slot = restored_overlays[0].prev_slot
+            waiting_lock.with_mutex { mut w =>
+                w.drop_up_to(anchor_slot)
+                w.set_last_judged_exact_slot(anchor_slot)
+                first_words_lock.with_mutex { mut fw =>
+                    fw.set_judged_slot(anchor_slot)
+                }
+            }
+            for ov in move restored_overlays {
+                let ov_slot = ov.prev_slot
+                let ov_full = ov.prev_full_slot
+                pinned_ring.push_linear(EngPinnedPicture {
+                    slot: ov_slot,
+                    full_slot: ov_full,
+                    mv: cur_mv.share(),
+                    sv: cur_sv.share(),
+                    stand_overlay: .Some(move ov),
+                })
+            }
+            pinned_ring.push_linear(EngPinnedPicture {
+                slot: cur_exact_slot,
+                full_slot: cur_full_slot,
+                mv: move cur_mv,
+                sv: move cur_sv,
+                stand_overlay: .None,
+            })
+            jstate.close_window(anchor_slot)
+            return pinned_ring.len() >= 2u64
+        }
+
         waiting_lock.with_mutex { mut w =>
             w.drop_up_to(cur_exact_slot)
             w.set_last_judged_exact_slot(cur_exact_slot)
@@ -4877,6 +5318,7 @@ priv fn eng_judge_step(
             full_slot: cur_full_slot,
             mv: move cur_mv,
             sv: move cur_sv,
+            stand_overlay: .None,
         })
         let before = jstate.closed_up_to
         jstate.close_window(cur_exact_slot)
@@ -4894,6 +5336,7 @@ priv fn eng_judge_step(
             full_slot: cur_full_slot,
             mv: move cur_mv,
             sv: move cur_sv,
+            stand_overlay: .None,
         })
     } else {
         std.sync.Shared.release(move cur_mv)
@@ -4936,12 +5379,33 @@ priv fn eng_judge_step(
         }
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
         return pinned_ring.len() >= 2u64
     }
 
-    let (settled, hist_tip) = hist_lock.with_mutex { h => (h.settled_slot(), h.tip_slot()) }
+    let (settled, hist_tip, window_canon_slots) = hist_lock.with_mutex { h =>
+        let rows = h.canonical_rows_in_range(prev_slot + 1u64, target_slot)
+        let sls: Vec<u64> = Vec.with_capacity(rows.len())
+        for ri in 0u64..rows.len() { sls.push(rows[ri].slot) }
+        (h.settled_slot(), h.tip_slot(), move sls)
+    }
+    let all_window_waiting = if waiting_newest >= target_slot {
+        waiting_lock.with_mutex { w =>
+            let all_ok = true
+            for si in 0u64..window_canon_slots.len() {
+                let s = window_canon_slots[si]
+                if !w.contains(s) && !w.is_retracted(s) {
+                    all_ok = false
+                    break
+                }
+            }
+            all_ok
+        }
+    } else {
+        false
+    }
     let now_ns = std.sys.Clock.now()
-    let ready = waiting_newest >= target_slot && settled >= target_slot
+    let ready = waiting_newest >= target_slot && settled >= target_slot && all_window_waiting
     let is_backoff_retry = false
 
     let should_run = false
@@ -4964,6 +5428,7 @@ priv fn eng_judge_step(
             }
             eng_ring_drop_at(mut pinned_ring, 0u64)
             jstate.close_window(target_slot)
+            eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
             return pinned_ring.len() >= 2u64
         }
 
@@ -5009,9 +5474,11 @@ priv fn eng_judge_step(
                         prev_slot,
                         psv.acct_view,
                         pmv.exact,
+                        pinned_ring[0].stand_overlay,
                         target_slot,
                         nsv.acct_view,
                         nmv.exact,
+                        pinned_ring[1].stand_overlay,
                         waiting_lock,
                         hist_lock,
                         hist_write_lock,
@@ -5046,6 +5513,7 @@ priv fn eng_judge_step(
         )
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
         return pinned_ring.len() >= 2u64
     }
 
@@ -5090,6 +5558,7 @@ priv fn eng_judge_step(
         }
         eng_ring_drop_at(mut pinned_ring, 0u64)
         jstate.close_window(target_slot)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock)
         return pinned_ring.len() >= 2u64
     }
 
@@ -5124,15 +5593,18 @@ priv fn eng_tell_rest_of_window(
     defer eng_release_opt_stop(move stop_opt)
     let alt_cache: Map<codec.Key, Option<Vec<codec.Key>>> = Map.new()
     let none: Vec<JudgedPackedBlock> = []
+    let last_idx = pinned_ring.len() - 1u64
     let told = pinned_ring[0].sv.with { psv =>
-        pinned_ring[pinned_ring.len() - 1u64].sv.with { nsv =>
-            eng_tell_certain_window(
+        pinned_ring[last_idx].sv.with { nsv =>
+            eng_tell_certain_window_with_overlays(
                 after,
                 up_to,
                 none.view_of(),
                 [],
                 nsv.acct_view,
                 psv.acct_view,
+                pinned_ring[last_idx].stand_overlay,
+                pinned_ring[0].stand_overlay,
                 mut alt_cache,
                 hist_lock,
                 waiting_lock,
@@ -5155,6 +5627,7 @@ priv fn engine_judge_entry(
     move arg: EngineJudgeArg,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let EngineJudgeArg {
+        state_dir,
         timing,
         wake_rx,
         stores_cell,
@@ -5165,6 +5638,7 @@ priv fn engine_judge_entry(
         first_words_lock,
         engine_wrong,
         waiting_lock,
+        prev_diffs_lock,
         notify_tx,
         votor_finalized_slot,
         stats,
@@ -5186,6 +5660,7 @@ priv fn engine_judge_entry(
     defer std.sync.Shared.release_mutex(move first_words_lock)
     defer std.sync.Shared.release_atomic(move engine_wrong)
     defer std.sync.Shared.release_mutex(move waiting_lock)
+    defer eng_release_opt_prev_diffs(move prev_diffs_lock)
     defer eng_release_opt_notify(move notify_tx)
     defer eng_release_opt_atomic(move votor_finalized_slot)
     defer stats.release()
@@ -5198,9 +5673,10 @@ priv fn engine_judge_entry(
     }
 
     while !stop_flag.is_stopped() {
-        let progressed = eng_judge_step(
+        let progressed = eng_judge_step_with_restart(
             mut pinned_ring,
             mut jstate,
+            state_dir,
             timing,
             stores_cell,
             meta_cell,
@@ -5210,6 +5686,7 @@ priv fn engine_judge_entry(
             first_words_lock,
             engine_wrong,
             waiting_lock,
+            prev_diffs_lock,
             notify_tx,
             votor_finalized_slot,
             stats_opt,
@@ -5266,10 +5743,44 @@ priv fn eng_prune_pending_from(
     }
 }
 
+priv const ENGINE_WAIT_CHECKPOINT_EVERY_FRAMES: u64 = 200u64
+
+/// Returns the oldest active unjudged window anchor (`<= exact_slot`) when persisted previous-layer
+/// proof state (`judge_prev.bin`) covers an unjudged window ending at `exact_slot`, or `exact_slot`
+/// when no unjudged pre-layer window is active.
+priv fn eng_active_unjudged_floor(
+    exact_slot: u64,
+    full_slot: u64,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
+) -> u64 {
+    if exact_slot == 0u64 { return 0u64 }
+    let .Some(pdl) = prev_diffs_lock else { return exact_slot }
+    let last_judged = waiting_lock.with_mutex { w => w.last_judged_exact_slot() }
+    pdl.with_mutex { pd =>
+        pd.anchor_slot_for(exact_slot, full_slot, last_judged)
+    }
+}
+
+priv fn eng_valid_chain_from_opt(
+    exact_slot: u64,
+    full_slot: u64,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
+) -> Vec<PrevLayerStandOverlay> {
+    if exact_slot == 0u64 { return [] }
+    let .Some(pdl) = prev_diffs_lock else { return [] }
+    let last_judged = waiting_lock.with_mutex { w => w.last_judged_exact_slot() }
+    pdl.with_mutex { pd =>
+        pd.valid_chain_for(exact_slot, full_slot, last_judged)
+    }
+}
+
 priv fn engine_listener_entry(
     move arg: EngineListenerArg,
 ) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let EngineListenerArg {
+        state_dir,
         ep,
         replay_ep,
         send_key,
@@ -5283,6 +5794,7 @@ priv fn engine_listener_entry(
         first_words_lock,
         engine_wrong,
         waiting_lock,
+        prev_diffs_lock,
         notify_tx,
         votor_finalized_slot,
         stats,
@@ -5303,17 +5815,174 @@ priv fn engine_listener_entry(
     defer std.sync.Shared.release_mutex(move first_words_lock)
     defer std.sync.Shared.release_atomic(move engine_wrong)
     defer std.sync.Shared.release_mutex(move waiting_lock)
+    defer eng_release_opt_prev_diffs(move prev_diffs_lock)
     defer eng_release_opt_notify(move notify_tx)
     defer eng_release_opt_atomic(move votor_finalized_slot)
     defer stats.release()
     defer stop_flag.release()
 
-    // Spawn dedicated background `"engine-judge"` OS thread so judging NEVER blocks
-    // `/market/results/<slot>` HTTP polling! Joined cleanly on `stop_flag` exit (`<= 1 s`).
+    let max_at_once = if timing.max_at_once == 0u64 {
+        1u64
+    } else if timing.max_at_once > ENGINE_MOST_AT_ONCE {
+        ENGINE_MOST_AT_ONCE
+    } else {
+        timing.max_at_once
+    }
+    let next_block_ms = if timing.next_block_ms == 0u64 { ENGINE_NEXT_BLOCK_MS } else { timing.next_block_ms }
+    let no_answer_ms = if timing.no_answer_ms == 0u64 { ENGINE_NO_ANSWER_MS } else { timing.no_answer_ms }
+    let max_404 = if timing.max_404_retries == 0u64 { ENGINE_404_MAX_RETRIES } else { timing.max_404_retries }
+
+    let newest: u64 = 0u64
+    let at_once: u64 = 1u64
+    let total_fetched: u64 = 0u64
+    let frames_since_cp: u64 = 0u64
+    let consec_404_slot: u64 = 0u64
+    let consec_404_tip: u64 = 0u64
+    let consec_404_count: u64 = 0u64
+    let pending_trig_slot: Option<u64> = .None
+    let pending_unrecorded: Map<u64, PendingWord> = Map.new()
+    let payee_cache = EngCachedPayeeState.new()
+    let replay_timing = eng_replay_timing(timing)
+    let has_replay = replay_ep is .Some(_)
+    let turn = ResultsTurn.new(has_replay)
+    let warmed_ns: u64 = 0u64
+    let told_by_engine: Option<bool> = .None
+
+    // Hydrate `FirstWordStore` for ALL restored unjudged waiting frames starting from
+    // `boot_floor` (which equals `wait_anchor` when an unjudged prev-layer window is active,
+    // covering `(wait_anchor, boot_exact]` as well as `(boot_exact, tip]`), and advance
+    // initial `newest` ONLY across the contiguous canonical prefix present in `waiting_lock`
+    // BEFORE spawning `engine-judge` so there is zero startup race!
+    eng_refresh_payee_cache(mut payee_cache, stores_cell, meta_cell)
+    let boot_mv = meta_cell.load()
+    let (boot_exact, boot_full) = boot_mv.with { mv => (mv.exact_slot, mv.exact_full_slot) }
+    std.sync.Shared.release(move boot_mv)
+    let boot_floor = eng_active_unjudged_floor(boot_exact, boot_full, waiting_lock, prev_diffs_lock)
+    if boot_floor > 0u64 {
+        first_words_lock.with_mutex { mut fw =>
+            fw.set_judged_slot(boot_floor)
+        }
+    }
+    let (restored_w_newest, restored_above): (u64, Vec<(u64, Vec<u8>)>) = waiting_lock.with_mutex { w =>
+        let wn = w.newest_slot()
+        let out: Vec<(u64, Vec<u8>)> = []
+        if wn > boot_floor {
+            let m = w.clone_range(boot_floor, wn)
+            let ks: Vec<u64> = []
+            for k in m.keys_view() { ks.push(k) }
+            ks.sort_unstable_by { a, b =>
+                if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+            }
+            for k in ks {
+                if m.remove(k) is .Some(bs) {
+                    out.push((k, move bs))
+                }
+            }
+        }
+        (wn, move out)
+    }
+    if !restored_above.is_empty() && !stop_flag.is_stopped() {
+        let boot_overlays: Vec<PrevLayerStandOverlay> = if boot_floor < boot_exact {
+            eng_valid_chain_from_opt(boot_exact, boot_full, waiting_lock, prev_diffs_lock)
+        } else {
+            []
+        }
+        let no_wait_opt: Option<std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>> = .None
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        defer eng_release_opt_waiting(move no_wait_opt)
+        defer eng_release_opt_notify(move no_notify)
+        for pair in move restored_above {
+            if stop_flag.is_stopped() { break }
+            let rslot = pair.0
+            let packed = move pair.1
+            if (try pack.zstd_decompress(packed.view_of(), ENGINE_MAX_HTTP_BODY_BYTES)) is .Ok(raw_bs) {
+                let ov_opt: Option<PrevLayerStandOverlay> = if rslot <= boot_exact && !boot_overlays.is_empty() {
+                    // Pick the newest overlay at or before `rslot` (or oldest overlay in chain).
+                    let best_idx: u64 = 0u64
+                    for oi in 0u64..boot_overlays.len() {
+                        if boot_overlays[oi].prev_slot < rslot {
+                            best_idx = oi
+                        }
+                    }
+                    let src = boot_overlays[best_idx]
+                    let lost_c: Map<codec.Key, bool> = Map.with_capacity(src.lost.len())
+                    for lk in src.lost.keys_view() { lost_c.insert(lk, true) }
+                    let st_c: Map<codec.Key, tap.Stand> = Map.with_capacity(src.stands.len())
+                    let sk = src.stands.keys_view()
+                    let sv = src.stands.values_view()
+                    for si in 0u64..sk.len() { st_c.insert(sk[si], sv[si]) }
+                    let mn_c: Map<codec.Key, u8> = Map.with_capacity(src.mint_decimals.len())
+                    let mk = src.mint_decimals.keys_view()
+                    let mv = src.mint_decimals.values_view()
+                    for mi in 0u64..mk.len() { mn_c.insert(mk[mi], mv[mi]) }
+                    let al_c: Map<codec.Key, Vec<codec.Key>> = Map.with_capacity(src.alts.len())
+                    let ak = src.alts.keys_view()
+                    let av = src.alts.values_view()
+                    for ai in 0u64..ak.len() { al_c.insert(ak[ai], av[ai].view_of().to_vec()) }
+                    .Some(PrevLayerStandOverlay {
+                        prev_slot: src.prev_slot,
+                        prev_full_slot: src.prev_full_slot,
+                        covers_all: src.covers_all,
+                        lost: move lost_c,
+                        rent: src.rent,
+                        stands: move st_c,
+                        mint_decimals: move mn_c,
+                        alts: move al_c,
+                    })
+                } else {
+                    .None
+                }
+                let jr = tap.JustRun.new(rslot, move raw_bs)
+                let _ = apply_engine_just_run_offlock_with_overlay(
+                    jr,
+                    stores_cell,
+                    meta_cell,
+                    hist_lock,
+                    chain_lock,
+                    first_words_lock,
+                    engine_wrong,
+                    no_wait_opt,
+                    payee_cache.registry,
+                    .Some(payee_cache.is_revenue_shared),
+                    no_notify,
+                    stats_opt,
+                    false,
+                    ov_opt,
+                )
+            }
+        }
+    }
+    if boot_floor > 0u64 {
+        newest = boot_floor
+        if restored_w_newest > boot_floor {
+            let canon_rows = hist_lock.with_mutex { h =>
+                h.canonical_rows_in_range(boot_floor + 1u64, restored_w_newest)
+            }
+            let contig = waiting_lock.with_mutex { w =>
+                let last_ok = boot_floor
+                for ri in 0u64..canon_rows.len() {
+                    let s = canon_rows[ri].slot
+                    if w.contains(s) {
+                        last_ok = s
+                    } else {
+                        break
+                    }
+                }
+                last_ok
+            }
+            if contig > newest {
+                newest = contig
+            }
+        }
+    }
+
+    // Spawn dedicated background `"engine-judge"` OS thread AFTER startup hydration so judging
+    // NEVER blocks `/market/results/<slot>` HTTP polling and never races startup `FirstWordStore`!
     let judge_wake_ch = std.sync.Channel.new<u64>(32u64)
     let judge_wake_tx = judge_wake_ch.sink()
     let judge_wake_rx = judge_wake_ch.with_receiver { r => r.share() }
     let judge_arg = EngineJudgeArg {
+        state_dir: state_dir.clone(),
         timing,
         wake_rx: move judge_wake_rx,
         stores_cell: stores_cell.share(),
@@ -5324,6 +5993,7 @@ priv fn engine_listener_entry(
         first_words_lock: first_words_lock.share(),
         engine_wrong: engine_wrong.share(),
         waiting_lock: waiting_lock.share(),
+        prev_diffs_lock: eng_share_opt_prev_diffs(prev_diffs_lock),
         notify_tx: eng_share_opt_notify(notify_tx),
         votor_finalized_slot: eng_share_opt_atomic(votor_finalized_slot),
         stats: stats.share(),
@@ -5344,32 +6014,9 @@ priv fn engine_listener_entry(
             .None
         },
     }
-
-    let max_at_once = if timing.max_at_once == 0u64 {
-        1u64
-    } else if timing.max_at_once > ENGINE_MOST_AT_ONCE {
-        ENGINE_MOST_AT_ONCE
-    } else {
-        timing.max_at_once
+    if boot_exact > 0u64 {
+        let _ = judge_wake_tx.try_send(boot_exact)
     }
-    let next_block_ms = if timing.next_block_ms == 0u64 { ENGINE_NEXT_BLOCK_MS } else { timing.next_block_ms }
-    let no_answer_ms = if timing.no_answer_ms == 0u64 { ENGINE_NO_ANSWER_MS } else { timing.no_answer_ms }
-    let max_404 = if timing.max_404_retries == 0u64 { ENGINE_404_MAX_RETRIES } else { timing.max_404_retries }
-
-    let newest: u64 = 0u64
-    let at_once: u64 = 1u64
-    let total_fetched: u64 = 0u64
-    let consec_404_slot: u64 = 0u64
-    let consec_404_tip: u64 = 0u64
-    let consec_404_count: u64 = 0u64
-    let pending_trig_slot: Option<u64> = .None
-    let pending_unrecorded: Map<u64, PendingWord> = Map.new()
-    let payee_cache = EngCachedPayeeState.new()
-    let replay_timing = eng_replay_timing(timing)
-    let has_replay = replay_ep is .Some(_)
-    let turn = ResultsTurn.new(has_replay)
-    let warmed_ns: u64 = 0u64
-    let told_by_engine: Option<bool> = .None
 
     while !stop_flag.is_stopped() {
         // 1. Drain any newly recorded block triggers from `tap-writer` (merged with any woke slot).
@@ -5385,10 +6032,11 @@ priv fn engine_listener_entry(
         // 2. Refresh cached `RuntimePayeeRegistry` ONLY when `exact_slot` advances across layers.
         eng_refresh_payee_cache(mut payee_cache, stores_cell, meta_cell)
 
-        // 3. Determine slot pointer `newest` and current `exact_slot` / `tip_slot`.
+        // 3. Determine slot pointer `newest`, active unjudged floor, and current `tip_slot`.
         let mv_ref = meta_cell.load()
-        let (exact_slot, meta_tip) = mv_ref.with { mv => (mv.exact_slot, mv.tip_slot) }
+        let (exact_slot, exact_full, meta_tip) = mv_ref.with { mv => (mv.exact_slot, mv.exact_full_slot, mv.tip_slot) }
         std.sync.Shared.release(move mv_ref)
+        let eff_floor = eng_active_unjudged_floor(exact_slot, exact_full, waiting_lock, prev_diffs_lock)
         let hist_tip = hist_lock.with_mutex { h => h.tip_slot() }
         let tip_slot = std.num.max(meta_tip, hist_tip)
         if trig_slot is .Some(ts) {
@@ -5405,7 +6053,7 @@ priv fn engine_listener_entry(
             for pi in 0u64..pslots.len() {
                 if stop_flag.is_stopped() { break }
                 let ps = pslots[pi]
-                if ps < exact_slot || tip_slot.saturating_sub(ps) > ENG_PENDING_MAX_AGE_SLOTS {
+                if ps < eff_floor || tip_slot.saturating_sub(ps) > ENG_PENDING_MAX_AGE_SLOTS {
                     let _ = pending_unrecorded.remove(ps)
                     continue
                 }
@@ -5451,8 +6099,8 @@ priv fn engine_listener_entry(
             }
         }
 
-        if exact_slot > newest {
-            newest = exact_slot
+        if eff_floor > newest {
+            newest = eff_floor
         }
         if newest == 0u64 {
             if trig_slot is .Some(ts) && ts > 0u64 {
@@ -5593,9 +6241,6 @@ priv fn engine_listener_entry(
                         }
                     }
 
-                    // Wake dedicated `"engine-judge"` thread non-blockingly whenever a frame lands.
-                    let _ = judge_wake_tx.try_send(head.slot)
-
                     if head.slot > newest && (!is_retracted || head.slot < head.wrong_from) {
                         let frame_bh_opt = eng_bres_blockhash_opt(block.raw.view_of())
                         let raw_copy = block.raw.view_of().to_vec()
@@ -5635,6 +6280,15 @@ priv fn engine_listener_entry(
                     }
                     if head.slot > newest {
                         newest = head.slot
+                    }
+                    // Wake dedicated `"engine-judge"` thread non-blockingly after updating `newest`
+                    // and hydrating `FirstWordStore`.
+                    let _ = judge_wake_tx.try_send(head.slot)
+                    frames_since_cp += 1u64
+                    if !state_dir.is_empty() && frames_since_cp >= ENGINE_WAIT_CHECKPOINT_EVERY_FRAMES {
+                        frames_since_cp = 0u64
+                        let cp_snap = waiting_lock.with_mutex { w => w.snapshot_for_persist() }
+                        let _ = try save_waiting_frames_snapshot_file(state_dir, cp_snap)
                     }
                 },
                 .NotFound => {
@@ -5714,10 +6368,9 @@ priv fn engine_listener_entry(
 }
 
 /// Starts the dedicated `"engine-listener"` (and its child `"engine-judge"`) background OS thread
-/// with explicit timing and optional `votor_finalized_slot`.
-/// Sets `FirstWordStore.set_judged_slot(u64::MAX)` and logs an error (never logging `send_key`)
-/// if `cfg.node_url` is invalid or thread spawning fails.
-pub fn start_live_engine_results_listener_with_votor(
+/// with explicit timing, optional `votor_finalized_slot`, and optional persisted `prev_diffs_lock`
+/// for zero-loss post-restart judging across layer boundaries.
+pub fn start_live_engine_results_listener_with_restart(
     cfg: ServerConfig,
     timing: EngineListenerTiming,
     move eng_slot_rx: Option<std.sync.Receiver<u64>>,
@@ -5729,6 +6382,7 @@ pub fn start_live_engine_results_listener_with_votor(
     first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
     engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
     waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    prev_diffs_lock: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>>,
     move notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     stats: EngineListenerStats,
@@ -5759,6 +6413,7 @@ pub fn start_live_engine_results_listener_with_votor(
         .Err(_) => .None,
     }
     let arg = EngineListenerArg {
+        state_dir: cfg.state_dir.clone(),
         ep: move ep,
         replay_ep: move replay_ep,
         send_key: cfg.send_key.clone(),
@@ -5772,6 +6427,7 @@ pub fn start_live_engine_results_listener_with_votor(
         first_words_lock: first_words_lock.share(),
         engine_wrong: engine_wrong.share(),
         waiting_lock: waiting_lock.share(),
+        prev_diffs_lock: eng_share_opt_prev_diffs(prev_diffs_lock),
         notify_tx: move notify_tx,
         votor_finalized_slot: eng_share_opt_atomic(votor_finalized_slot),
         stats: stats.share(),
@@ -5792,6 +6448,49 @@ pub fn start_live_engine_results_listener_with_votor(
             .None
         },
     }
+}
+
+/// Starts the dedicated `"engine-listener"` (and its child `"engine-judge"`) background OS thread
+/// with explicit timing and optional `votor_finalized_slot`.
+/// Sets `FirstWordStore.set_judged_slot(u64::MAX)` and logs an error (never logging `send_key`)
+/// if `cfg.node_url` is invalid or thread spawning fails.
+pub fn start_live_engine_results_listener_with_votor(
+    cfg: ServerConfig,
+    timing: EngineListenerTiming,
+    move eng_slot_rx: Option<std.sync.Receiver<u64>>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
+    first_words_lock: std.sync.Shared<std.sync.Mutex<tap.FirstWordStore>>,
+    engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    move notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
+    votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    stats: EngineListenerStats,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let no_prev: Option<std.sync.Shared<std.sync.Mutex<PrevLayerDiffStore>>> = .None
+    defer eng_release_opt_prev_diffs(move no_prev)
+    start_live_engine_results_listener_with_restart(
+        cfg,
+        timing,
+        move eng_slot_rx,
+        stores_cell,
+        meta_cell,
+        hist_lock,
+        hist_write_lock,
+        chain_lock,
+        first_words_lock,
+        engine_wrong,
+        waiting_lock,
+        no_prev,
+        move notify_tx,
+        votor_finalized_slot,
+        stats,
+        stop_flag,
+    )
 }
 
 /// Starts the dedicated `"engine-listener"` (and child `"engine-judge"`) background OS threads

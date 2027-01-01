@@ -3854,34 +3854,19 @@ pub fn LiveResultsLearner.run_round(
                         l.said.push("held the full replay against a validator: peer=${offer.host} blocks=${checked_blocks} turned=${sum.turned} other_error=${sum.other_error} corrected=${sum.corrected}")
                     }
 
-                    // Written OFF `hist_lock`. The height of the newest block is our own count, so it is no anchor: it was one once, and a wrong
-                    // Count then stood against every bank that came later.
-                    let (changed_any, first_s, settled_s, deadline_s, hist_tip) = hist_write_lock.with_mutex { _ =>
-                        let (changed, pending_opt, fs, ss, ds, htip) = hist_lock.with_mutex { mut hist =>
-                            let prev_settled = hist.settled_slot()
-                            let prev_deadline = hist.deadline_slot()
-                            if any_settled {
-                                hist.refresh_settled()
-                            }
-                            let new_settled = hist.settled_slot()
-                            let new_deadline = hist.deadline_slot()
-                            let any_delta = any_settled || new_settled != prev_settled || new_deadline != prev_deadline
-
-                            let p_sync: Option<history.PendingHistorySync> = if any_delta {
-                                .Some(hist.prepare_settled_sync_offlock())
-                            } else {
-                                .None
-                            }
-                            (any_delta, move p_sync, hist.first_available_slot(), new_settled, new_deadline, hist.tip_slot())
+                    // Refresh and publish `settled_slot` IMMEDIATELY under brief `hist_lock` BEFORE
+                    // waiting on `hist_write_lock` so volume rollovers / `meta.bin` writes NEVER
+                    // stall `settled_slot` visibility!
+                    let (changed_any, first_s, settled_s, deadline_s, hist_tip) = hist_lock.with_mutex { mut hist =>
+                        let prev_settled = hist.settled_slot()
+                        let prev_deadline = hist.deadline_slot()
+                        if any_settled {
+                            hist.refresh_settled()
                         }
-                        if pending_opt is .Some(ps) {
-                            if (try history.flush_pending_history_sync_offlock(move ps)) is .Ok(fin) {
-                                hist_lock.with_mutex { mut hist =>
-                                    let _ = hist.finish_history_sync(fin)
-                                }
-                            }
-                        }
-                        (changed, fs, ss, ds, htip)
+                        let new_settled = hist.settled_slot()
+                        let new_deadline = hist.deadline_slot()
+                        let any_delta = any_settled || new_settled != prev_settled || new_deadline != prev_deadline
+                        (any_delta, hist.first_available_slot(), new_settled, new_deadline, hist.tip_slot())
                     }
 
                     if changed_any {
@@ -3895,6 +3880,17 @@ pub fn LiveResultsLearner.run_round(
                             hist_tip,
                             .None,
                         )
+                        // Persist settled results OFF `hist_lock` after visibility is already updated.
+                        hist_write_lock.with_mutex { _ =>
+                            let ps = hist_lock.with_mutex { mut hist =>
+                                hist.prepare_settled_sync_offlock()
+                            }
+                            if (try history.flush_pending_history_sync_offlock(move ps)) is .Ok(fin) {
+                                hist_lock.with_mutex { mut hist =>
+                                    let _ = hist.finish_history_sync(fin)
+                                }
+                            }
+                        }
                     }
                 }
 

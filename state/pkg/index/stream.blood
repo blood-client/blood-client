@@ -51,6 +51,8 @@ pub struct StreamPrefixItem {
 pub struct StreamMintItem {
     pub amount: u64
     pub prefix8: u64
+    pub owner: Option<codec.Key> = .None
+    pub count: u32 = 1u32
     pub from_base_delta: bool
     pub from_overlay: bool
 }
@@ -439,12 +441,28 @@ pub fn MintStreamCursor.open(
     let ov_entries: Vec<MintHolderEntry> = []
     if overlay is .Some(ov) {
         if ov.mint_holders.get_view(target_mint) is .Some(oe) {
+            let raw_ov: Vec<MintHolderEntry> = Vec.with_capacity(oe.len())
             for e in oe.view_of() {
-                ov_entries.push(e)
+                raw_ov.push(e)
             }
-            if ov_entries.len() > 1u64 {
-                ov_entries.sort_by { a, b => compare_mint_entry(a, b) }
-                ov_entries.dedup_by { a, b => a.amount == b.amount && a.prefix8 == b.prefix8 }
+            if raw_ov.len() > 1u64 {
+                raw_ov.sort_by { a, b => compare_mint_entry(a, b) }
+            }
+            for e in raw_ov {
+                let ec: u32 = if e.count == 0u32 { 1u32 } else { e.count }
+                if !ov_entries.is_empty() {
+                    let last_i = ov_entries.len() - 1u64
+                    let last = ov_entries[last_i]
+                    if last.amount == e.amount && last.prefix8 == e.prefix8 {
+                        ov_entries[last_i] = MintHolderEntry {
+                            amount: last.amount,
+                            prefix8: last.prefix8,
+                            count: clamp_u32_add(last.count, ec),
+                        }
+                        continue
+                    }
+                }
+                ov_entries.push(MintHolderEntry { amount: e.amount, prefix8: e.prefix8, count: ec })
             }
         }
     }
@@ -576,16 +594,29 @@ priv fn mint_cursor_next_batch(
             cur.delta_pos += 1u64
         }
         let in_ov: bool = false
+        let ov_cnt: u32 = 0u32
         if has_ov && cur.ov_entries[cur.ov_pos].amount == min_mk.amount && cur.ov_entries[cur.ov_pos].prefix8 == min_mk.prefix8 {
             in_ov = true
+            ov_cnt = cur.ov_entries[cur.ov_pos].count
             cur.ov_pos += 1u64
         }
 
-        let from_bd: bool = sat_add_i64(base_cnt, delta_val) > 0i64
+        let bd_net: i64 = sat_add_i64(base_cnt, delta_val)
+        let from_bd: bool = bd_net > 0i64
         if from_bd || in_ov {
+            let ov_eff: u32 = if ov_cnt > 0u32 { ov_cnt } else { 1u32 }
+            let eff_cnt: u32 = if from_bd && in_ov {
+                clamp_u32_add(clamp_i64_to_u32(bd_net), ov_eff)
+            } else if from_bd {
+                clamp_i64_to_u32(bd_net)
+            } else {
+                ov_eff
+            }
             out.push(StreamMintItem {
                 amount: min_mk.amount,
                 prefix8: min_mk.prefix8,
+                owner: .None,
+                count: eff_cnt,
                 from_base_delta: from_bd,
                 from_overlay: in_ov,
             })
@@ -906,6 +937,11 @@ priv fn absorb_resolved_mint_batch(
             }
             if meta.mint != mint || meta.amount != it.amount {
                 continue
+            }
+            if it.owner is .Some(expected_owner) {
+                if meta.owner != expected_owner {
+                    continue
+                }
             }
             let _ = seen_keys.insert(key)
             out.push((key, meta.amount, move acct))
@@ -1377,43 +1413,77 @@ priv fn u64_max_heap_sift_down(mut heap: Vec<u64>, start_idx: u64) {
     }
 }
 
-/// Streams a single bounded-RAM pass over `MintStreamCursor`, collecting the `<= window_cap` smallest
-/// distinct `prefix8 >= cur_min_p8` values (with merged base/delta + overlay source flags).
+/// Streams a single bounded-RAM pass over `MintOwnerStreamCursor` (when available) or
+/// `MintStreamCursor`, pre-filtering every entry against `filters` (mint, owner, amount)
+/// and collecting the `<= window_cap` smallest distinct `prefix8 >= cur_min_p8` values.
 /// Returns `(sorted_window_items, saw_larger_p8, pages_read)`.
 priv fn collect_bounded_prefix_window_from_mint_cursor(
     dir: str,
+    use_owner_index: bool,
     shard_file_name: str,
     shard_pages: [IndexPageEntry],
+    bsio_file_name: str,
+    bsio_pages: [IndexPageEntry],
     mem_base: [MintBucket],
+    mem_base_owners: [MintOwnerBucket],
     delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
     overlay: Option<LayerOverlay>,
     mint: codec.Key,
+    filters: [AccountFilter],
     cur_min_p8: u64,
     window_cap: u64,
 ) -> (Vec<StreamPrefixItem>, bool, u64) needs { std.sys.Fs } fails { IndexError } {
+    if use_owner_index {
+        let cursor = MintOwnerStreamCursor.open(
+            dir, bsio_file_name, bsio_pages, mem_base_owners, delta_mint_owners, overlay, mint,
+        )?
+        defer cursor.close()
+        let (out, saw_larger) = collect_bounded_window_from_next(
+            mint,
+            filters,
+            cur_min_p8,
+            window_cap,
+            { want, mut dst => mint_owner_cursor_next_batch(mut cursor, bsio_pages, want, mut dst)? },
+        )?
+        return (move out, saw_larger, cursor.pages_read)
+    }
     let cursor = MintStreamCursor.open(
-        dir,
-        shard_file_name,
-        shard_pages,
-        mem_base,
-        delta_mint,
-        overlay,
-        mint,
+        dir, shard_file_name, shard_pages, mem_base, delta_mint, overlay, mint,
     )?
     defer cursor.close()
+    let (out, saw_larger) = collect_bounded_window_from_next(
+        mint,
+        filters,
+        cur_min_p8,
+        window_cap,
+        { want, mut dst => mint_cursor_next_batch(mut cursor, shard_pages, want, mut dst)? },
+    )?
+    (move out, saw_larger, cursor.pages_read)
+}
 
+priv fn collect_bounded_window_from_next(
+    mint: codec.Key,
+    filters: [AccountFilter],
+    cur_min_p8: u64,
+    window_cap: u64,
+    next_batch: (u64, mut Vec<StreamMintItem>) -> () fails E,
+) -> (Vec<StreamPrefixItem>, bool) fails { IndexError, E } {
     let heap: Vec<u64> = Vec.with_capacity(window_cap)
     let flags: Map<u64, u8> = Map.with_capacity(window_cap)
     let saw_larger: bool = false
     let batch: Vec<StreamMintItem> = Vec.with_capacity(512u64)
 
     while true {
-        mint_cursor_next_batch(mut cursor, shard_pages, 512u64, mut batch)?
+        next_batch(512u64, mut batch)?
         if batch.is_empty() {
             break
         }
         for it in batch {
             if it.prefix8 < cur_min_p8 {
+                continue
+            }
+            if !mint_item_may_match_filters(mint, it, filters) {
                 continue
             }
             let bits: u8 = (if it.from_base_delta { 1u8 } else { 0u8 })
@@ -1436,7 +1506,6 @@ priv fn collect_bounded_prefix_window_from_mint_cursor(
             }
         }
     }
-    let pages_read: u64 = cursor.pages_read
     let out: Vec<StreamPrefixItem> = Vec.with_capacity(flags.len())
     flags.for_each { p8, bits =>
         out.push(StreamPrefixItem {
@@ -1452,18 +1521,24 @@ priv fn collect_bounded_prefix_window_from_mint_cursor(
             else { std.Ordering.Equal }
         }
     }
-    (move out, saw_larger, pages_read)
+    (move out, saw_larger)
 }
 
-/// Streams unpaginated `program_accounts` directly over `MintStreamCursor` in small batches,
-/// aborting immediately on `MAX_LIST_ACCOUNTS` / `MAX_LIST_BYTES` without materializing mega-mints,
-/// and sorts the bounded (`<= 50,000`) final output strictly by `pubkey ASC`.
+/// Streams unpaginated `program_accounts` directly over `MintOwnerStreamCursor` / `MintStreamCursor`
+/// in small batches, pre-filtering every entry against `filters` (mint, owner, amount) BEFORE
+/// reading any accounts from disk, aborting immediately on `MAX_LIST_ACCOUNTS` / `MAX_LIST_BYTES`,
+/// and sorting the bounded (`<= 50,000`) final output strictly by `pubkey ASC`.
 priv fn exec_unpaginated_mint_program_streaming(
     dir: str,
+    use_owner_index: bool,
     shard_file_name: str,
     shard_pages: [IndexPageEntry],
+    bsio_file_name: str,
+    bsio_pages: [IndexPageEntry],
     base_mint: [MintBucket],
+    base_mint_owners: [MintOwnerBucket],
     delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
     overlay: Option<LayerOverlay>,
     mint: codec.Key,
     program: codec.Key,
@@ -1473,17 +1548,50 @@ priv fn exec_unpaginated_mint_program_streaming(
     slot_of_key: codec.Key -> u64,
     look_on: (u64, u64, u64) -> LookOn,
 ) -> (Vec<(codec.Key, codec.StoredAccount)>, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    if use_owner_index {
+        let cursor = MintOwnerStreamCursor.open(
+            dir, bsio_file_name, bsio_pages, base_mint_owners, delta_mint_owners, overlay, mint,
+        )?
+        defer cursor.close()
+        let out = exec_unpaginated_mint_from_next(
+            mint,
+            program,
+            filters,
+            changed_since_slot,
+            { want, mut dst => mint_owner_cursor_next_batch(mut cursor, bsio_pages, want, mut dst)? },
+            resolve_p8,
+            slot_of_key,
+            look_on,
+        )?
+        return (move out, cursor.pages_read)
+    }
     let cursor = MintStreamCursor.open(
-        dir,
-        shard_file_name,
-        shard_pages,
-        base_mint,
-        delta_mint,
-        overlay,
-        mint,
+        dir, shard_file_name, shard_pages, base_mint, delta_mint, overlay, mint,
     )?
     defer cursor.close()
+    let out = exec_unpaginated_mint_from_next(
+        mint,
+        program,
+        filters,
+        changed_since_slot,
+        { want, mut dst => mint_cursor_next_batch(mut cursor, shard_pages, want, mut dst)? },
+        resolve_p8,
+        slot_of_key,
+        look_on,
+    )?
+    (move out, cursor.pages_read)
+}
 
+priv fn exec_unpaginated_mint_from_next(
+    mint: codec.Key,
+    program: codec.Key,
+    filters: [AccountFilter],
+    changed_since_slot: Option<u64>,
+    next_batch: (u64, mut Vec<StreamMintItem>) -> () fails E,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> Vec<(codec.Key, codec.StoredAccount)> fails { IndexError, E } {
     let looked: u64 = 0u64
     let seen_keys: Set<codec.Key> = Set.new()
     let out: Vec<(codec.Key, codec.StoredAccount)> = []
@@ -1491,48 +1599,53 @@ priv fn exec_unpaginated_mint_program_streaming(
     let mint_batch: Vec<StreamMintItem> = Vec.with_capacity(STREAM_PREFIX_BATCH_SIZE)
 
     while true {
-        mint_cursor_next_batch(mut cursor, shard_pages, STREAM_PREFIX_BATCH_SIZE, mut mint_batch)?
+        next_batch(STREAM_PREFIX_BATCH_SIZE, mut mint_batch)?
         if mint_batch.is_empty() {
             break
         }
-        // Deduplicate `prefix8` within this small batch before resolving.
+        // Pre-filter against mint/owner/amount memcmps and deduplicate `prefix8` BEFORE resolving!
         let batch_flags: Map<u64, u8> = Map.with_capacity(mint_batch.len())
         for it in mint_batch {
+            if !mint_item_may_match_filters(mint, it, filters) {
+                continue
+            }
             let bits: u8 = (if it.from_base_delta { 1u8 } else { 0u8 })
                 | (if it.from_overlay { 2u8 } else { 0u8 })
             let prev: u8 = batch_flags.lookup(it.prefix8) ?? 0u8
             batch_flags.insert(it.prefix8, prev | bits)
         }
-        let p_batch: Vec<StreamPrefixItem> = Vec.with_capacity(batch_flags.len())
-        batch_flags.for_each { p8, bits =>
-            p_batch.push(StreamPrefixItem {
-                prefix8: p8,
-                from_base_delta: (bits & 1u8) != 0u8,
-                from_overlay: (bits & 2u8) != 0u8,
-            })
-        }
-        let resolved = resolve_p8(p_batch.view_of())?
-        for pair in resolved {
-            let key = pair.0
-            let acct = pair.1
-            if seen_keys.contains(key) {
-                continue
+        if !batch_flags.is_empty() {
+            let p_batch: Vec<StreamPrefixItem> = Vec.with_capacity(batch_flags.len())
+            batch_flags.for_each { p8, bits =>
+                p_batch.push(StreamPrefixItem {
+                    prefix8: p8,
+                    from_base_delta: (bits & 1u8) != 0u8,
+                    from_overlay: (bits & 2u8) != 0u8,
+                })
             }
-            let changed_slot: u64 = slot_of_key(key)
-            if !matches_filters(acct, changed_slot, program, filters, changed_since_slot) {
-                continue
-            }
-            let dlen: u64 = acct.data.len()
-            if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
-                fail IndexError.LimitExceeded {
-                    msg: "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with pagination or narrower filters",
+            let resolved = resolve_p8(p_batch.view_of())?
+            for pair in resolved {
+                let key = pair.0
+                let acct = pair.1
+                if seen_keys.contains(key) {
+                    continue
                 }
+                let changed_slot: u64 = slot_of_key(key)
+                if !matches_filters(acct, changed_slot, program, filters, changed_since_slot) {
+                    continue
+                }
+                let dlen: u64 = acct.data.len()
+                if out.len() >= MAX_LIST_ACCOUNTS || dlen > MAX_LIST_BYTES || total_bytes > MAX_LIST_BYTES - dlen {
+                    fail IndexError.LimitExceeded {
+                        msg: "more than 50000 accounts or 64 MB of data fit; use getProgramAccountsV2 with pagination or narrower filters",
+                    }
+                }
+                let _ = seen_keys.insert(key)
+                total_bytes += dlen
+                out.push((key, clone_account(acct)))
             }
-            let _ = seen_keys.insert(key)
-            total_bytes += dlen
-            out.push((key, clone_account(acct)))
+            looked += p_batch.len()
         }
-        looked += p_batch.len()
         if look_on(looked, out.len(), total_bytes) is .Refuse { msg } {
             fail IndexError.LimitExceeded { msg }
         }
@@ -1541,8 +1654,67 @@ priv fn exec_unpaginated_mint_program_streaming(
     if out.len() > 1u64 {
         out.sort_by { a, b => compare_keys(a.0, b.0) }
     }
-    let pages_read: u64 = cursor.pages_read
-    (move out, pages_read)
+    out
+}
+
+/// `exec_program_accounts_looking_with_owners` for whoever waits until the end.
+pub fn exec_program_accounts_streaming_with_owners(
+    dir: str,
+    is_legacy_v1: bool,
+    shards: [Vec<Option<IndexShardMeta>>],
+    mint_owner_shards: [Option<IndexShardMeta>],
+    mint_owner_incomplete: [bool],
+    base_owner: [PrefixBucket],
+    base_del: [PrefixBucket],
+    base_prog: [PrefixBucket],
+    base_mint: [MintBucket],
+    base_mint_owners: [MintOwnerBucket],
+    base_fields: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    delta_prog: Map<codec.Key, Map<u64, i64>>,
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    delta_fields: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    program: codec.Key,
+    filters: [AccountFilter],
+    after_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    exec_program_accounts_looking_with_owners(
+        dir,
+        is_legacy_v1,
+        shards,
+        mint_owner_shards,
+        mint_owner_incomplete,
+        base_owner,
+        base_del,
+        base_prog,
+        base_mint,
+        base_mint_owners,
+        base_fields,
+        delta_owner,
+        delta_del,
+        delta_prog,
+        delta_mint,
+        delta_mint_owners,
+        delta_fields,
+        overlay,
+        program,
+        filters,
+        after_key,
+        changed_since_slot,
+        is_paginated,
+        page_limit,
+        resolve_p8,
+        slot_of_key,
+        { _looked, _rows, _bytes => LookOn.Go },
+    )?
 }
 
 /// `exec_program_accounts_looking` for whoever waits until the end.
@@ -1569,18 +1741,27 @@ pub fn exec_program_accounts_streaming(
     resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
     slot_of_key: codec.Key -> u64,
 ) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed, u64) needs { std.sys.Fs } fails { IndexError, E } {
-    exec_program_accounts_looking(
+    let empty_mo_shards = make_empty_mint_owner_shards()
+    let all_inc = Vec.filled<bool>(INDEX_SHARDS, true)
+    let empty_mo_base: [MintOwnerBucket; 0] = []
+    let empty_mo_delta: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
+    exec_program_accounts_looking_with_owners(
         dir,
+        false,
         shards,
+        empty_mo_shards.view_of(),
+        all_inc.view_of(),
         base_owner,
         base_del,
         base_prog,
         base_mint,
+        empty_mo_base,
         base_fields,
         delta_owner,
         delta_del,
         delta_prog,
         delta_mint,
+        empty_mo_delta,
         delta_fields,
         overlay,
         program,
@@ -1595,9 +1776,7 @@ pub fn exec_program_accounts_streaming(
     )?
 }
 
-/// Unified streaming executor for `program_accounts` and `program_accounts_v2`.
-/// Returns `(accounts, next_key, index_used, pages_read)`. After each batch `look_on` hears how many accounts were looked at, how many fit
-/// and how many bytes these have.
+/// Backward-compatible wrapper around `exec_program_accounts_looking_with_owners`.
 pub fn exec_program_accounts_looking(
     dir: str,
     shards: [Vec<Option<IndexShardMeta>>],
@@ -1610,6 +1789,72 @@ pub fn exec_program_accounts_looking(
     delta_del: Map<codec.Key, Map<u64, i64>>,
     delta_prog: Map<codec.Key, Map<u64, i64>>,
     delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_fields: Map<codec.Key, Map<u64, i64>>,
+    overlay: Option<LayerOverlay>,
+    program: codec.Key,
+    filters: [AccountFilter],
+    after_key: Option<codec.Key>,
+    changed_since_slot: Option<u64>,
+    is_paginated: bool,
+    page_limit: u64,
+    resolve_p8: [StreamPrefixItem] -> Vec<(codec.Key, codec.StoredAccount)> fails E,
+    slot_of_key: codec.Key -> u64,
+    look_on: (u64, u64, u64) -> LookOn,
+) -> (Vec<(codec.Key, codec.StoredAccount)>, Option<codec.Key>, QueryIndexUsed, u64) needs { std.sys.Fs } fails { IndexError, E } {
+    let empty_mo_shards = make_empty_mint_owner_shards()
+    let all_inc = Vec.filled<bool>(INDEX_SHARDS, true)
+    let empty_mo_base: [MintOwnerBucket; 0] = []
+    let empty_mo_delta: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
+    exec_program_accounts_looking_with_owners(
+        dir,
+        false,
+        shards,
+        empty_mo_shards.view_of(),
+        all_inc.view_of(),
+        base_owner,
+        base_del,
+        base_prog,
+        base_mint,
+        empty_mo_base,
+        base_fields,
+        delta_owner,
+        delta_del,
+        delta_prog,
+        delta_mint,
+        empty_mo_delta,
+        delta_fields,
+        overlay,
+        program,
+        filters,
+        after_key,
+        changed_since_slot,
+        is_paginated,
+        page_limit,
+        resolve_p8,
+        slot_of_key,
+        look_on,
+    )?
+}
+
+/// Unified streaming executor for `program_accounts` and `program_accounts_v2` using owner-enriched
+/// mint shards when available to pre-filter owner/amount memcmps BEFORE touching disk accounts.
+pub fn exec_program_accounts_looking_with_owners(
+    dir: str,
+    is_legacy_v1: bool,
+    shards: [Vec<Option<IndexShardMeta>>],
+    mint_owner_shards: [Option<IndexShardMeta>],
+    mint_owner_incomplete: [bool],
+    base_owner: [PrefixBucket],
+    base_del: [PrefixBucket],
+    base_prog: [PrefixBucket],
+    base_mint: [MintBucket],
+    base_mint_owners: [MintOwnerBucket],
+    base_fields: [PrefixBucket],
+    delta_owner: Map<codec.Key, Map<u64, i64>>,
+    delta_del: Map<codec.Key, Map<u64, i64>>,
+    delta_prog: Map<codec.Key, Map<u64, i64>>,
+    delta_mint: Map<codec.Key, Map<MintHolderKey, i64>>,
+    delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>,
     delta_fields: Map<codec.Key, Map<u64, i64>>,
     overlay: Option<LayerOverlay>,
     program: codec.Key,
@@ -1663,13 +1908,43 @@ pub fn exec_program_accounts_looking(
     }
 
     if src.family == INDEX_FAMILY_MINT {
+        let use_owner_index: bool = shard_mint_owners_complete(
+            dir,
+            is_legacy_v1,
+            shards[INDEX_FAMILY_MINT.to_u64()].view_of(),
+            mint_owner_shards,
+            mint_owner_incomplete,
+            sh,
+        )
+        let bsio_file_name: str = if use_owner_index && sh < mint_owner_shards.len() {
+            match mint_owner_shards[sh] {
+                .Some(m) => m.file_name,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let bsio_pages: [IndexPageEntry] = if use_owner_index && sh < mint_owner_shards.len() {
+            match mint_owner_shards[sh] {
+                .Some(m) => m.pages.view_of(),
+                .None => empty_pages,
+            }
+        } else {
+            empty_pages
+        }
+
         if !is_paginated {
             let (mint_out, pages_read) = exec_unpaginated_mint_program_streaming(
                 dir,
+                use_owner_index,
                 shard_file_name,
                 shard_pages,
+                bsio_file_name,
+                bsio_pages,
                 base_mint,
+                base_mint_owners,
                 delta_mint,
+                delta_mint_owners,
                 overlay,
                 src.list_key,
                 program,
@@ -1697,12 +1972,18 @@ pub fn exec_program_accounts_looking(
         while true {
             let (win_items, saw_larger, pass_pages) = collect_bounded_prefix_window_from_mint_cursor(
                 dir,
+                use_owner_index,
                 shard_file_name,
                 shard_pages,
+                bsio_file_name,
+                bsio_pages,
                 base_mint,
+                base_mint_owners,
                 delta_mint,
+                delta_mint_owners,
                 overlay,
                 src.list_key,
+                filters,
                 cur_min_p8,
                 window_cap,
             )?

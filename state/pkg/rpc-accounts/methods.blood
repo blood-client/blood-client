@@ -1020,35 +1020,12 @@ pub fn rpc_get_token_largest_accounts(
         fail err_invalid_params("Invalid param: not a Token mint")
     }
 
-    // Probe 21 entries first; only expand if rank 20 and rank 21 tie so we pick the higher
-    // pubkeys on equal amounts (Agave / state/src/programs.rs::largest tie-breaker: amount DESC, key DESC).
-    let raw_largest = try {
-        idx.holders_by_mint(store, mint_key, MAX_TOKEN_LARGEST + 1u64)?
+    // Exact Solana top-20 (amount DESC, pubkey DESC) with in-index tie-band scanning so tied coins
+    // resolve only the top highest-prefix8 accounts instead of scanning thousands of accounts from disk.
+    let largest = try {
+        idx.largest_accounts_by_mint(store, mint_key, MAX_TOKEN_LARGEST)?
     } catch {
         e => fail map_index_error(e),
-    }
-    let largest: Vec<(codec.Key, u64, codec.StoredAccount)> = if raw_largest.len() > MAX_TOKEN_LARGEST
-        && raw_largest[MAX_TOKEN_LARGEST].1 == raw_largest[MAX_TOKEN_LARGEST - 1u64].1
-    {
-        try {
-            idx.holders_by_mint(store, mint_key, index.MAX_LIST_ACCOUNTS)?
-        } catch {
-            e => fail map_index_error(e),
-        }
-    } else {
-        move raw_largest
-    }
-    if largest.len() > 1u64 {
-        largest.sort_by { a, b =>
-            if a.1 > b.1 {
-                Ordering.Less
-            } else if a.1 < b.1 {
-                Ordering.Greater
-            } else {
-                // Higher pubkey comes first on tied amounts (Reverse((amount, key))).
-                index.compare_keys(b.0, a.0)
-            }
-        }
     }
     let take_n = std.num.min(largest.len(), MAX_TOKEN_LARGEST)
 

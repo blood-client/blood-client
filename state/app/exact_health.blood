@@ -160,19 +160,19 @@ pub fn StateServer.shutdown_leave_prints(mut s: StateServer) -> bool needs { std
     }
 }
 
-/// Restores `ExactState` from `<state_dir>/exact_state.bin` (running the one-time `58cdf0d`
-/// `doubt_what_silence_has_closed` migration) and consumes one-shot `<accts_dir>/last-layer`
-/// Fingerprints if present. Rejects stale/corrupt/unfinished-layer prints cleanly.
-pub fn restore_exact_and_prints(
-    state_dir: str,
+/// Completes `ExactState` restoration from an already-loaded `Option<tap.ExactState>` (allowing
+/// parallel boot to read `exact_state.bin` concurrently with `AccountStore.open`) and consumes
+/// one-shot `<accts_dir>/last-layer` fingerprints if valid. Returns `(exact, restored_exact_ok)`.
+fn finish_restore_exact_and_prints(
+    move loaded_exact: Option<tap.ExactState>,
     accts_dir: str,
     mut store: accounts.AccountStore,
     exact_slot: u64,
     base_slot: u64,
     restored_full_slot: u64,
-) -> tap.ExactState needs { std.sys.Fs } {
+) -> (tap.ExactState, bool) needs { std.sys.Fs } {
     let restored_exact: bool = false
-    let exact: tap.ExactState = match tap.load_exact_meta(state_dir) {
+    let exact: tap.ExactState = match move loaded_exact {
         .Some(ex) => {
             if ex.exact_slot == exact_slot {
                 restored_exact = true
@@ -220,6 +220,29 @@ pub fn restore_exact_and_prints(
     let stale_fp_path = std.path.join(accts_dir, accounts.FINGERPRINT_FILE)
     let _ = try std.sys.Fs.remove(stale_fp_path)
 
+    (move exact, restored_exact)
+}
+
+/// Restores `ExactState` from `<state_dir>/exact_state.bin` (running the one-time `58cdf0d`
+/// `doubt_what_silence_has_closed` migration) and consumes one-shot `<accts_dir>/last-layer`
+/// Fingerprints if present. Rejects stale/corrupt/unfinished-layer prints cleanly.
+pub fn restore_exact_and_prints(
+    state_dir: str,
+    accts_dir: str,
+    mut store: accounts.AccountStore,
+    exact_slot: u64,
+    base_slot: u64,
+    restored_full_slot: u64,
+) -> tap.ExactState needs { std.sys.Fs } {
+    let loaded = tap.load_exact_meta(state_dir)
+    let (exact, _) = finish_restore_exact_and_prints(
+        move loaded,
+        accts_dir,
+        mut store,
+        exact_slot,
+        base_slot,
+        restored_full_slot,
+    )
     exact
 }
 
@@ -359,11 +382,11 @@ pub fn handle_state_post_accounts_mt_with_overlook(
                                         ("stale", .Bool(true)),
                                         ("exact", .Bool(false)),
                                         ("partial", .Bool(eff_exact_slot > 0u64 && !mv.exact.covers_all())),
-                                        ("changedSlot", .Null),
+                                        ("changedSlot", match pr.changed_slots[vidx] { .Some(cs) => .Uint(cs), .None => .Null }),
                                         ("account", move acct_json),
                                     ]))
                                 } else {
-                                    out.push(view_account_lookup_json(valid_keys[vidx], pr.accounts[vidx], mv.exact, sv.acct_view.changed_by(valid_keys[vidx])))
+                                    out.push(view_account_lookup_json(valid_keys[vidx], pr.accounts[vidx], mv.exact, pr.changed_slots[vidx]))
                                 }
                             },
                             .None => out.push(no_account_json(eff_exact_slot)),

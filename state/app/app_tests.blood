@@ -4,7 +4,7 @@
 /// - ALL 80 HTTP routes (zero 404 on required paths, exact 404/405/403/204 status codes,
 ///   constant-time `SEND_KEY` protection, `/state/health` `"lost"` doubt counter)
 /// - JSON-RPC 2.0 single & batch up to 100 (>100 refused, mixed batch isolation,
-///   `-32700`/`-32600`/`-32601`/`-32602`, explicit refusal of `getInflationReward` & `getLargestAccounts`,
+///   `-32700`/`-32600`/`-32601`/`-32602`, explicit refusal of `getLargestAccounts`,
 ///   `GET /rpc?m=...` 0-RTT & write-method 405, `x-blood-proof` header & tier header)
 /// - Real Solana full snapshot & incremental layer tar+zstd loading, BTAP ingestion (`Block`,
 ///   `BlockProof`, `BlockShreds`), authenticated JSON & binary `BS01` `/state/seed`, `fastload`
@@ -602,7 +602,7 @@ test "all 80 HTTP routes resolve cleanly with zero 404s, exact 404/405/403/204 s
 test "JSON-RPC 2.0 classification, single & batch up to 100, >100 refused, mixed isolation, error codes" {
     provide { std.sys.Host } {
         // Verify ALL 72 HTTP methods route to a real workspace package, ALL 20 WS methods classify
-        // as WsSubscription, and getInflationReward / getLargestAccounts are ExplicitlyRefused.
+        // as WsSubscription, getInflationReward is Chain, and getLargestAccounts is ExplicitlyRefused.
         for m in SUPPORTED_HTTP_METHODS {
             let t = classify_rpc_method(m)
             assert t is .Accounts | .Chain | .Send | .Compressed | .Proof
@@ -610,7 +610,7 @@ test "JSON-RPC 2.0 classification, single & batch up to 100, >100 refused, mixed
         for wm in WS_SUBSCRIPTION_METHODS {
             assert classify_rpc_method(wm) == .WsSubscription
         }
-        assert classify_rpc_method("getInflationReward") == .ExplicitlyRefused
+        assert classify_rpc_method("getInflationReward") == .Chain
         assert classify_rpc_method("getLargestAccounts") == .ExplicitlyRefused
         assert classify_rpc_method("totallyFakeMethod") == .Unknown
 
@@ -651,8 +651,8 @@ test "JSON-RPC 2.0 classification, single & batch up to 100, >100 refused, mixed
         let j_empty = parse_json_body(r_empty)
         assert j_empty.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
 
-        // 5. Unknown method + explicitly refused getInflationReward & getLargestAccounts -> -32601
-        let refused_list: [str; 3] = ["unknownRpcMethod", "getInflationReward", "getLargestAccounts"]
+        // 5. Unknown method + explicitly refused getLargestAccounts -> -32601
+        let refused_list: [str; 2] = ["unknownRpcMethod", "getLargestAccounts"]
         for rm in refused_list {
             let body_s = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"$rm\"}"
             let rr = s.handle_http_request(make_req("POST", "/state/rpc", "", [], std.bytes.of_str(body_s)), false, 100u64, 1000u64)
@@ -699,7 +699,7 @@ test "JSON-RPC 2.0 classification, single & batch up to 100, >100 refused, mixed
         assert j_101.get_field_view("error") is .Some(e) && e.get_field_view("code") is .Some(c) && c.as_i64() == .Some(-32600i64)
 
         // 9. Mixed valid + invalid batch isolation: one bad call never spoils the others!
-        let mixed = b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"},{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"getHealth\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getInflationReward\"},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getSlot\",\"params\":\"bad\"},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getGenesisHash\"}]".to_vec()
+        let mixed = b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"},{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"getHealth\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"getLargestAccounts\"},{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"getSlot\",\"params\":\"bad\"},{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"getGenesisHash\"}]".to_vec()
         let r_mix = s.handle_http_request(make_req("POST", "/", "", [], mixed), false, 100u64, 1000u64)
         let j_mix = parse_json_body(r_mix)
         let .Array(m_arr) = j_mix else { assert false; return }
@@ -761,6 +761,7 @@ test "end-to-end snapshot loading, incremental layer, BTAP ingestion, /state/see
         // 2. Open StateServer & load full snapshot via `load_snapshot_file`
         let cfg = ServerConfig.default_with_dir(db_dir)
         cfg.send_key = "seed-auth-key"
+        cfg.proof_signing_seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let s = StateServer.open(cfg)?
         let load_rep = s.load_snapshot_file(snap_path)?
         assert load_rep.slot == 1000u64
@@ -791,7 +792,8 @@ test "end-to-end snapshot loading, incremental layer, BTAP ingestion, /state/see
         assert pr_resp.status == 200u16
         assert pr_resp.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
         let pr_json = parse_json_body(pr_resp)
-        let signer_key = codec.key_from_base58(s.proof_signer.pubkey_base58())?
+        let .Some(test_signer) = s.proof_signer else { assert false; return }
+        let signer_key = codec.key_from_base58(test_signer.pubkey_base58())?
         let vres = proof.verify_tier2_account_proof_json(
             pr_json,
             .Some(k_alice),
@@ -965,6 +967,7 @@ test "live loopback TCP server: REST, RPC, proof 503->200, zstd, CORS, rate limi
 
         let cfg = ServerConfig.default_with_dir(db_dir)
         cfg.send_key = "live-send-key"
+        cfg.proof_signing_seed = "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
         cfg.rpc_rate_limit_rps = 1u64
         cfg.rpc_rate_limit_burst = 2u64
         let server = StateServer.open(cfg)?
@@ -1051,7 +1054,8 @@ test "live loopback TCP server: REST, RPC, proof 503->200, zstd, CORS, rate limi
         let r_p200 = live_tcp_req(tcp_srv, tcp_port, mut server, "GET", "/v1/proof/account/$user_b58", [], [])?
         assert r_p200.status == 200u16
         assert r_p200.header("x-blood-proof-tier") == .Some(proof.PROOF_TIER_ATTESTATION)
-        let live_signer_key = codec.key_from_base58(server.proof_signer.pubkey_base58())?
+        let .Some(live_signer) = server.proof_signer else { assert false; return }
+        let live_signer_key = codec.key_from_base58(live_signer.pubkey_base58())?
         let v_live = proof.verify_tier2_account_proof_json(
             parse_json_body(r_p200),
             .Some(k_user),

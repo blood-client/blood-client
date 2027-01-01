@@ -14,6 +14,7 @@ priv fn format_rest_account_lookup(
     key: codec.Key,
     acct_opt: Option<codec.StoredAccount>,
     exact: tap.ExactState,
+    changed_slot: Option<u64>,
 ) -> codec.JsonValue {
     let live_opt = filter_live_account(acct_opt)
     let tip = std.num.max(exact.tip_slot, exact.exact_slot)
@@ -59,7 +60,7 @@ priv fn format_rest_account_lookup(
 
     codec.JsonValue.Object([
         ("account", move acct_json),
-        ("changedSlot", codec.JsonValue.Null),
+        ("changedSlot", match changed_slot { .Some(cs) => codec.JsonValue.Uint(cs), .None => codec.JsonValue.Null }),
         ("exact", codec.JsonValue.Bool(is_exact)),
         ("known", codec.JsonValue.Bool(known)),
         ("partial", codec.JsonValue.Bool(partial)),
@@ -75,12 +76,12 @@ pub fn format_rest_account(
     store: accounts.AccountStore,
     exact: tap.ExactState,
 ) -> codec.JsonValue needs { std.sys.Fs } fails { RpcError } {
-    let acct_opt = try {
-        store.get(key)?
+    let (acct_opt, changed_slot) = try {
+        store.get_with_slot(key)?
     } catch {
         e => fail map_accounts_error(e),
     }
-    format_rest_account_lookup(key, acct_opt, exact)
+    format_rest_account_lookup(key, acct_opt, exact, changed_slot)
 }
 
 /// Formats `POST /state/accounts` JSON response matching `AccountsBatchResponse`.
@@ -108,12 +109,13 @@ pub fn format_rest_accounts(
         decoded_opts.push(key_opt)
     }
 
-    let (_, fetched) = if valid_keys.is_empty() {
+    let (_, fetched, fetched_slots) = if valid_keys.is_empty() {
         let empty_fetched: Vec<Option<codec.StoredAccount>> = []
-        (exact.exact_slot, move empty_fetched)
+        let empty_slots: Vec<Option<u64>> = []
+        (exact.exact_slot, move empty_fetched, move empty_slots)
     } else {
         try {
-            store.get_many(valid_keys.view_of())?
+            store.get_many_with_slots(valid_keys.view_of())?
         } catch {
             e => fail map_accounts_error(e),
         }
@@ -126,6 +128,7 @@ pub fn format_rest_accounts(
         match opt {
             .Some(k) => {
                 let row = filter_live_account(clone_opt_stored_account(fetched[valid_idx]))
+                let ch_slot = fetched_slots[valid_idx]
                 valid_idx += 1
                 if row is .Some(a) {
                     let dlen = a.data.len()
@@ -133,9 +136,9 @@ pub fn format_rest_accounts(
                         fail err_invalid_params("these accounts have more than 32 MB of data, ask for fewer at once")
                     }
                     total_bytes += dlen
-                    items.push(format_rest_account_lookup(k, .Some(move a), exact))
+                    items.push(format_rest_account_lookup(k, .Some(move a), exact, ch_slot))
                 } else {
-                    items.push(format_rest_account_lookup(k, .None, exact))
+                    items.push(format_rest_account_lookup(k, .None, exact, ch_slot))
                 }
             },
             .None => {
@@ -338,41 +341,121 @@ pub fn format_rest_holders(
         fail err_invalid_params("there is no such mint")
     }
 
-    let raw_holders = try {
-        idx.holders_by_mint(store, mint, index.MAX_LIST_ACCOUNTS + 1u64)?
+    let by_owner: Map<codec.Key, (u64, u32)> = Map.new()
+    // Include fees already harvested into the Token-2022 mint's `transferFeeConfig` (kind 1, offset 64).
+    let mint_fee: u64 = mint_withheld_fee(mint_acct.owner, mint_acct.data.view_of())
+    let takes_fees: bool = mint_takes_fees(mint_acct.owner, mint_acct.data.view_of())
+    let is_wrapped_sol: bool = mint == codec.WRAPPED_SOL_MINT
+    let withheld_total: u64 = mint_fee
+    let burned_total: u64 = 0u64
+    let counted_total: u64 = 0u64
+    let sum_overflow = false
+    let truncated = false
+    let account_count: u64 = 0u64
+    let used_index_owners = false
+
+    let entries = try {
+        idx.mint_entries(mint, index.MAX_LIST_ACCOUNTS, 0u64)?
     } catch {
         e => fail map_index_error(e),
     }
-
-    let truncated = raw_holders.len() > index.MAX_LIST_ACCOUNTS
-    let process_n = if truncated { index.MAX_LIST_ACCOUNTS } else { raw_holders.len() }
-    let account_count = process_n
-    let by_owner: Map<codec.Key, (u64, u32)> = Map.new()
-    // Include fees already harvested into the Token-2022 mint's `transferFeeConfig` (kind 1, offset 64).
-    let withheld_total: u64 = mint_withheld_fee(mint_acct.owner, mint_acct.data.view_of())
-    let burned_total: u64 = 0
-    let counted_total: u64 = 0
-    let sum_overflow = false
-
-    for i in 0..process_n {
-        let amt = raw_holders[i].1
-        let acct = raw_holders[i].2
-        let acct_fee = token_account_withheld_fee(acct.owner, acct.data.view_of())
-        let next_withheld = try { std.u64.checked_add(withheld_total, acct_fee)? } catch {
-            std.Overflow => { sum_overflow = true; std.u64.MAX },
+    if entries.has_all_owners {
+        let idx_counted: u64 = 0u64
+        let idx_overflow = false
+        let idx_all_have_owner = true
+        for it in entries.items {
+            if it.amount == 0u64 {
+                continue
+            }
+            if it.owner is .None {
+                idx_all_have_owner = false
+                break
+            }
+            let cnt: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+            let prod = try { std.u64.checked_mul(it.amount, cnt)? } catch {
+                std.Overflow => { idx_overflow = true; std.u64.MAX },
+            }
+            let next = try { std.u64.checked_add(idx_counted, prod)? } catch {
+                std.Overflow => { idx_overflow = true; std.u64.MAX },
+            }
+            idx_counted = next
         }
-        withheld_total = next_withheld
-        if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
-            if amt > 0u64 {
-                let next_counted = try { std.u64.checked_add(counted_total, amt)? } catch {
-                    std.Overflow => { sum_overflow = true; std.u64.MAX },
+        let idx_trunc: bool = if entries.is_cut {
+            true
+        } else {
+            match entries.empty {
+                .Some(empty) => entries.filled + empty > index.MAX_LIST_ACCOUNTS,
+                .None => true,
+            }
+        }
+        let idx_acct_count: u64 = if idx_trunc {
+            index.MAX_LIST_ACCOUNTS
+        } else {
+            match entries.empty {
+                .Some(empty) => entries.filled + empty,
+                .None => index.MAX_LIST_ACCOUNTS,
+            }
+        }
+        let idx_accounted = try { std.u64.checked_add(idx_counted, mint_fee)? } catch {
+            std.Overflow => { idx_overflow = true; std.u64.MAX },
+        }
+        let fees_ok = !takes_fees || (!idx_trunc && !idx_overflow && !is_wrapped_sol && idx_accounted == parsed_mint.supply)
+        let supply_ok = idx_trunc || is_wrapped_sol || (!idx_overflow && idx_accounted == parsed_mint.supply)
+        if idx_all_have_owner && fees_ok && supply_ok {
+            truncated = idx_trunc
+            account_count = idx_acct_count
+            counted_total = idx_counted
+            sum_overflow = idx_overflow
+            for it in entries.items {
+                if it.amount == 0u64 {
+                    continue
                 }
-                counted_total = next_counted
-                if meta.owner == codec.INCINERATOR_ID || meta.owner == codec.SYSTEM_PROGRAM_ID {
-                    burned_total = burned_total.saturating_add(amt)
+                let .Some(owner) = it.owner else { continue }
+                let cnt: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+                let add_amt = it.amount.saturating_mul(cnt)
+                let add_accts: u32 = if cnt > std.u32.MAX.to_u64() { std.u32.MAX } else { cnt.to_u32() }
+                if owner == codec.INCINERATOR_ID || owner == codec.SYSTEM_PROGRAM_ID {
+                    burned_total = burned_total.saturating_add(add_amt)
                 } else {
-                    let prev = by_owner.lookup(meta.owner) ?? (0u64, 0u32)
-                    by_owner.insert(meta.owner, (prev.0.saturating_add(amt), prev.1 + 1u32))
+                    let prev = by_owner.lookup(owner) ?? (0u64, 0u32)
+                    by_owner.insert(owner, (prev.0.saturating_add(add_amt), prev.1.saturating_add(add_accts)))
+                }
+            }
+            used_index_owners = true
+        }
+    }
+
+    if !used_index_owners {
+        let raw_holders = try {
+            idx.holders_by_mint(store, mint, index.MAX_LIST_ACCOUNTS + 1u64)?
+        } catch {
+            e => fail map_index_error(e),
+        }
+
+        truncated = raw_holders.len() > index.MAX_LIST_ACCOUNTS
+        let process_n = if truncated { index.MAX_LIST_ACCOUNTS } else { raw_holders.len() }
+        account_count = process_n
+
+        for i in 0..process_n {
+            let amt = raw_holders[i].1
+            let acct = raw_holders[i].2
+            let acct_fee = token_account_withheld_fee(acct.owner, acct.data.view_of())
+            let next_withheld = try { std.u64.checked_add(withheld_total, acct_fee)? } catch {
+                std.Overflow => { sum_overflow = true; std.u64.MAX },
+            }
+            withheld_total = next_withheld
+            if codec.parse_token_account_meta(acct.owner, acct.data.view_of()) is .Some(meta) {
+                if amt > 0u64 {
+                    let next_counted = try { std.u64.checked_add(counted_total, amt)? } catch {
+                        std.Overflow => { sum_overflow = true; std.u64.MAX },
+                    }
+                    counted_total = next_counted
+                    if meta.owner == codec.INCINERATOR_ID || meta.owner == codec.SYSTEM_PROGRAM_ID {
+                        burned_total = burned_total.saturating_add(amt)
+                    } else {
+                        let prev = by_owner.lookup(meta.owner) ?? (0u64, 0u32)
+                        by_owner.insert(meta.owner, (prev.0.saturating_add(amt), prev.1 + 1u32))
+                    }
                 }
             }
         }

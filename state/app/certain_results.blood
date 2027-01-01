@@ -111,6 +111,45 @@ priv fn eng_tell_certain_window(
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     mut dedup: EngJudgeWindowDedup,
 ) -> CertainTold needs { std.sys.Fs, std.sys.Clock } {
+    eng_tell_certain_window_with_overlays(
+        after,
+        up_to,
+        packed_blocks,
+        counts,
+        new_view,
+        prev_view,
+        .None,
+        .None,
+        mut alt_cache,
+        hist_lock,
+        waiting_lock,
+        notify_tx,
+        stats,
+        stop_flag,
+        votor_finalized_slot,
+        mut dedup,
+    )
+}
+
+/// Overlay-aware variant of `eng_tell_certain_window` supporting restored previous-layer proof state.
+priv fn eng_tell_certain_window_with_overlays(
+    after: u64,
+    up_to: u64,
+    packed_blocks: [JudgedPackedBlock],
+    counts: [bool],
+    new_view: accounts.AccountSnapshotView,
+    prev_view: accounts.AccountSnapshotView,
+    new_overlay: Option<PrevLayerStandOverlay>,
+    prev_overlay: Option<PrevLayerStandOverlay>,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    notify_tx: Option<evloop.WakingSink<EngineResultsNotify>>,
+    stats: Option<EngineListenerStats>,
+    stop_flag: Option<evloop.StopFlag>,
+    votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    mut dedup: EngJudgeWindowDedup,
+) -> CertainTold needs { std.sys.Fs, std.sys.Clock } {
     let told = CertainTold { blocks: 0u64, lost: 0u64 }
     let .Some(tx) = notify_tx else { return told }
     let from = std.num.max(after, up_to.saturating_sub(CERTAIN_OLDEST_BLOCKS))
@@ -163,10 +202,12 @@ priv fn eng_tell_certain_window(
                 .Ok => .None,
                 .Err { err_json } => .Some(err_json.clone()),
             }
-            let .Some((parsed, keys, lw, lr)) = eng_resolve_tx_keys_dual_view(
+            let .Some((parsed, keys, lw, lr)) = eng_resolve_tx_keys_dual_view_with_overlays(
                 stx.raw_tx.view_of(),
                 new_view,
                 prev_view,
+                new_overlay,
+                prev_overlay,
                 hist_lock,
                 mut alt_cache,
             ) else { continue }

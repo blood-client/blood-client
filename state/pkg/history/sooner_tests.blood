@@ -1,0 +1,698 @@
+/// Package 6.2 & 6.3 tests for `history`:
+/// 1. Batched staged block writes eliminate 6-10 per-block `fsync` calls on `tap-writer` (0 fsyncs
+///    on hot normal blocks, strict `data files -> vol.desc -> chain_delta/meta` barrier per batch).
+/// 2. Exhaustive `SimDisk` power-cut sweep across batched writes + flush proves zero damaged
+///    volumes, zero phantom blocks, zero holes, and full backward compatibility with `HistoryStore.open`.
+/// 3. Torn `chain_delta.log` tail and pre-flush crash recovery tests.
+namespace history
+
+priv fn sooner_hkey(tag: u8, id: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = (id & 0xffu64).to_u8()
+    b[2] = ((id >> 8u64) & 0xffu64).to_u8()
+    for i in 3u64..32u64 {
+        b[i] = ((tag.to_u64() * 37u64 + id * 19u64 + i * 11u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn sooner_sim_edges() -> u64 needs { std.sim.Disk } {
+    let out: std.sim.SimOut = try {
+        std.sim.Disk.run(std.sim.SimOp.CutState)?
+    } catch {
+        _ => return 0u64,
+    }
+    match out {
+        std.sim.SimOut.Cut { edges, .. } => edges,
+        _ => 0u64,
+    }
+}
+
+test "sooner_pkg6_fsync: batched staged writes eliminate per-block fsyncs and survive reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-fsync-batch-")?
+        defer tmp.close_quiet()
+
+        let a = sooner_hkey(0xA1u8, 1u64)
+        let b = sooner_hkey(0xB2u8, 2u64)
+        let sigs: Vec<(u64, codec.Signature, codec.Signature)> = []
+
+        let writer_block_fsyncs: u64 = 0u64
+        let normal_block_fsyncs: u64 = 0u64
+        let total_batch_fsyncs: u64 = 0u64
+        let batch_flushes: u64 = 0u64
+
+        {
+            let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+            h.set_staged_sync_batch_blocks(16u64)
+            h.set_active_flush_threshold(0u64, 0u64)
+
+            for slot in 100u64..132u64 {
+                let (block, touched, s1, s2) = make_simple_block(slot, slot - 1u64, 0x33u8, a, b)
+                sigs.push((slot, s1, s2))
+
+                let .Some(plan) = h.begin_staged_block(slot)? else {
+                    fail HistoryError.NotYet { what: "missing plan for slot ${slot}" }
+                }
+                let opens_vol = plan.opens_volume()
+                let staged = stage_block_payload(block, touched)?
+                let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+                writer_block_fsyncs += written.fsync_ops()
+                if !opens_vol {
+                    normal_block_fsyncs += written.fsync_ops()
+                }
+                let status = h.commit_written_block_deferred(move written)?
+                if status.should_sync_now {
+                    if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+                        let fin = flush_pending_history_sync_offlock(move ps)?
+                        total_batch_fsyncs += fin.fsync_ops()
+                        batch_flushes += 1u64
+                        let _ = h.finish_history_sync(fin)
+                    }
+                }
+            }
+
+            // Final flush (as on graceful shutdown).
+            if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+                let fin = flush_pending_history_sync_offlock(move ps)?
+                total_batch_fsyncs += fin.fsync_ops()
+                batch_flushes += 1u64
+                let _ = h.finish_history_sync(fin)
+            }
+
+            // Live readers see all 32 blocks immediately.
+            assert h.tip_slot() == 131u64
+            for i in 0u64..sigs.len() {
+                let (sl, s1, s2) = sigs[i]
+                assert h.get_block(sl)? is .Some(_)
+                assert h.get_tx_by_sig(s1, true)? is .Some(_)
+                assert h.get_tx_by_sig(s2, true)? is .Some(_)
+            }
+        }
+
+        let total_fsyncs = writer_block_fsyncs + total_batch_fsyncs
+        let _ = try std.sys.Stdio.write_out(
+            "[sooner_pkg6 fsync] 32 blocks: normal_block_writer_fsyncs=${normal_block_fsyncs} all_writer_fsyncs=${writer_block_fsyncs} batch_flushes=${batch_flushes} batch_fsyncs=${total_batch_fsyncs} total_fsyncs=${total_fsyncs} (baseline 32*8+10=266)\n",
+        )
+        // Hot writer thread performs ZERO fsyncs on every normal block!
+        assert normal_block_fsyncs == 0u64
+        // New volume creation uses <= 2 dir syncs (down from 10 fsyncs!).
+        assert writer_block_fsyncs <= 2u64
+        // Total fsyncs across 32 blocks (including new volume meta flush + 2 batches) <= 32 (<= 1.0/block vs 8.3/block!).
+        assert total_fsyncs <= 32u64
+
+        // Reopen with standard `HistoryStore.open` (Rule 1 compatible!): zero warnings, all 32 blocks intact!
+        let h2 = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+        assert h2.warnings().is_empty()
+        assert h2.tip_slot() == 131u64
+        for i in 0u64..sigs.len() {
+            let (sl, s1, s2) = sigs[i]
+            assert h2.get_block(sl)? is .Some(_)
+            assert h2.get_tx_by_sig(s1, true)? is .Some(_)
+            assert h2.get_tx_by_sig(s2, true)? is .Some(_)
+        }
+        let pg = h2.signatures_for_address_include_unverified(a, .None, .None, 200u64)?
+        assert pg.entries.len() == 64u64
+    }
+}
+
+test "sooner_pkg6_fsync: exhaustive SimDisk power-cut sweep preserves ordering invariant and zero phantom blocks" {
+    let a = sooner_hkey(0xC1u8, 1u64)
+    let b = sooner_hkey(0xD2u8, 2u64)
+
+    // 1. Measure cut edges of old per-block sync (8 blocks) vs new batched sync (8 blocks).
+    let old_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h = HistoryStore.open_with_volume_slots("/sim_old", 0u64, 100u64)?
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+        h.put_block(b100, t100)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        for sl in 101u64..109u64 {
+            let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x01u8, a, b)
+            let .Some(plan) = h.begin_staged_block(sl)? else { assert false; return }
+            let staged = stage_block_payload(blk, touched)?
+            let written = write_staged_block_files_offlock(plan, move staged)?
+            let pending = h.commit_written_block_and_prepare_sync(move written)?
+            let fin = flush_pending_history_sync_offlock(move pending)?
+            let _ = h.finish_history_sync(fin)
+        }
+        old_edges = sooner_sim_edges()
+    }
+
+    let batch_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h = HistoryStore.open_with_volume_slots("/sim_new", 0u64, 100u64)?
+        h.set_staged_sync_batch_blocks(8u64)
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+        h.put_block(b100, t100)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        for sl in 101u64..109u64 {
+            let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x01u8, a, b)
+            let .Some(plan) = h.begin_staged_block(sl)? else { assert false; return }
+            let staged = stage_block_payload(blk, touched)?
+            let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+            let _ = h.commit_written_block_deferred(move written)?
+        }
+        if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+            let fin = flush_pending_history_sync_offlock(move ps)?
+            let _ = h.finish_history_sync(fin)
+        }
+        batch_edges = sooner_sim_edges()
+    }
+    provide { std.sys.Host } {
+        let _ = try std.sys.Stdio.write_out(
+            "[sooner_pkg6 simdisk] 8 blocks cut edges: per_block_sync=${old_edges} batched_sync=${batch_edges}\n",
+        )
+    }
+    assert batch_edges > 0u64
+    assert batch_edges * 3u64 < old_edges * 2u64
+
+    // 2. Exhaustive power-cut sweep at EVERY SINGLE disk edge of a 4-block deferred batch + flush!
+    let sweep_edges: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let h = HistoryStore.open_with_volume_slots("/sim_sweep", 0u64, 100u64)?
+        h.set_staged_sync_batch_blocks(4u64)
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+        h.put_block(b100, t100)?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?
+        for sl in 101u64..105u64 {
+            let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x01u8, a, b)
+            let .Some(plan) = h.begin_staged_block(sl)? else { assert false; return }
+            let staged = stage_block_payload(blk, touched)?
+            let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+            let _ = h.commit_written_block_deferred(move written)?
+        }
+        if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+            let fin = flush_pending_history_sync_offlock(move ps)?
+            let _ = h.finish_history_sync(fin)
+        }
+        sweep_edges = sooner_sim_edges()
+    }
+    assert sweep_edges > 0u64
+
+    let edge: u64 = 1u64
+    while edge <= sweep_edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let h = HistoryStore.open_with_volume_slots("/sim_sweep", 0u64, 100u64)?
+            h.set_staged_sync_batch_blocks(4u64)
+            let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x01u8, a, b)
+            h.put_block(b100, t100)?
+
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64,
+                space: 0u64,
+                ordered_volatile: true,
+                subsector_tear: true,
+            })
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: true })?
+            let _ = try {
+                for sl in 101u64..105u64 {
+                    let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x01u8, a, b)
+                    let .Some(plan) = h.begin_staged_block(sl)? else { break }
+                    let staged = stage_block_payload(blk, touched)?
+                    let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+                    let _ = h.commit_written_block_deferred(move written)?
+                }
+                if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+                    let fin = flush_pending_history_sync_offlock(move ps)?
+                    let _ = h.finish_history_sync(fin)
+                }
+            } catch {
+                _ => {},
+            }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 777u64 + edge })?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+            let rec = HistoryStore.open_with_volume_slots("/sim_sweep", 0u64, 100u64)?
+            // Zero damaged volumes, zero warnings!
+            assert rec.warnings().is_empty()
+            // Committed slot 100 always survives!
+            assert rec.get_block(100u64)? is .Some(_)
+            // Every recovered slot 100..=tip MUST be contiguous and actually readable (zero phantom blocks!).
+            let tip = rec.tip_slot()
+            assert tip >= 100u64 && tip <= 104u64
+            for check_sl in 100u64..(tip + 1u64) {
+                assert rec.get_block(check_sl)? is .Some(_)
+            }
+            // No phantom blocks above tip!
+            for above_sl in (tip + 1u64)..106u64 {
+                assert rec.get_block(above_sl)? is .None
+            }
+        }
+        edge += 1u64
+    }
+
+    // 3. Explicit crash BEFORE batch flush + torn chain_delta tail: clean recovery with zero warnings!
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-preflush-crash-")?
+        defer tmp.close_quiet()
+
+        {
+            let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+            h.set_staged_sync_batch_blocks(16u64)
+            for sl in 100u64..103u64 {
+                let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x05u8, a, b)
+                h.put_block(blk, touched)?
+            }
+            // Write blocks 103..106 with nosync and simulate crash BEFORE batch flush!
+            for sl in 103u64..106u64 {
+                let (blk, touched, _, _) = make_simple_block(sl, sl - 1u64, 0x05u8, a, b)
+                let .Some(plan) = h.begin_staged_block(sl)? else { assert false; return }
+                let staged = stage_block_payload(blk, touched)?
+                let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+                let _ = h.commit_written_block_deferred(move written)?
+            }
+            // Also append torn garbage to chain_delta.log!
+            let dp = std.path.join(tmp.path(), "chain_delta.log")
+            let _ = safe.append_nosync(dp, b"BCHD_TORN_GARBAGE")?
+        }
+
+        let rec = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+        assert rec.warnings().is_empty()
+        assert rec.tip_slot() == 102u64
+        assert rec.get_block(100u64)? is .Some(_)
+        assert rec.get_block(101u64)? is .Some(_)
+        assert rec.get_block(102u64)? is .Some(_)
+        assert rec.get_block(103u64)? is .None
+        // Store remains writable after truncating uncommitted tails!
+        let (b103, t103, _, _) = make_simple_block(103u64, 102u64, 0x06u8, a, b)
+        rec.put_block(b103, t103)?
+        assert rec.tip_slot() == 103u64
+        assert rec.get_block(103u64)? is .Some(_)
+    }
+}
+
+test "sooner_pkg6_seal: off-lock full-volume merge compacts multi-run volume cleanly and aborts safely on late writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-offlock-seal-")?
+        defer tmp.close_quiet()
+
+        let a = sooner_hkey(0xE1u8, 1u64)
+        let b = sooner_hkey(0xE2u8, 2u64)
+        let sigs: Vec<(u64, codec.Signature, codec.Signature)> = []
+
+        let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        h.set_active_flush_threshold(3u64, 0u64)
+        h.set_staged_sync_batch_blocks(4u64)
+
+        // Populate vol_100 (slots 100..108 = 9 blocks) so it accumulates multiple flushed runs!
+        for sl in 100u64..109u64 {
+            let (blk, touched, s1, s2) = make_simple_block(sl, sl - 1u64, 0x44u8, a, b)
+            sigs.push((sl, s1, s2))
+            let .Some(plan) = h.begin_staged_block(sl)? else { assert false; return }
+            let staged = stage_block_payload(blk, touched)?
+            let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+            let st = h.commit_written_block_deferred(move written)?
+            if st.needs_flush {
+                h.ask_for_index_run(st.vol_from)
+            }
+            if st.should_sync_now {
+                if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+                    let fin = flush_pending_history_sync_offlock(move ps)?
+                    let _ = h.finish_history_sync(fin)
+                }
+            }
+            // Drain queued index runs so vol_100 accumulates multiple .bsgi/.bsli runs.
+            while h.next_index_run() is .Some(run) {
+                let files = sort_index_run(run)?
+                let .Some(now) = h.volume_numbers(run.vol_from()) else { assert false; return }
+                files.follow(now.log_lengths())?
+                files.put_in_place(now)?
+                let _ = h.take_index_run(move files)
+            }
+        }
+        // Add an effect to vol_100 as well.
+        h.put_effects(102u64, 1u32, TxEffect {
+            fee: 5_000u64,
+            err_json: .None,
+            pre_balances: [10_000u64, 20_000u64],
+            post_balances: [5_000u64, 20_000u64],
+            pre_token_balances_json: "[]",
+            post_token_balances_json: "[]",
+            log_messages: .Some(["seal-ok"]),
+            inner_instructions_json: .None,
+            compute_units: .Some(1_500u64),
+            return_data_json: .None,
+            verified: true,
+        })?
+
+        // Open vol_110 (slot 110, parent_slot=109 leaving a real backfill hole at 109) —
+        // vol_100 is now full (strictly older than active vol_110)!
+        let (b110, t110, s110_1, s110_2) = make_simple_block(110u64, 109u64, 0x45u8, a, b)
+        sigs.push((110u64, s110_1, s110_2))
+        let .Some(p110) = h.begin_staged_block(110u64)? else { assert false; return }
+        let st110 = h.commit_written_block_deferred(write_staged_block_files_nosync_offlock(p110, stage_block_payload(b110, t110)?)?)?
+        assert st110.opens_volume
+        h.ask_for_full_volumes()
+        if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+            let fin = flush_pending_history_sync_offlock(move ps)?
+            let _ = h.finish_history_sync(fin)
+        }
+        // Drain any remaining delta log on vol_100 into a final run.
+        while h.next_index_run() is .Some(run) {
+            let files = sort_index_run(run)?
+            let .Some(now) = h.volume_numbers(run.vol_from()) else { assert false; return }
+            files.follow(now.log_lengths())?
+            files.put_in_place(now)?
+            let _ = h.take_index_run(move files)
+        }
+        assert !h.volume_is_sealed(100u64)
+        assert h.volume_sig_run_count(100u64) >= 2u64
+
+        // 1. Test safe abort when a late block arrives in vol_100 WHILE off-lock seal is running!
+        let .Some(job_abort) = h.next_volume_to_seal() else { assert false; return }
+        assert job_abort.vol_from() == 100u64
+        let sealed_stale = build_sealed_volume_offlock(job_abort)?
+        // Late block 109 arrives into vol_100 before commit!
+        let (b109, t109, s109_1, s109_2) = make_simple_block(109u64, 108u64, 0x46u8, a, b)
+        sigs.push((109u64, s109_1, s109_2))
+        let .Some(p109) = h.begin_staged_block(109u64)? else { assert false; return }
+        let _ = h.commit_written_block_deferred(write_staged_block_files_nosync_offlock(p109, stage_block_payload(b109, t109)?)?)?
+        assert h.prepare_seal_commit(job_abort) is .None
+        remove_uncommitted_seal_files(move sealed_stale)
+        h.give_up_volume_seal(job_abort.vol_from())
+        assert !h.volume_is_sealed(100u64)
+
+        // Flush late block 109's delta log into a run so vol_100 is ready again.
+        h.ask_for_full_volumes()
+        while h.next_index_run() is .Some(run) {
+            let files = sort_index_run(run)?
+            let .Some(now) = h.volume_numbers(run.vol_from()) else { assert false; return }
+            files.follow(now.log_lengths())?
+            files.put_in_place(now)?
+            let _ = h.take_index_run(move files)
+        }
+        if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+            let fin = flush_pending_history_sync_offlock(move ps)?
+            let _ = h.finish_history_sync(fin)
+        }
+
+        // 2. Now seal vol_100 cleanly OFF-LOCK while writing slot 111 to active vol_110 concurrently!
+        let .Some(job) = h.next_volume_to_seal() else { assert false; return }
+        assert job.vol_from() == 100u64
+        let sealed_files = build_sealed_volume_offlock(job)?
+
+        // Active vol_110 receives block 111 while vol_100 was merging — MUST NOT invalidate vol_100's seal!
+        let (b111, t111, s111_1, s111_2) = make_simple_block(111u64, 110u64, 0x47u8, a, b)
+        sigs.push((111u64, s111_1, s111_2))
+        let .Some(p111) = h.begin_staged_block(111u64)? else { assert false; return }
+        let _ = h.commit_written_block_deferred(write_staged_block_files_nosync_offlock(p111, stage_block_payload(b111, t111)?)?)?
+        if h.prepare_batched_history_sync_offlock(false) is .Some(ps) {
+            let fin = flush_pending_history_sync_offlock(move ps)?
+            let _ = h.finish_history_sync(fin)
+        }
+
+        let .Some(seal_now) = h.prepare_seal_commit(job) else { assert false; return }
+        sealed_files.commit_desc_offlock(seal_now)?
+        let (old_files, _dropped) = h.take_sealed_volume(move sealed_files)
+        remove_sealed_old_files_offlock(tmp.path(), 100u64, old_files.view_of())
+
+        assert h.volume_is_sealed(100u64)
+        assert h.volume_sig_run_count(100u64) == 1u64
+        assert h.volume_list_run_count(100u64) == 1u64
+        assert h.volume_effect_run_count(100u64) == 1u64
+        assert h.volume_ram_sig_entries(100u64) == 0u64
+        assert h.volume_ram_addr_entries(100u64) == 0u64
+        // Old run files removed!
+        let v100 = volume_dir_path(tmp.path(), 100u64)
+        assert !try { std.sys.Fs.exists(std.path.join(v100, "sigs_r0.bsgi"))? } catch { _ => true }
+        assert try { std.sys.Fs.exists(std.path.join(v100, "sigs.bsgi"))? } catch { _ => false }
+
+        // Reopen and verify ALL blocks (including late 109), ALL signatures, address list, and effect!
+        let h2 = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_is_sealed(100u64)
+        assert h2.volume_sig_run_count(100u64) == 1u64
+        assert h2.volume_list_run_count(100u64) == 1u64
+        for i in 0u64..sigs.len() {
+            let (sl, s1, s2) = sigs[i]
+            assert h2.get_tx_by_sig(s1, true)? is .Some(_)
+            assert h2.get_tx_by_sig(s2, true)? is .Some(_)
+            assert h2.get_block(sl)? is .Some(_)
+        }
+        assert h2.get_effects(102u64, 1u32)? is .Some(eff) && eff.fee == 5_000u64
+    }
+}
+
+test "sooner_pkg6_reads: first_tx_signature_at reads zero bodies.bin blocks and skips empty blocks in RAM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-first-sig-")?
+        defer tmp.close_quiet()
+
+        let a = sooner_hkey(0xF1u8, 1u64)
+        let b = sooner_hkey(0xF2u8, 2u64)
+        let want_sig = codec.Signature.zero()
+        {
+            let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+            let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x11u8, a, b)
+            h.put_block(b100, t100)?
+            // Empty (vote-only) block at slot 101.
+            h.put_block(StoredBlockRecord {
+                slot: 101u64,
+                parent_slot: 100u64,
+                blockhash: sooner_hkey(0xF3u8, 101u64),
+                parent_blockhash: b100.blockhash,
+                block_time: .Some(1_700_000_101i64),
+                block_height: 0u64,
+                total_tx_count: 5u32,
+                generation: 1u32,
+                txs: [],
+            }, [])?
+            let (b102, t102, s102_first, _) = make_simple_block(102u64, 101u64, 0x12u8, a, b)
+            want_sig = s102_first
+            h.put_block(b102, t102)?
+            h.flush()?
+        }
+
+        // Reopen with cold cache!
+        let h2 = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 100u64)?
+        assert h2.cache_misses() == 0u64
+        // Slot 101 is vote-only -> returns .None in pure RAM!
+        assert h2.first_tx_signature_at(101u64)? is .None
+        assert h2.cache_misses() == 0u64
+        // Slot 102 reads ONLY heads.bin + 64B of names.bin -> ZERO bodies.bin Zstd unpack (cache_misses stays 0)!
+        assert h2.first_tx_signature_at(102u64)? == .Some(want_sig)
+        assert h2.cache_misses() == 0u64
+    }
+}
+
+test "sooner_pkg6_evict: off-lock volume eviction commits meta and deletes volume dir cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-offlock-evict-")?
+        defer tmp.close_quiet()
+
+        let a = sooner_hkey(0xA7u8, 1u64)
+        let b = sooner_hkey(0xA8u8, 2u64)
+        let h = HistoryStore.open_with_volume_slots(tmp.path(), 1u64, 10u64)?
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x21u8, a, b)
+        let (b110, t110, _, _) = make_simple_block(110u64, 100u64, 0x22u8, a, b)
+        h.put_block(b100, t100)?
+        h.put_block(b110, t110)?
+        assert h.volume_count() == 2u64
+        assert h.first_available_slot() == 100u64
+
+        let .Some(cand) = h.pick_evict_candidate() else { assert false; return }
+        let ready = match check_evict_hardlinks_offlock(move cand) {
+            .Proceed { cand: c } => move c,
+            .Pinned { .. } => { assert false; return },
+        }
+        let .Some(commit) = h.commit_evict_ram_and_prepare_offlock(move ready) else { assert false; return }
+        let OfflockEvictCommit { dir, vol_desc_opt, meta_sync, cleanup_files, remove_tree_dir, dropped } = move commit
+        let fin = flush_evict_meta_offlock(vol_desc_opt, move meta_sync)?
+        let _ = h.finish_history_sync(fin)
+        let _ = move dropped
+        cleanup_evicted_files_offlock(dir, cleanup_files.view_of(), remove_tree_dir)
+
+        assert h.volume_count() == 1u64
+        assert h.first_available_slot() == 110u64
+        assert !try { std.sys.Fs.exists(volume_dir_path(tmp.path(), 100u64))? } catch { _ => true }
+
+        let h2 = HistoryStore.open_with_volume_slots(tmp.path(), 1u64, 10u64)?
+        assert h2.warnings().is_empty()
+        assert h2.volume_count() == 1u64
+        assert h2.first_available_slot() == 110u64
+        assert h2.get_block(100u64)? is .None
+        assert h2.get_block(110u64)? is .Some(_)
+    }
+}
+
+priv fn sooner_deferred_put(
+    mut h: HistoryStore,
+    slot: u64,
+    parent_slot: u64,
+    salt: u8,
+    a: codec.Key,
+    b: codec.Key,
+) -> (DeferredCommitStatus, codec.Signature, codec.Signature) needs { std.sys.Fs } fails { HistoryError } {
+    let (block, touched, s1, s2) = make_simple_block(slot, parent_slot, salt, a, b)
+    let .Some(plan) = h.begin_staged_block(slot)? else {
+        fail HistoryError.NotYet { what: "sooner_deferred_put: no plan for slot ${slot}" }
+    }
+    let staged = stage_block_payload(block, touched)?
+    let written = write_staged_block_files_nosync_offlock(plan, move staged)?
+    let st = h.commit_written_block_deferred(move written)?
+    (st, s1, s2)
+}
+
+test "sooner_pkg6_breaker_p6_1: concurrent rollover and fork replacement during off-lock Meta sync preserve dirty flags and survive reopen" {
+    provide { std.sys.Host } {
+        // 1A: Concurrent new-volume rollover during off-lock `.Meta` sync MUST NOT lose the new volume on reopen!
+        let tmp1 = std.r#test.TempDir.with_prefix("sooner-p6-1a-")?
+        defer tmp1.close_quiet()
+        let a = sooner_hkey(0xB1u8, 1u64)
+        let b = sooner_hkey(0xB2u8, 2u64)
+        let sig_new_vol = codec.Signature.zero()
+
+        {
+            let h = HistoryStore.open_with_volume_slots(tmp1.path(), 0u64, 100u64)?
+            h.set_staged_sync_batch_blocks(16u64)
+            h.set_active_flush_threshold(0u64, 0u64)
+
+            for sl in 100u64..103u64 {
+                let (_, _, _) = sooner_deferred_put(mut h, sl, sl - 1u64, 0x21u8, a, b)?
+            }
+            let .Some(ps0) = h.prepare_batched_history_sync_offlock(true) else { assert false; return }
+            let fin0 = flush_pending_history_sync_offlock(move ps0)?
+            let _ = h.finish_history_sync(fin0)
+
+            let (_, _, _) = sooner_deferred_put(mut h, 103u64, 102u64, 0x22u8, a, b)?
+            let .Some(ps_meta) = h.prepare_batched_history_sync_offlock(true) else { assert false; return }
+
+            // Concurrently open `vol_200` while `ps_meta` flushes off-lock!
+            let (st205, s1, _) = sooner_deferred_put(mut h, 205u64, 103u64, 0x23u8, a, b)?
+            assert st205.opens_volume
+            sig_new_vol = s1
+
+            let fin_meta = flush_pending_history_sync_offlock(move ps_meta)?
+            let _ = h.finish_history_sync(fin_meta)
+
+            while h.has_pending_staged_sync() {
+                let .Some(ps_next) = h.prepare_batched_history_sync_offlock(false) else { break }
+                let fin_next = flush_pending_history_sync_offlock(move ps_next)?
+                let _ = h.finish_history_sync(fin_next)
+            }
+            assert h.get_block(205u64)? is .Some(_)
+        }
+        let h2 = HistoryStore.open_with_volume_slots(tmp1.path(), 0u64, 100u64)?
+        assert h2.warnings().is_empty()
+        assert h2.tip_slot() == 205u64
+        assert h2.get_block(205u64)? is .Some(_)
+        assert h2.get_tx_by_sig(sig_new_vol, true)? is .Some(_)
+
+        // 1B: Concurrent fork replacement during off-lock `.Meta` sync MUST preserve `has_unpersisted_slot_gens`!
+        let tmp2 = std.r#test.TempDir.with_prefix("sooner-p6-1b-")?
+        defer tmp2.close_quiet()
+        let h3 = HistoryStore.open_with_volume_slots(tmp2.path(), 0u64, 100u64)?
+        h3.set_staged_sync_batch_blocks(16u64)
+        h3.set_active_flush_threshold(0u64, 0u64)
+        let (_, _, _) = sooner_deferred_put(mut h3, 100u64, 99u64, 0x41u8, a, b)?
+        let (_, _, _) = sooner_deferred_put(mut h3, 101u64, 100u64, 0x42u8, a, b)?
+        let (_, _, _) = sooner_deferred_put(mut h3, 200u64, 101u64, 0x43u8, a, b)?
+        let .Some(ps_a) = h3.prepare_batched_history_sync_offlock(true) else { assert false; return }
+        let fin_a = flush_pending_history_sync_offlock(move ps_a)?
+        let _ = h3.finish_history_sync(fin_a)
+        assert !h3.has_unpersisted_slot_gens()
+
+        let .Some(ps_b) = h3.prepare_batched_history_sync_offlock(true) else { assert false; return }
+        let (_, _, _) = sooner_deferred_put(mut h3, 101u64, 100u64, 0x99u8, a, b)?
+        assert h3.has_unpersisted_slot_gens()
+        let fin_b = flush_pending_history_sync_offlock(move ps_b)?
+        let _ = h3.finish_history_sync(fin_b)
+        assert h3.has_unpersisted_slot_gens()
+
+        // Following sync persists the fork `slot_gens` and clears `has_unpersisted_slot_gens`.
+        let .Some(ps_c) = h3.prepare_batched_history_sync_offlock(false) else { assert false; return }
+        let fin_c = flush_pending_history_sync_offlock(move ps_c)?
+        let _ = h3.finish_history_sync(fin_c)
+        assert !h3.has_unpersisted_slot_gens()
+    }
+}
+
+test "sooner_pkg6_breaker_p6_2: off-lock addr and sig readers fall back to sealed bsli/bsgi when old runs unlink concurrently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-p6-2-")?
+        defer tmp.close_quiet()
+        let a = sooner_hkey(0xC1u8, 1u64)
+        let b = sooner_hkey(0xC2u8, 2u64)
+        let h = HistoryStore.open_with_volume_slots(tmp.path(), 0u64, 10u64)?
+        h.set_active_flush_threshold(2u64, 0u64)
+
+        let target_sig = codec.Signature.zero()
+        for sl in 100u64..104u64 {
+            let (_, s1, _) = sooner_deferred_put(mut h, sl, sl - 1u64, 0x61u8, a, b)?
+            if sl == 100u64 { target_sig = s1 }
+        }
+        let _ = h.flush_active_volume_indexes(100u64)?
+        let (_, _, _) = sooner_deferred_put(mut h, 110u64, 103u64, 0x62u8, a, b)?
+        let .Some(ps_m) = h.prepare_batched_history_sync_offlock(true) else { assert false; return }
+        let fin_m = flush_pending_history_sync_offlock(move ps_m)?
+        let _ = h.finish_history_sync(fin_m)
+
+        // Reader snapshots pre-seal plans under `hist_lock`.
+        let addr_plan = h.prepare_addr_scan_offlock(a, .None, .None, 50u64, true)?
+        let sig_step = h.lookup_sig_ram_or_plan(target_sig, true)
+
+        // Concurrently seal `vol_100` off-lock and unlink old `sigs_r*.bsgi` / `lists_r*.bsli`!
+        let gen_before = h.layout_gen()
+        let .Some(seal_job) = h.next_volume_to_seal() else { assert false; return }
+        let sealed = build_sealed_volume_offlock(seal_job)?
+        let .Some(now) = h.prepare_seal_commit(seal_job) else { assert false; return }
+        sealed.commit_desc_offlock(now)?
+        let (old_files, dropped) = h.take_sealed_volume(move sealed)
+        let _ = move dropped
+        assert h.layout_gen() > gen_before
+        remove_sealed_old_files_offlock(tmp.path(), 100u64, old_files.view_of())
+
+        // Pre-seal plans MUST still succeed cleanly via verified sealed `lists.bsli` / `sigs.bsgi` fallback!
+        let (batches, _) = scan_addr_postings_offlock(addr_plan)?
+        assert !batches.is_empty()
+        match move sig_step {
+            .NeedsDisk { bsgi_reads, pfx, .. } => {
+                assert !bsgi_reads.is_empty()
+                let cands = read_bsgi_candidates_offlock(bsgi_reads.view_of(), pfx)?
+                assert !cands.is_empty()
+            },
+            .Hit { .. } => {},
+            .Miss => { assert false },
+        }
+    }
+}
+
+test "sooner_pkg6_breaker_p6_3: failed off-lock eviction meta flush leaves volume tracked in RAM and retryable without orphaning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sooner-p6-3-")?
+        defer tmp.close_quiet()
+        let a = sooner_hkey(0xD1u8, 1u64)
+        let b = sooner_hkey(0xD2u8, 2u64)
+        let h = HistoryStore.open_with_volume_slots(tmp.path(), 10u64, 10u64)?
+        let (b100, t100, _, _) = make_simple_block(100u64, 99u64, 0x71u8, a, b)
+        let (b110, t110, _, _) = make_simple_block(110u64, 100u64, 0x72u8, a, b)
+        h.put_block(b100, t100)?
+        h.put_block(b110, t110)?
+
+        let vol100_dir = volume_dir_path(tmp.path(), 100u64)
+        assert std.sys.Fs.exists(vol100_dir)?
+        assert h.volume_count() == 2u64
+
+        // Prepare eviction, then drop without committing meta (simulating ENOSPC write failure).
+        let .Some(cand1) = h.pick_evict_candidate() else { assert false; return }
+        let .Some(commit1) = h.commit_evict_ram_and_prepare_offlock(move cand1) else { assert false; return }
+        let _ = move commit1
+
+        // `vol_100` MUST remain tracked in RAM and pickable for retry!
+        assert std.sys.Fs.exists(vol100_dir)?
+        assert h.volume_count() == 2u64
+        let .Some(cand2) = h.pick_evict_candidate() else { assert false; return }
+
+        // Retry succeeds cleanly and removes `vol_100`!
+        let .Some(commit2) = h.commit_evict_ram_and_prepare_offlock(move cand2) else { assert false; return }
+        let OfflockEvictCommit { dir, vol_desc_opt, meta_sync, cleanup_files, remove_tree_dir, dropped: _ } = move commit2
+        let fin = flush_evict_meta_offlock(vol_desc_opt, move meta_sync)?
+        let (_, dropped) = h.finish_evict_history_sync(fin)
+        let _ = move dropped
+        cleanup_evicted_files_offlock(dir, cleanup_files.view_of(), remove_tree_dir)
+        assert h.volume_count() == 1u64
+        assert !(std.sys.Fs.exists(vol100_dir)?)
+    }
+}

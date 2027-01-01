@@ -2,9 +2,10 @@ namespace state_app
 
 // Who holds a coin: its token accounts, put together by owner.
 //
-// The index by mint has the amount of every token account, and the accounts themselves say whose they are. That nobody is missing shows in
-// the sum: what all accounts have together is the supply of the mint. The fees that a mint of Token-2022 can take stay in the accounts that
-// got the coins, and nobody holds them.
+// The index by mint carries both the amount and the owner of every token account once its shard is folded (companion `.bsio` shards); old
+// un-folded shards or Token-2022 mints with unharvested fees fall back to reading token accounts. That nobody is missing shows in the sum:
+// what all accounts have together is the supply of the mint. The fees that a mint of Token-2022 can take stay in the accounts that got the
+// coins, and nobody holds them.
 //
 // What lies in a pool, in a lock or at a dead address is held by nobody, so it does not count among the holders. Some of these show by the
 // program that their account belongs to, others are known by their address, and the vaults of the rest are named in the accounts of their
@@ -20,6 +21,9 @@ const MOST_ASKED: u64 = 20_000u64
 const HELD_READERS: u64 = 64u64
 const HELD_FOR_ONE_READER: u64 = 512u64
 const HELD_AT_ONCE: u64 = 2_048u64
+/// CPU worker cap for parallel Ed25519 `is_on_curve` classification over distinct owners.
+const CURVE_WORKERS: u64 = 8u64
+const CURVE_FOR_ONE_WORKER: u64 = 2_048u64
 /// The year 10000. A lock that ends later has no end.
 const NEVER: u64 = 253_402_300_800u64
 /// How much the first so many holders have together is part of a count.
@@ -502,6 +506,66 @@ pub fn mint_facts(account: Option<codec.StoredAccount>) -> Option<MintFacts> {
     .Some(MintFacts { decimals: mint.decimals, supply: mint.supply, fees })
 }
 
+priv fn curve_worker_entry(move keys: Vec<codec.Key>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(keys.len())
+    for k in keys {
+        out.push(if hash.is_on_curve(k.bytes) { WALLET } else { PROGRAM })
+    }
+    out
+}
+
+/// Sets `owners[i].what` to `WALLET` (on-curve) or `PROGRAM` (off-curve), parallelizing across
+/// CPU workers for large coins so `is_on_curve` never bottlenecks the zero-account-read path.
+priv fn classify_owners_on_curve(mut owners: Vec<Holder>) needs { std.sys.Threads } {
+    let n = owners.len()
+    if n < CURVE_FOR_ONE_WORKER {
+        for i in 0u64..n {
+            if !hash.is_on_curve(owners[i].owner.bytes) {
+                owners[i].what = PROGRAM
+            }
+        }
+        return
+    }
+    let workers = std.num.min(CURVE_WORKERS, 1u64 + n / CURVE_FOR_ONE_WORKER)
+    let threads: Vec<std.sys.Thread<Vec<u8>>> = Vec.new_linear<std.sys.Thread<Vec<u8>>>()
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(workers)
+    let fallbacks: Vec<(u64, Vec<u8>)> = []
+    let at: u64 = 0u64
+    for w in 0u64..workers {
+        let end = if w + 1u64 == workers { n } else { n * (w + 1u64) / workers }
+        let chunk: Vec<codec.Key> = Vec.with_capacity(end - at)
+        for i in at..end {
+            chunk.push(owners[i].owner)
+        }
+        let start_i = at
+        at = end
+        match std.sys.Thread.spawn(move chunk, std.sys.Thread.Options { name: .Some("curve-${w}"), stack_bytes: .None }, curve_worker_entry) {
+            .Ok(t) => {
+                ranges.push((start_i, end))
+                threads.push_linear(move t)
+            },
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                fallbacks.push((start_i, curve_worker_entry(move ret)))
+            },
+        }
+    }
+    let ri: u64 = 0u64
+    threads.drain_with { move t =>
+        let res = t.join()
+        let start_i = ranges[ri].0
+        for j in 0u64..res.len() {
+            owners[start_i + j].what = res[j]
+        }
+        ri += 1u64
+    }
+    for fb in fallbacks {
+        let start_i = fb.0
+        for j in 0u64..fb.1.len() {
+            owners[start_i + j].what = fb.1[j]
+        }
+    }
+}
+
 /// Counts who holds the coins of a mint. The text says why nobody can.
 pub fn count_holders(
     views: std.sync.Shared<StoreViews>,
@@ -516,42 +580,113 @@ pub fn count_holders(
         .Ok(found) => move found,
         .Err(_) => return .Err("the entries of the coin cannot be read"),
     }
-    let filled: Vec<index.StreamMintItem> = Vec.with_capacity(entries.filled)
-    for i in 0u64..entries.filled {
-        filled.push(entries.items[i])
-    }
-    let read = read_all_held(views, mint, move filled)
-    if read.failed is .Some(why) { return .Err(why.clone()) }
-
+    let in_mint = facts.fees ?? 0u64
+    let is_wrapped_sol = mint == codec.WRAPPED_SOL_MINT
     let owners: Vec<Holder> = []
-    let places: Map<codec.Key, u64> = Map.with_capacity(read.rows.len())
     let amount: u64 = 0u64
     let fees: u64 = 0u64
     let owns_itself = false
-    for row in read.rows {
-        amount = amount.saturating_add(row.amount)
-        fees = fees.saturating_add(row.fees)
-        owns_itself = owns_itself || row.owns_itself
-        let place = places.ensure(row.owner, owners.len())
-        if place == owners.len() {
-            owners.push(Holder { owner: row.owner, amount: 0u64, accounts: 0u32, what: if row.has_key { WALLET } else { PROGRAM } })
-        }
-        let had = owners[place]
-        owners[place] = Holder { owner: had.owner, amount: had.amount.saturating_add(row.amount), accounts: had.accounts + 1u32, what: had.what }
-    }
-    let in_mint = facts.fees ?? 0u64
-    let is_wrapped_sol = mint == codec.WRAPPED_SOL_MINT
-    // A fee can also lie in an account that has nothing else.
-    if facts.fees.is_some() && !entries.is_cut && !is_wrapped_sol && amount.saturating_add(fees).saturating_add(in_mint) < facts.supply {
-        if entries.empty is .Some(empty) && entries.filled + empty <= MOST_CHECKED {
-            let rest: Vec<index.StreamMintItem> = Vec.with_capacity(empty)
-            for i in entries.filled..entries.items.len() {
-                rest.push(entries.items[i])
+    let used_index_owners = false
+
+    // Fast path: when every mint index entry carries its verified 32-byte token account owner
+    // (companion `.bsio` shard + `delta_mint_owners`), aggregate straight from the index without
+    // reading any token accounts from disk. Fall back to reading token accounts whenever an
+    // un-folded legacy shard lacks owners, or when a Token-2022 fee mint has unharvested fees
+    // (`sum + mint_fees < supply`), or when a non-cut mint sum disagrees with supply.
+    if entries.has_all_owners {
+        let idx_amount: u64 = 0u64
+        let idx_overflow = false
+        let idx_all_have_owner = true
+        for it in entries.items {
+            if it.amount == 0u64 {
+                continue
             }
-            let more = read_all_held(views, mint, move rest)
-            if more.failed is .None {
-                for row in more.rows {
-                    fees = fees.saturating_add(row.fees)
+            if it.owner is .None {
+                idx_all_have_owner = false
+                break
+            }
+            let cnt: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+            let prod = try { std.u64.checked_mul(it.amount, cnt)? } catch {
+                std.Overflow => { idx_overflow = true; std.u64.MAX },
+            }
+            let next = try { std.u64.checked_add(idx_amount, prod)? } catch {
+                std.Overflow => { idx_overflow = true; std.u64.MAX },
+            }
+            idx_amount = next
+        }
+        let idx_plus_mint = try { std.u64.checked_add(idx_amount, in_mint)? } catch {
+            std.Overflow => { idx_overflow = true; std.u64.MAX },
+        }
+        let fees_accounted = facts.fees.is_none()
+            || (!idx_overflow && !entries.is_cut && !is_wrapped_sol && idx_plus_mint == facts.supply)
+        let supply_ok = is_wrapped_sol || entries.is_cut || (!idx_overflow && idx_plus_mint == facts.supply)
+        if idx_all_have_owner && fees_accounted && supply_ok {
+            let places: Map<codec.Key, u64> = Map.with_capacity(entries.items.len())
+            for it in entries.items {
+                if it.amount == 0u64 {
+                    continue
+                }
+                let .Some(owner) = it.owner else { continue }
+                let cnt: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+                let add_amt = it.amount.saturating_mul(cnt)
+                amount = amount.saturating_add(add_amt)
+                if !owns_itself && index.key_prefix8(owner) == it.prefix8 {
+                    owns_itself = true
+                }
+                let place = places.ensure(owner, owners.len())
+                if place == owners.len() {
+                    owners.push(Holder { owner, amount: 0u64, accounts: 0u32, what: WALLET })
+                }
+                let had = owners[place]
+                let add_accts: u32 = if cnt > std.u32.MAX.to_u64() { std.u32.MAX } else { cnt.to_u32() }
+                owners[place] = Holder {
+                    owner: had.owner,
+                    amount: had.amount.saturating_add(add_amt),
+                    accounts: had.accounts.saturating_add(add_accts),
+                    what: had.what,
+                }
+            }
+            classify_owners_on_curve(mut owners)
+            used_index_owners = true
+        }
+    }
+
+    if !used_index_owners {
+        let filled: Vec<index.StreamMintItem> = Vec.with_capacity(entries.items.len())
+        for it in entries.items {
+            if it.amount > 0u64 {
+                filled.push(it)
+            }
+        }
+        let read = read_all_held(views, mint, move filled)
+        if read.failed is .Some(why) { return .Err(why.clone()) }
+
+        let places: Map<codec.Key, u64> = Map.with_capacity(read.rows.len())
+        for row in read.rows {
+            amount = amount.saturating_add(row.amount)
+            fees = fees.saturating_add(row.fees)
+            owns_itself = owns_itself || row.owns_itself
+            let place = places.ensure(row.owner, owners.len())
+            if place == owners.len() {
+                owners.push(Holder { owner: row.owner, amount: 0u64, accounts: 0u32, what: if row.has_key { WALLET } else { PROGRAM } })
+            }
+            let had = owners[place]
+            owners[place] = Holder { owner: had.owner, amount: had.amount.saturating_add(row.amount), accounts: had.accounts + 1u32, what: had.what }
+        }
+        // A fee can also lie in an account that has nothing else.
+        if facts.fees.is_some() && !entries.is_cut && !is_wrapped_sol && amount.saturating_add(fees).saturating_add(in_mint) < facts.supply {
+            if entries.empty is .Some(empty) && entries.filled + empty <= MOST_CHECKED {
+                let rest: Vec<index.StreamMintItem> = Vec.with_capacity(empty)
+                for it in entries.items {
+                    if it.amount == 0u64 {
+                        rest.push(it)
+                    }
+                }
+                let more = read_all_held(views, mint, move rest)
+                if more.failed is .None {
+                    for row in more.rows {
+                        fees = fees.saturating_add(row.fees)
+                    }
                 }
             }
         }

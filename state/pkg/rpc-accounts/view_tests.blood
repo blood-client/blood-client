@@ -932,3 +932,96 @@ test "view: single-slot SysvarClock guard in read_accounts_with_units prevents s
         assert ok_bal.result.get_field_view("value").get()?.get_field_view("amount").get()?.as_str().get()? == "10000000"
     }
 }
+
+test "view: getTokenLargestAccounts tie-band, getProgramAccounts mint+owner prefilter, and format_rest_holders .bsio parity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rpc-acct-mint-owner-")?
+        defer tmp.close_quiet()
+
+        let slot: u64 = 900_000u64
+        let mint = t_key(0x55u8, 1u8)
+        let target_owner = t_key(0x66u8, 2u8)
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = []
+        let supply: u64 = 0u64
+        let all_keys: Vec<codec.Key> = [mint]
+
+        // 5 strictly largest accounts (amounts 10005..10001)
+        for i in 0u64..5u64 {
+            let k = t_key(0x10u8, (i + 1u64).to_u8())
+            let o = if i == 0u64 { target_owner } else { t_key(0x70u8, i.to_u8()) }
+            let amt = 10_005u64 - i
+            supply += amt
+            all_keys.push(k)
+            rows.push((k, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, make_token_acct_bytes(mint, o, amt, .None, 1u8, .None, .None))))
+        }
+        // 150 tied accounts all holding amount = 5000 (1 of them owned by target_owner)
+        let tied_keys: Vec<codec.Key> = []
+        for i in 0u64..150u64 {
+            let b: [u8; 32] = [0u8; 32]
+            b[0] = 0x20u8
+            b[6] = ((i + 1u64) >> 8u64).to_u8()
+            b[7] = ((i + 1u64) & 0xffu64).to_u8()
+            b[31] = 0x01u8
+            let k = codec.Key { bytes: b }
+            tied_keys.push(k)
+            let o = if i == 77u64 { target_owner } else { t_key(0x80u8, (i % 200u64).to_u8()) }
+            supply += 5_000u64
+            all_keys.push(k)
+            rows.push((k, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 2_039_280u64, make_token_acct_bytes(mint, o, 5_000u64, .None, 1u8, .None, .None))))
+        }
+        rows.push((mint, t_acct(codec.SPL_TOKEN_PROGRAM_ID, 1_461_600u64, make_mint_bytes(6u8, supply, .None, .None))))
+
+        let (store, _mem_idx, exact) = seed_full_world(tmp.path(), slot, rows)?
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(idx_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        idx.rebuild_from_accounts(store)?
+        let bank_state = bank.BankManifest.empty()
+        let acct_view = store.view()
+        let idx_view = idx.snapshot_view()
+        let mint_sh = index.index_shard_of_key(mint)
+        assert idx.has_mint_owners_for_shard(mint_sh)
+
+        // 1. `getTokenLargestAccounts` returns exact top 20 (5 largest + 15 highest tied pubkeys in DESC order)
+        let p_largest: codec.JsonValue = .Array([.Str(codec.key_to_base58(mint))])
+        assert_accounts_view_matches_ex("getTokenLargestAccounts", clone_json(p_largest), store, idx, acct_view, idx_view, exact, bank_state)
+        let lg = dispatch_accounts_method_view("getTokenLargestAccounts", p_largest, acct_view, idx_view, exact, bank_state)?
+        let arr = lg.result.get_field_view("value").get()?
+        if arr is .Array(items) { assert items.len() == 20u64 } else { assert false }
+        for i in 0u64..5u64 {
+            assert arr.at_view(i).get()?.get_field_view("amount").get()?.as_str().get()? == codec.format_u64(10_005u64 - i)
+        }
+        for j in 0u64..15u64 {
+            let expected_k = tied_keys[149u64 - j]
+            assert arr.at_view(5u64 + j).get()?.get_field_view("address").get()?.as_str().get()? == codec.key_to_base58(expected_k)
+            assert arr.at_view(5u64 + j).get()?.get_field_view("amount").get()?.as_str().get()? == "5000"
+        }
+
+        // 2. `getProgramAccounts` + `getProgramAccountsV2` with `memcmp(0, mint) + memcmp(32, target_owner)` -> exact 2 matches
+        let gpa_cfg: codec.JsonValue = .Object([
+            ("encoding", .Str("base64")),
+            ("filters", .Array([
+                .Object([("memcmp", .Object([("offset", .Uint(0u64)), ("bytes", .Str(codec.key_to_base58(mint)))]))]),
+                .Object([("memcmp", .Object([("offset", .Uint(32u64)), ("bytes", .Str(codec.key_to_base58(target_owner)))]))]),
+            ])),
+        ])
+        let p_gpa: codec.JsonValue = .Array([.Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)), clone_json(gpa_cfg)])
+        assert_accounts_view_matches_ex("getProgramAccounts", clone_json(p_gpa), store, idx, acct_view, idx_view, exact, bank_state)
+        let gpa_res = dispatch_accounts_method_view("getProgramAccounts", p_gpa, acct_view, idx_view, exact, bank_state)?
+        if gpa_res.result is .Array(items) { assert items.len() == 2u64 } else { assert false }
+
+        let p_gpa2: codec.JsonValue = .Array([.Str(codec.key_to_base58(codec.SPL_TOKEN_PROGRAM_ID)), gpa_cfg])
+        assert_accounts_view_matches_ex("getProgramAccountsV2", clone_json(p_gpa2), store, idx, acct_view, idx_view, exact, bank_state)
+        let gpa2_res = dispatch_accounts_method_view("getProgramAccountsV2", p_gpa2, acct_view, idx_view, exact, bank_state)?
+        if gpa2_res.result.get_field_view("accounts").get()? is .Array(items) { assert items.len() == 2u64 } else { assert false }
+
+        // 3. `format_rest_holders` with `.bsio` matches legacy `.bsix`-only JSON byte-for-byte!
+        let rest_fast = codec.json_to_str(format_rest_holders(mint, .Some(50u64), store, idx, exact)?)
+        let .Some(bsio_meta) = idx.mint_owner_shard_meta_cloned(mint_sh) else { assert false; return }
+        std.sys.Fs.remove(std.path.join(idx_dir, bsio_meta.file_name))?
+        let idx_legacy = index.IndexStore.open(idx_dir)?
+        assert !idx_legacy.has_mint_owners_for_shard(mint_sh)
+        let rest_legacy = codec.json_to_str(format_rest_holders(mint, .Some(50u64), store, idx_legacy, exact)?)
+        assert rest_fast == rest_legacy
+    }
+}

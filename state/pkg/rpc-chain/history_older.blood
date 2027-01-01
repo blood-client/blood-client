@@ -1283,6 +1283,65 @@ priv fn stitch_remaining_client(
     .Ok(move c)
 }
 
+priv fn merge_older_unverified_blood(
+    move base: Option<codec.JsonValue>,
+    move extra: Option<codec.JsonValue>,
+) -> Option<codec.JsonValue> {
+    let .Some(ex) = move extra else { return move base }
+    let .Some(b) = move base else { return .Some(move ex) }
+
+    let merged_sigs: Vec<codec.JsonValue> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let base_count: u64 = match json_get_cloned(b, "unverifiedCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let extra_count: u64 = match json_get_cloned(ex, "unverifiedCount") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let base_list_len: u64 = 0u64
+    if json_get_cloned(b, "unverifiedSignatures") is .Some(.Array(items)) {
+        base_list_len = items.len()
+        for i in 0u64..items.len() {
+            if json_get_cloned(items[i], "signature") is .Some(.Str(sig_s)) {
+                if !seen.contains_str(sig_s) {
+                    seen.insert(sig_s, true)
+                    if merged_sigs.len() < MAX_SIGNATURES_LIMIT {
+                        merged_sigs.push(json_clone(items[i]))
+                    }
+                }
+            }
+        }
+    }
+    let extra_added: u64 = 0u64
+    if json_get_cloned(ex, "unverifiedSignatures") is .Some(.Array(items)) {
+        for i in 0u64..items.len() {
+            if json_get_cloned(items[i], "signature") is .Some(.Str(sig_s)) {
+                if !seen.contains_str(sig_s) {
+                    seen.insert(sig_s, true)
+                    extra_added += 1u64
+                    if merged_sigs.len() < MAX_SIGNATURES_LIMIT {
+                        merged_sigs.push(json_clone(items[i]))
+                    }
+                }
+            }
+        }
+    }
+    if merged_sigs.is_empty() {
+        return .Some(move b)
+    }
+    let eff_base = if base_count > base_list_len { base_count } else { base_list_len }
+    let eff_extra = if extra_count > extra_added { extra_count } else { extra_added }
+    let total_count = eff_base.saturating_add(eff_extra)
+    let fields: Vec<(str, codec.JsonValue)> = []
+    if total_count > merged_sigs.len() {
+        fields.push(("unverifiedCount", .Uint(total_count)))
+    }
+    fields.push(("unverifiedSignatures", .Array(move merged_sigs)))
+    .Some(.Object(move fields))
+}
+
 /// Stitches local `getSignaturesForAddress` results (`slot >= local_first`) with older server
 /// results strictly below `local_first` (`slot < local_first`), deduplicated by signature so
 /// none appear twice and none are missing, honoring `before`, `until`, `limit`, seeded overlap
@@ -1343,6 +1402,7 @@ pub fn older_stitch_signatures_for_address(
 
         let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
         let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let merged_blood: Option<codec.JsonValue> = .None
         let cursor_before: Option<str> = .Some(move before_b58)
         let prev_last_sig: Option<str> = .None
         let page: u64 = 0u64
@@ -1376,6 +1436,7 @@ pub fn older_stitch_signatures_for_address(
                 ask_limit,
             )
             let older_out = page_client.call_jsonrpc("getSignaturesForAddress", req_params)?
+            merged_blood = merge_older_unverified_blood(move merged_blood, move older_out.blood)
             let .Array(raw_items) = move older_out.result else {
                 fail ChainRpcError.new(
                     ERR_OLDER_HISTORY_UNAVAILABLE,
@@ -1422,7 +1483,7 @@ pub fn older_stitch_signatures_for_address(
 
         return ChainRpcOutcome {
             result: .Array(move out),
-            blood: .None,
+            blood: move merged_blood,
         }
     }
 
@@ -1471,6 +1532,7 @@ pub fn older_stitch_signatures_for_address(
     // Seed page 0 with the oldest local signature so hot addresses skip the 3-day overlap in 1 page.
     // On a disjoint older server that rejects or returns empty for the local cursor, fall back ONCE to `.None`.
     let seeded_local_cursor = oldest_local_sig is .Some(_)
+    let merged_blood: Option<codec.JsonValue> = move local_blood
     let cursor_before: Option<str> = move oldest_local_sig
     let prev_last_sig: Option<str> = .None
     let page: u64 = 0u64
@@ -1507,7 +1569,9 @@ pub fn older_stitch_signatures_for_address(
         let older_out = match try page_client.call_jsonrpc("getSignaturesForAddress", req_params) {
             .Ok(o) => move o,
             .Err(err) => {
-                if seeded_local_cursor && err.code != ERR_OLDER_HISTORY_UNAVAILABLE {
+                // Only fall back to unseeded scan when the older server rejects our local `before` cursor (`-32602`);
+                // never swallow/retry `-32016` unverified refusals or transport errors!
+                if seeded_local_cursor && err.code == ERR_INVALID_PARAMS {
                     seeded_local_cursor = false
                     cursor_before = .None
                     prev_last_sig = .None
@@ -1516,6 +1580,7 @@ pub fn older_stitch_signatures_for_address(
                 fail err
             },
         }
+        merged_blood = merge_older_unverified_blood(move merged_blood, move older_out.blood)
         let .Array(raw_items) = move older_out.result else {
             fail ChainRpcError.new(
                 ERR_OLDER_HISTORY_UNAVAILABLE,
@@ -1570,7 +1635,7 @@ pub fn older_stitch_signatures_for_address(
 
     ChainRpcOutcome {
         result: .Array(move out),
-        blood: move local_blood,
+        blood: move merged_blood,
     }
 }
 
@@ -1740,6 +1805,7 @@ pub fn older_stitch_rest_signatures(
 
         let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
         let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let merged_blood: Option<codec.JsonValue> = .None
         let cursor_before: Option<str> = .Some(move before_b58)
         let prev_last_sig: Option<str> = .None
         let merged_since: Option<u64> = .None
@@ -2045,6 +2111,7 @@ pub fn older_stitch_rest_signatures_net(
 
         let out: Vec<codec.JsonValue> = Vec.with_capacity(limit)
         let seen: std.Map<str, bool> = std.Map.with_capacity(limit)
+        let merged_blood: Option<codec.JsonValue> = .None
         let cursor_before: Option<str> = .Some(move before_b58)
         let prev_last_sig: Option<str> = .None
         let merged_since: Option<u64> = .None
@@ -2320,17 +2387,29 @@ pub fn dispatch_chain_method_with_older(
             return plain_outcome(rpc_get_signature_statuses(params, mut hist, exact, bank_state, ctx)?)
         }
         let resolved: Vec<Option<(u64, codec.Key, u32)>> = Vec.with_capacity(sigs.len())
+        let summary_resolved: Vec<Option<history.TxSummaryRow>> = Vec.with_capacity(sigs.len())
         let local_present: Vec<bool> = Vec.with_capacity(sigs.len())
         for i in 0u64..sigs.len() {
             let tx_opt = try { hist.find_tx_slot_and_rank(sigs[i], true)? } catch {
                 e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
             }
-            local_present.push(tx_opt.is_some())
-            resolved.push(tx_opt)
+            if tx_opt.is_some() {
+                local_present.push(true)
+                resolved.push(tx_opt)
+                summary_resolved.push(.None)
+            } else {
+                let sum_opt = try { hist.get_tx_summary(sigs[i])? } catch {
+                    e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history summary read error: ${e}"),
+                }
+                local_present.push(sum_opt.is_some())
+                resolved.push(.None)
+                summary_resolved.push(move sum_opt)
+            }
         }
-        let local_val = finish_get_signature_statuses_ram(
+        let local_val = finish_get_signature_statuses_with_summaries_ram(
             sigs.view_of(),
             resolved.view_of(),
+            summary_resolved.view_of(),
             include,
             hist,
             exact,
@@ -2516,30 +2595,31 @@ pub fn format_rest_state_signatures_with_older(
         .None => .None,
     }
     let limit = std.num.min(limit_opt ?? REST_DEFAULT_SIGS_LIMIT, REST_MAX_SIGS_LIMIT)
-    let has_local = history_has_local_blocks(hist)
+    let has_local_blocks = history_has_local_blocks(hist)
     let local_first = hist.first_available_slot()
-
-    let before_is_local = false
-    if before is .Some(bsig) && has_local {
-        if (try hist.find_tx_slot_and_rank(bsig, true)) is .Ok(.Some((bslot, _, _))) {
-            before_is_local = bslot >= local_first
-        }
-    }
-    let until_is_local = false
-    if until is .Some(usig) && has_local {
-        if (try hist.find_tx_slot_and_rank(usig, true)) is .Ok(.Some((uslot, _, _))) {
-            until_is_local = uslot >= local_first
-        }
+    let oldest_sum = hist.oldest_summary_slot()
+    let has_local = has_local_blocks || oldest_sum.is_some()
+    let eff_local_first: u64 = match (has_local_blocks, oldest_sum) {
+        (true, .Some(os)) => std.num.min(local_first, os),
+        (true, .None) => local_first,
+        (false, .Some(os)) => os,
+        (false, .None) => 0u64,
     }
 
     let head = std.num.max(hist.tip_slot(), exact.exact_slot)
-    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if exact.exact_slot > 0u64 { .Some(exact.exact_slot) } else { .None }
-
-    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
-        []
+    let local_indexed_since: Option<u64> = if has_local {
+        .Some(eff_local_first)
+    } else if exact.exact_slot > 0u64 {
+        .Some(exact.exact_slot)
     } else {
-        match try build_state_signature_items(addr, before, until, limit, mut hist) {
-            .Ok(v) => move v,
+        .None
+    }
+
+    let (local_entries, before_is_local, until_is_local): (Vec<codec.JsonValue>, bool, bool) = if !has_local || limit == 0u64 {
+        ([], false, false)
+    } else {
+        match try build_state_signature_items_with_summaries(addr, before, until, limit, true, mut hist) {
+            .Ok(triple) => move triple,
             .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg),
             .Err(e) => return rest_error(500u16, "db error: ${e}"),
         }
@@ -2551,7 +2631,7 @@ pub fn format_rest_state_signatures_with_older(
         head,
         local_indexed_since,
         has_local,
-        local_first,
+        eff_local_first,
         before,
         before_is_local,
         until,

@@ -85,15 +85,17 @@ priv linear struct LateArg {
     older: rpc_chain.HistoryOlderClient
     stores_cell: evloop.PublishedCell<StoreViews>
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>
     stop_flag: evloop.StopFlag
 }
 
 priv fn release_late_arg(move arg: LateArg) {
-    let LateArg { state_dir: _, older: _, stores_cell, hist_lock, hist_write_lock, chain_lock, stop_flag } = move arg
+    let LateArg { state_dir: _, older: _, stores_cell, hist_lock, hist_append_lock, hist_write_lock, chain_lock, stop_flag } = move arg
     stores_cell.release()
     std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_append_lock)
     std.sync.Shared.release_mutex(move hist_write_lock)
     std.sync.Shared.release_mutex(move chain_lock)
     stop_flag.release()
@@ -104,6 +106,7 @@ priv fn start_late_names(
     older: rpc_chain.HistoryOlderClient,
     stores_cell: evloop.PublishedCell<StoreViews>,
     hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_append_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
     stop_flag: evloop.StopFlag,
@@ -113,6 +116,7 @@ priv fn start_late_names(
         older: if older.is_enabled() { rpc_chain.HistoryOlderClient.with_timeout_ms(older.base_url, LATE_OLDER_TIMEOUT_MS) } else { older.clone_client() },
         stores_cell: stores_cell.share(),
         hist_lock: hist_lock.share(),
+        hist_append_lock: hist_append_lock.share(),
         hist_write_lock: hist_write_lock.share(),
         chain_lock: chain_lock.share(),
         stop_flag: stop_flag.share(),
@@ -131,9 +135,10 @@ priv fn start_late_names(
 }
 
 priv fn late_names_entry(move arg: LateArg) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let LateArg { state_dir, older, stores_cell, hist_lock, hist_write_lock, chain_lock, stop_flag } = move arg
+    let LateArg { state_dir, older, stores_cell, hist_lock, hist_append_lock, hist_write_lock, chain_lock, stop_flag } = move arg
     defer stores_cell.release()
     defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_append_lock)
     defer std.sync.Shared.release_mutex(move hist_write_lock)
     defer std.sync.Shared.release_mutex(move chain_lock)
     defer stop_flag.release()
@@ -180,7 +185,9 @@ priv fn late_names_entry(move arg: LateArg) -> u64 needs { std.sys.Fs, std.sys.N
                 not_named += unknown
                 found.push(move late)
             }
-            let taken = put_late_rows(found.view_of(), hist_lock, hist_write_lock)
+            let taken = hist_append_lock.with_mutex { _ =>
+                put_late_rows(found.view_of(), hist_lock, hist_write_lock)
+            }
             rows += taken
             all_rows += taken
         }

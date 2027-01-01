@@ -18,6 +18,7 @@ priv struct RowPlace {
 priv struct RecentRow {
     place: RowPlace
     account: Option<codec.StoredAccount>
+    changed_slot: Option<u64>
 }
 
 /// What was read lately. When the rows take half of the room, they become the old ones, and those that were the old ones until then are gone. An old
@@ -39,19 +40,20 @@ pub fn RecentReads.new(room: u64) -> RecentReads {
     }
 }
 
-/// The account, if it was read at this place.
-priv fn RecentReads.find(mut r: RecentReads, key: codec.Key, place: RowPlace) -> Option<Option<codec.StoredAccount>> {
+/// The account and its recorded write slot, if it was read at this place.
+priv fn RecentReads.find(mut r: RecentReads, key: codec.Key, place: RowPlace) -> Option<(Option<codec.StoredAccount>, Option<u64>)> {
     if r.new_rows.get_view(key) is .Some(row) {
-        return if row.place == place { .Some(clone_option_account(row.account)) } else { .None }
+        return if row.place == place { .Some((clone_option_account(row.account), row.changed_slot)) } else { .None }
     }
     let .Some(row) = r.old_rows.remove(key) else { return .None }
     if row.place != place { return .None }
     let found = clone_option_account(row.account)
-    r.keep(key, place, found)
-    .Some(move found)
+    let sl = row.changed_slot
+    r.keep(key, place, found, sl)
+    .Some((move found, sl))
 }
 
-priv fn RecentReads.keep(mut r: RecentReads, key: codec.Key, place: RowPlace, account: Option<codec.StoredAccount>) {
+priv fn RecentReads.keep(mut r: RecentReads, key: codec.Key, place: RowPlace, account: Option<codec.StoredAccount>, changed_slot: Option<u64>) {
     let bytes = RECENT_ROW_BYTES + match account {
         .Some(a) => a.data.len(),
         .None => 0u64,
@@ -61,8 +63,40 @@ priv fn RecentReads.keep(mut r: RecentReads, key: codec.Key, place: RowPlace, ac
         r.old_rows = std.mem.replace(mut r.new_rows, Map.new<codec.Key, RecentRow>())
         r.new_bytes = 0u64
     }
-    r.new_rows.insert(key, RecentRow { place, account: clone_option_account(account) })
+    r.new_rows.insert(key, RecentRow { place, account: clone_option_account(account), changed_slot })
     r.new_bytes += bytes
+}
+
+/// The account and its write slot (`changedSlot`) as `AccountSnapshotView.get_with_slot` reads them,
+/// from this thread's `RecentReads` cache when the row still stands at the same immutable place.
+pub fn AccountSnapshotView.get_recent_with_slot(
+    v: AccountSnapshotView,
+    key: codec.Key,
+    mut recent: RecentReads,
+) -> (Option<codec.StoredAccount>, Option<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    if v.layer_front is .Some(lf) {
+        if lf.overlay.get_view(key) is .Some(newest) {
+            return (clone_option_account_normalized(newest), .Some(lf.slot))
+        }
+    }
+    if v.log_index.get_cloned(key) is .Some(loc) {
+        if loc.closed { return (.None, .Some(loc.slot)) }
+        let place = RowPlace { segment: loc.segment + 1u64, at: loc.offset, slot: loc.slot }
+        let known = recent.find(key, place)
+        if move known is .Some(found) { return move found }
+        let read = clone_option_account_normalized(read_log_record_at(v.dir, loc)?)
+        recent.keep(key, place, read, .Some(loc.slot))
+        return (read, .Some(loc.slot))
+    }
+    if v.shards[key_shard(key)] is .Some(meta) {
+        let place = RowPlace { segment: 0u64, at: meta.generation, slot: meta.compacted_slot }
+        let known = recent.find(key, place)
+        if move known is .Some(found) { return move found }
+        let (read, sl) = base_shard_get_with_slot(v.dir, meta, key)?
+        recent.keep(key, place, read, sl)
+        return (read, sl)
+    }
+    (.None, .None)
 }
 
 /// The account as `AccountSnapshotView.get` reads it, from the memory of this thread if it stands where it has stood before.
@@ -71,34 +105,19 @@ pub fn AccountSnapshotView.get_recent(
     key: codec.Key,
     mut recent: RecentReads,
 ) -> Option<codec.StoredAccount> needs { std.sys.Fs } fails { AccountsError } {
-    if v.layer_front is .Some(lf) {
-        if lf.overlay.get_view(key) is .Some(newest) { return clone_option_account_normalized(newest) }
-    }
-    if v.log_index.get_cloned(key) is .Some(loc) {
-        if loc.closed { return .None }
-        let place = RowPlace { segment: loc.segment + 1u64, at: loc.offset, slot: loc.slot }
-        let known = recent.find(key, place)
-        if move known is .Some(found) { return move found }
-        let read = clone_option_account_normalized(read_log_record_at(v.dir, loc)?)
-        recent.keep(key, place, read)
-        return read
-    }
-    if v.shards[key_shard(key)] is .Some(meta) {
-        let place = RowPlace { segment: 0u64, at: meta.generation, slot: meta.compacted_slot }
-        let known = recent.find(key, place)
-        if move known is .Some(found) { return move found }
-        let read = base_shard_get(v.dir, meta, key)?
-        recent.keep(key, place, read)
-        return read
-    }
-    .None
+    v.get_recent_with_slot(key, mut recent)?.0
 }
 
-/// The slot of the snapshot that has brought what the store has of the account, or has told that it is gone. Nothing for an account that stands in its
-/// shard: a shard does not keep the slots of its rows.
-pub fn AccountSnapshotView.changed_by(v: AccountSnapshotView, key: codec.Key) -> Option<u64> {
+/// The slot of the snapshot or layer that has brought what the store has of the account, or has told
+/// that it is gone. Reads the shard's optional `.bssl` slot sidecar (or uniform full-base slot)
+/// when the row stands in a Base shard; `None` if absent or unknown.
+pub fn AccountSnapshotView.changed_by(v: AccountSnapshotView, key: codec.Key) -> Option<u64> needs { std.sys.Fs } {
     if v.layer_front is .Some(lf) {
         if lf.overlay.contains(key) { return .Some(lf.slot) }
     }
-    if v.log_index.get_cloned(key) is .Some(loc) { .Some(loc.slot) } else { .None }
+    if v.log_index.get_cloned(key) is .Some(loc) { return .Some(loc.slot) }
+    if v.shards[key_shard(key)] is .Some(meta) {
+        if (try base_shard_get_slot(v.dir, meta, key)) is .Ok(sl) { return sl }
+    }
+    .None
 }

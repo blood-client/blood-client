@@ -29,7 +29,7 @@ priv fn build_transfer_with_seed_data(lamports: u64, seed: str, owner: codec.Key
     std.bytes.Bytes.into_vec(move b)
 }
 
-test "getInflationReward and unknown methods always return -32601 before minContextSlot" {
+test "unknown methods return -32601 before minContextSlot while getInflationReward enforces minContextSlot" {
     provide { std.sys.Host } {
     let tmp = std.r#test.TempDir.with_prefix("rpc-rev-32601-")?
     defer tmp.close_quiet()
@@ -40,20 +40,20 @@ test "getInflationReward and unknown methods always return -32601 before minCont
     put_empty_block(mut hist, 500, 499, 1_798_000_000, 0)
     let exact = tap.ExactState.new(500, 500)
 
-    // `getInflationReward` MUST always return `-32601`, even with unreachable or malformed `minContextSlot`!
+    // `getInflationReward` is now supported: enforces `minContextSlot` (-32016) and rejects malformed `minContextSlot` (-32602)!
     let rw_high = try dispatch_chain_method(
         "getInflationReward",
         .Array([.Array([]), .Object([("minContextSlot", .Uint(999_999_999))])]),
         store, mut hist, exact, bmanifest, sched,
     )
-    if rw_high is .Err(e) { assert e.code == -32601 } else { assert false }
+    if rw_high is .Err(e) { assert e.code == -32016 } else { assert false }
 
     let rw_bad = try dispatch_chain_method(
         "getInflationReward",
         .Array([.Array([]), .Object([("minContextSlot", .Str("bad"))])]),
         store, mut hist, exact, bmanifest, sched,
     )
-    if rw_bad is .Err(e) { assert e.code == -32601 } else { assert false }
+    if rw_bad is .Err(e) { assert e.code == -32602 } else { assert false }
 
     // Unknown methods MUST return `-32601`, never `-32016` or `-32602` from global `minContextSlot`!
     let unk_high = try dispatch_chain_method(
@@ -916,6 +916,7 @@ test "blood extensions strict params stale/closed account proof live freshness T
 
     let exact = tap.ExactState.new(1_000, 1_000)
     let ctx = ChainContext.default_ctx()
+    ctx.proof_signer = .Some(proof.ProofSigner.from_seed([0x42u8; 32]))
 
     // 1. `blood_getFundingAncestry` detects System::TransferWithSeed!
     let anc = try {

@@ -530,3 +530,424 @@ test "holders: a coin with few accounts does not wait for the big ones" {
     assert !counts.begin(numbered_coin(21u8), true)
     release_holder_counts(move counts)
 }
+
+priv fn assert_same_holder_count(a: HolderCount, b: HolderCount) {
+    assert a.slot == b.slot
+    assert a.decimals == b.decimals
+    assert a.supply == b.supply
+    assert a.complete == b.complete
+    assert a.stopped_at == b.stopped_at
+    assert a.accounts == b.accounts
+    assert a.owners.len() == b.owners.len()
+    for i in 0u64..a.owners.len() {
+        assert a.owners[i] == b.owners[i]
+    }
+    assert a.aside.len() == b.aside.len()
+    for i in 0u64..a.aside.len() {
+        assert a.aside[i] == b.aside[i]
+    }
+    assert a.terms.len() == b.terms.len()
+    a.terms.for_each { k, ta =>
+        assert b.terms.lookup(k) == .Some(ta)
+    }
+    assert a.top == b.top
+    assert a.pools == b.pools
+    assert a.locked == b.locked
+    assert a.burned == b.burned
+    assert a.withheld == b.withheld
+    assert a.missing == b.missing
+}
+
+test "holders: mint-owner .bsio fast path matches legacy .bsix fallback bit-for-bit across all owner kinds, SetAuthority, and Token-2022 fees" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_held_parity")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let w0 = held_wallet(0u64)
+        let w1 = held_wallet(1u64)
+        let w2 = held_wallet(2u64)
+        let curve = held_address(false, 0u64)
+        let amm_owner = held_address(false, 1u64)
+        let jup_lock = held_address(false, 2u64)
+        let vest_lock = held_address(false, 3u64)
+        let sf_vault = held_address(false, 4u64)
+        let incin = held_known(HELD_INCINERATOR)
+        let amm_vault = held_nth(50u8)
+
+        let k_w0_a = held_nth(1u8)
+        let k_w0_b = held_nth(2u8)
+        let k_w1 = held_nth(3u8)
+        let k_curve = held_nth(4u8)
+        let k_jup = held_nth(5u8)
+        let k_vest = held_nth(6u8)
+        let k_incin = held_nth(7u8)
+        let k_zero = held_nth(8u8)
+        let k_amm_contract = held_nth(60u8)
+        let k_sf_contract = held_nth(61u8)
+
+        let jup_acct = held_contract(JUPITER_LOCK, [(144u64, 1_700_000_000u64), (152u64, 100u64), (160u64, 1u64), (168u64, 1u64), (176u64, 10u64), (200u64, 0u64)], [(138u64, 0u8)])
+        held_put_key(mut jup_acct.data, LOCKED_MINT, held_mint())
+        let vest_acct = held_contract(TOKEN_VESTING, [(88u64, 1_800_000_000u64)], [])
+        held_put_key(mut vest_acct.data, LOCKED_MINT, held_mint())
+        let sf_acct = held_contract(STREAMFLOW, [(25u64, 0u64), (33u64, 1_900_000_000u64), (409u64, 1_700_000_000u64), (425u64, 100u64), (441u64, 1_700_000_000u64), (449u64, 1u64), (672u64, 0u64), (680u64, 0u64)], [(457u64, 1u8), (458u64, 0u8), (540u64, 0u8)])
+        held_put_key(mut sf_acct.data, 177u64, held_mint())
+        held_put_key(mut sf_acct.data, 209u64, sf_vault)
+
+        let a_w1_before = held_token(w1, 300u64)
+        let a_w1_after = held_token(w2, 300u64) // SetAuthority(w1 -> w2) without changing amount!
+
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_w0_a, held_token(w0, 500u64)),
+            (k_w0_b, held_token(w0, 250u64)),
+            (k_w1, accounts.clone_stored_account(a_w1_before)),
+            (k_curve, held_token(curve, 1_000u64)),
+            (curve, held_curve()),
+            (amm_vault, held_token(amm_owner, 800u64)),
+            (k_amm_contract, held_naming(OUR_AMM, 16u64, 80u64, amm_vault)),
+            (k_jup, held_token(jup_lock, 400u64)),
+            (jup_lock, move jup_acct),
+            (k_vest, held_token(vest_lock, 200u64)),
+            (vest_lock, move vest_acct),
+            // Streamflow self-owning token account (`owner == token_account_pubkey == sf_vault`)
+            (sf_vault, held_token(sf_vault, 600u64)),
+            (k_sf_contract, move sf_acct),
+            (k_incin, held_token(incin, 150u64)),
+            (k_zero, held_token(w1, 0u64)),
+        ]
+        let supply: u64 = 500u64 + 250u64 + 300u64 + 1_000u64 + 800u64 + 400u64 + 200u64 + 600u64 + 150u64
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+        let lth = hash.LtHash.identity()
+        for i in 0u64..base_rows.len() {
+            let one = base_rows[i].1
+            lth.add_account(base_rows[i].0.bytes, one.owner.bytes, one.lamports, one.executable, one.data.view_of())
+            let sh = accounts.key_shard(base_rows[i].0)
+            let bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(sh) { .Some(had) => move had, .None => [] }
+            bucket.push((base_rows[i].0, accounts.clone_stored_account(one)))
+            by_shard.insert(sh, move bucket)
+        }
+        for sh in by_shard.keys() {
+            if by_shard.remove(sh) is .Some(bucket) {
+                store.write_base_shard(sh, bucket)?
+            }
+        }
+        store.commit_full_base(100u64, lth)?
+        idx.rebuild_from_accounts(store)?
+
+        // Apply SetAuthority(w1 -> w2) on k_w1, flush & fold mint shard so `.bsio` holds the updated owner.
+        let lth2 = store.lthash()
+        lth2.sub_account(k_w1.bytes, a_w1_before.owner.bytes, a_w1_before.lamports, a_w1_before.executable, a_w1_before.data.view_of())
+        lth2.add_account(k_w1.bytes, a_w1_after.owner.bytes, a_w1_after.lamports, a_w1_after.executable, a_w1_after.data.view_of())
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            expected_lthash: .Some(accounts.clone_lthash(lth2)),
+            changes: [accounts.AccountChange { key: k_w1, account: .Some(accounts.clone_stored_account(a_w1_after)) }],
+        })?
+        idx.apply_changes(101u64, [(k_w1, .Some(accounts.clone_stored_account(a_w1_before)))], [(k_w1, .Some(accounts.clone_stored_account(a_w1_after)))])?
+        idx.flush_deltas()?
+        let mint_sh = index.index_shard_of_key(held_mint())
+        assert idx.compact_one_shard(index.INDEX_FAMILY_MINT, mint_sh)?
+
+        // 1. Fast path (`.bsio` present, `has_all_owners == true`).
+        assert idx.has_mint_owners_for_shard(mint_sh)
+        let .Some(bsio_meta) = idx.mint_owner_shard_meta_cloned(mint_sh) else { assert false; return }
+        let fast_views = std.sync.Shared.new(StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" })
+        let fast_res = count_holders(fast_views, held_mint(), held_plain(supply), true)
+        std.sync.Shared.release(move fast_views)
+        let .Ok(fast_count) = move fast_res else { assert false; return }
+
+        // Verify SetAuthority transferred ownership from w1 to w2, Streamflow lock was classified with terms,
+        // pump.fun + Blood AMM pools classified, Jupiter + Token Vesting classified, incinerator burned!
+        assert fast_count.complete && fast_count.missing == 0u64
+        assert fast_count.pools == 1_800u64
+        assert fast_count.locked == 1_200u64
+        assert fast_count.burned == 150u64
+        assert fast_count.terms.contains(sf_vault) && fast_count.terms.contains(jup_lock) && fast_count.terms.contains(vest_lock)
+        assert held_find(fast_count, w2).amount == 300u64
+        assert held_find(fast_count, w0).amount == 750u64 && held_find(fast_count, w0).accounts == 2u32
+
+        // 2. Remove `.bsio` -> reopen legacy `.bsix`-only IndexStore -> run fallback path -> MUST match bit-for-bit!
+        std.sys.Fs.remove(std.path.join(idx_dir, bsio_meta.file_name))?
+        let idx_legacy = index.IndexStore.open(idx_dir)?
+        assert !idx_legacy.has_mint_owners_for_shard(mint_sh)
+        let legacy_views = std.sync.Shared.new(StoreViews { acct_view: store.view(), idx_view: idx_legacy.snapshot_view(), lthash_hex: "" })
+        let legacy_res = count_holders(legacy_views, held_mint(), held_plain(supply), true)
+        std.sync.Shared.release(move legacy_views)
+        let .Ok(legacy_count) = move legacy_res else { assert false; return }
+
+        assert_same_holder_count(fast_count, legacy_count)
+
+        // 3. Token-2022 mint with all fees already harvested into mint (`sum + in_mint == supply`) takes fast path cleanly!
+        let t22_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (held_nth(1u8), held_with_fee(w0, 70u64, 0u64)),
+            (held_nth(2u8), held_with_fee(w1, 20u64, 0u64)),
+        ]
+        let t22_harvested = held_count_with(t22_rows, MintFacts { decimals: 6u8, supply: 100u64, fees: .Some(10u64) })?
+        assert t22_harvested.complete && t22_harvested.withheld == 10u64 && t22_harvested.missing == 0u64 && t22_harvested.owners.len() == 2u64
+    }
+}
+
+test "holders: 10,000 token accounts mint-index-owner path vs legacy account-read fallback benchmark" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("bs_held_bench10k")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let total_accts: u64 = 10_000u64
+        let distinct_wallets: u64 = 5_000u64
+        let wallets: Vec<codec.Key> = Vec.with_capacity(distinct_wallets)
+        let seed_i: u64 = 1u64
+        while wallets.len() < distinct_wallets {
+            let ob = std.bytes.Bytes.with_capacity(8u64)
+            ob.push_u64_le(seed_i)
+            let cand = codec.Key { bytes: std.crypto.sha256(ob.view_of()) }
+            if hash.is_on_curve(cand.bytes) {
+                wallets.push(cand)
+            }
+            seed_i += 1u64
+        }
+
+        let rows: Vec<(codec.Key, codec.StoredAccount)> = Vec.with_capacity(total_accts + 4u64)
+        let supply: u64 = 0u64
+        // 10,000 token accounts across 5,000 distinct on-curve wallet owners (2 accounts per owner, including zero-amount accounts).
+        for n in 0u64..total_accts {
+            let kb = std.bytes.Bytes.with_capacity(8u64)
+            kb.push_u64_le(n + 5_000_000u64)
+            let key = codec.Key { bytes: std.crypto.sha256(kb.view_of()) }
+            let owner = wallets[n / 2u64]
+            let amt: u64 = if n % 20u64 == 0u64 { 0u64 } else { (n + 1u64) * 10u64 }
+            supply += amt
+            rows.push((key, held_token(owner, amt)))
+        }
+        // Plus one pump.fun pool and one burned account.
+        let pool_owner = held_address(false, 10u64)
+        let pool_tok = held_nth(201u8)
+        let burn_tok = held_nth(202u8)
+        rows.push((pool_tok, held_token(pool_owner, 5_000_000u64)))
+        rows.push((pool_owner, held_curve()))
+        rows.push((burn_tok, held_token(held_known(HELD_INCINERATOR), 1_000_000u64)))
+        supply += 6_000_000u64
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+        let lth = hash.LtHash.identity()
+        for i in 0u64..rows.len() {
+            let one = rows[i].1
+            lth.add_account(rows[i].0.bytes, one.owner.bytes, one.lamports, one.executable, one.data.view_of())
+            let sh = accounts.key_shard(rows[i].0)
+            let bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(sh) { .Some(had) => move had, .None => [] }
+            bucket.push((rows[i].0, accounts.clone_stored_account(one)))
+            by_shard.insert(sh, move bucket)
+        }
+        for sh in by_shard.keys() {
+            if by_shard.remove(sh) is .Some(bucket) {
+                store.write_base_shard(sh, bucket)?
+            }
+        }
+        store.commit_full_base(200u64, lth)?
+        idx.rebuild_from_accounts(store)?
+
+        let mint_sh = index.index_shard_of_key(held_mint())
+        let .Some(bsio_meta) = idx.mint_owner_shard_meta_cloned(mint_sh) else { assert false; return }
+
+        // Reopen fresh stores with `.bsio` intact -> run NEW mint-index-owner fast path FIRST!
+        let store_fast = accounts.AccountStore.open(acct_dir)?
+        let idx_fast = index.IndexStore.open(idx_dir)?
+        assert idx_fast.has_mint_owners_for_shard(mint_sh)
+        let views_fast = std.sync.Shared.new(StoreViews { acct_view: store_fast.view(), idx_view: idx_fast.snapshot_view(), lthash_hex: "" })
+        let tm0 = std.sys.Clock.now()
+        let probe_res = views_fast.with { sv => try sv.idx_view.mint_entries(held_mint(), MOST_COUNTED, 0u64) }
+        let mint_entries_ns = std.sys.Clock.now().saturating_sub(tm0)
+        let t0 = std.sys.Clock.now()
+        let fast_res = count_holders(views_fast, held_mint(), held_plain(supply), true)
+        let fast_ns = std.sys.Clock.now().saturating_sub(t0)
+        std.sync.Shared.release(move views_fast)
+        let .Ok(probe_entries) = move probe_res else { assert false; return }
+        assert probe_entries.has_all_owners && probe_entries.filled == 9_502u64
+        let .Ok(fast_count) = move fast_res else { assert false; return }
+
+        // Delete ONLY `.bsio` -> reopen legacy `.bsix`-only IndexStore -> run OLD account-read fallback path!
+        std.sys.Fs.remove(std.path.join(idx_dir, bsio_meta.file_name))?
+        let store_old = accounts.AccountStore.open(acct_dir)?
+        let idx_old = index.IndexStore.open(idx_dir)?
+        assert !idx_old.has_mint_owners_for_shard(mint_sh)
+        let views_old = std.sync.Shared.new(StoreViews { acct_view: store_old.view(), idx_view: idx_old.snapshot_view(), lthash_hex: "" })
+        let t1 = std.sys.Clock.now()
+        let old_res = count_holders(views_old, held_mint(), held_plain(supply), true)
+        let old_ns = std.sys.Clock.now().saturating_sub(t1)
+        std.sync.Shared.release(move views_old)
+        let .Ok(old_count) = move old_res else { assert false; return }
+
+        assert_same_holder_count(fast_count, old_count)
+        assert fast_count.complete && fast_count.missing == 0u64
+        assert fast_count.accounts == .Some(total_accts + 2u64)
+        assert fast_count.pools == 5_000_000u64 && fast_count.burned == 1_000_000u64
+
+        let me_us = mint_entries_ns / 1_000u64
+        let fast_us = fast_ns / 1_000u64
+        let old_us = old_ns / 1_000u64
+        let speedup_x10 = if fast_ns > 0u64 { (old_ns * 10u64) / fast_ns } else { 0u64 }
+        std.sys.Stdio.eprintln("BENCH_HOLDERS_10K: mint_entries_bsio=${me_us}us fast_bsio_total=${fast_us}us legacy_acct_reads=${old_us}us speedup=${speedup_x10 / 10u64}.${speedup_x10 % 10u64}x owners=${fast_count.owners.len()}")
+        assert fast_ns < old_ns
+    }
+}
+
+test "holders: breaker P4-1 concurrent SetAuthority revert and create+close during off-lock fold stay exact in count_holders and format_rest_holders" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("holders-p4-1-")?
+        defer tmp.close_quiet()
+        let acct_dir = std.path.join(tmp.path(), "accounts")
+        let idx_dir = std.path.join(tmp.path(), "index")
+        std.sys.Fs.make_dir_all(acct_dir)?
+        std.sys.Fs.make_dir_all(idx_dir)?
+
+        let mint_a = held_mint()
+        let mint_b = codec.Key { bytes: [
+            mint_a.bytes[0], 0x55u8, 0x11u8, 0x22u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x99u8,
+        ] }
+        let sh_m = index.index_shard_of_key(mint_a)
+        assert index.index_shard_of_key(mint_b) == sh_m
+
+        let alice = held_wallet(1u64)
+        let bob = held_wallet(2u64)
+        let tok_a = held_nth(1u8)
+        let tok_b = held_nth(2u8)
+
+        let a_alice = held_token(alice, 1_000u64)
+        let a_bob = held_token(bob, 1_000u64)
+        let b_alice = codec.StoredAccount {
+            lamports: 2_039_280u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: make_spl_token_data(mint_b, alice, 500u64),
+        }
+
+        let mint_a_data = Vec.filled(82u64, 0u8)
+        held_put_number(mut mint_a_data, 36u64, 1_000u64)
+        mint_a_data[44] = 6u8
+        mint_a_data[45] = 1u8
+        let mint_a_acct = codec.StoredAccount {
+            lamports: 1_461_600u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: move mint_a_data,
+        }
+        let mint_b_data = Vec.filled(82u64, 0u8)
+        mint_b_data[44] = 6u8
+        mint_b_data[45] = 1u8
+        let mint_b_acct = codec.StoredAccount {
+            lamports: 1_461_600u64,
+            owner: codec.SPL_TOKEN_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0u64,
+            data: move mint_b_data,
+        }
+
+        let store = accounts.AccountStore.open(acct_dir)?
+        let idx = index.IndexStore.open(idx_dir)?
+        let seed_rows: [(codec.Key, codec.StoredAccount); 3] = [
+            (mint_a, move mint_a_acct),
+            (mint_b, move mint_b_acct),
+            (tok_a, accounts.clone_stored_account(a_alice)),
+        ]
+        let by_shard: Map<u64, Vec<(codec.Key, codec.StoredAccount)>> = Map.new()
+        let lth = hash.LtHash.identity()
+        for i in 0u64..3u64 {
+            let one = seed_rows[i].1
+            lth.add_account(seed_rows[i].0.bytes, one.owner.bytes, one.lamports, one.executable, one.data.view_of())
+            let sh = accounts.key_shard(seed_rows[i].0)
+            let bucket: Vec<(codec.Key, codec.StoredAccount)> = match by_shard.remove(sh) { .Some(had) => move had, .None => [] }
+            bucket.push((seed_rows[i].0, accounts.clone_stored_account(one)))
+            by_shard.insert(sh, move bucket)
+        }
+        for sh in by_shard.keys() {
+            if by_shard.remove(sh) is .Some(bucket) {
+                bucket.sort_by { x, y => accounts.compare_keys(x.0, y.0) }
+                store.write_base_shard(sh, bucket)?
+            }
+        }
+        store.commit_full_base(100u64, lth)?
+        idx.rebuild_from_accounts(store)?
+
+        // Slot 101: SetAuthority(tok_a: alice -> bob) + create tok_b(mint_b, alice, 500).
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 101u64,
+            expected_lthash: .None,
+            changes: [
+                accounts.AccountChange { key: tok_a, account: .Some(accounts.clone_stored_account(a_bob)) },
+                accounts.AccountChange { key: tok_b, account: .Some(accounts.clone_stored_account(b_alice)) },
+            ],
+        })?
+        idx.apply_changes(
+            101u64,
+            [(tok_a, .Some(accounts.clone_stored_account(a_alice))), (tok_b, .None)],
+            [(tok_a, .Some(accounts.clone_stored_account(a_bob))), (tok_b, .Some(accounts.clone_stored_account(b_alice)))],
+        )?
+        idx.flush_deltas()?
+
+        // Begin off-lock fold capturing Slot 101 (Bob + tok_b), write off-lock.
+        let .Some(fold) = idx.begin_fold(index.INDEX_FAMILY_MINT, sh_m)? else { assert false; return }
+        let made = fold.write()?
+
+        // Concurrent Slot 102 arrives during off-lock write: revert SetAuthority (bob -> alice) & close tok_b.
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 100u64,
+            slot: 102u64,
+            expected_lthash: .None,
+            changes: [
+                accounts.AccountChange { key: tok_a, account: .Some(accounts.clone_stored_account(a_alice)) },
+                accounts.AccountChange { key: tok_b, account: .None },
+            ],
+        })?
+        idx.apply_changes(
+            102u64,
+            [(tok_a, .Some(accounts.clone_stored_account(a_bob))), (tok_b, .Some(accounts.clone_stored_account(b_alice)))],
+            [(tok_a, .Some(accounts.clone_stored_account(a_alice))), (tok_b, .None)],
+        )?
+        idx.flush_deltas()?
+
+        // Finish fold -> MUST preserve compensating deltas!
+        let _ = idx.finish_fold(move fold, move made)?
+
+        // 1. `count_holders` MUST report `complete: true` and Alice (NOT Bob!) for `mint_a`, and 0 holders for `mint_b`!
+        let views = std.sync.Shared.new(StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" })
+        let res_a = count_holders(views, mint_a, held_plain(1_000u64), true)
+        let res_b = count_holders(views, mint_b, held_plain(0u64), true)
+        std.sync.Shared.release(move views)
+
+        let .Ok(cnt_a) = move res_a else { assert false; return }
+        assert cnt_a.complete && cnt_a.missing == 0u64
+        assert cnt_a.owners.len() == 1u64 && cnt_a.owners[0].owner == alice && cnt_a.owners[0].amount == 1_000u64
+
+        let .Ok(cnt_b) = move res_b else { assert false; return }
+        assert cnt_b.complete && cnt_b.owners.is_empty()
+
+        // 2. `rpc_accounts.format_rest_holders` MUST ALSO report Alice (NOT Bob!) and 0 for `mint_b`!
+        let exact = tap.ExactState.new(102u64, 100u64)
+        let rest_a = rpc_accounts.format_rest_holders(mint_a, .None, store, idx, exact)?
+        let rest_a_json = std.text.from_utf8(json_to_bytes(rest_a))?
+        assert rest_a_json.contains(codec.key_to_base58(alice))
+        assert !rest_a_json.contains(codec.key_to_base58(bob))
+
+        let rest_b = rpc_accounts.format_rest_holders(mint_b, .None, store, idx, exact)?
+        let rest_b_json = std.text.from_utf8(json_to_bytes(rest_b))?
+        assert !rest_b_json.contains(codec.key_to_base58(alice))
+    }
+}

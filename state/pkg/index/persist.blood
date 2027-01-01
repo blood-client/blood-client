@@ -476,6 +476,7 @@ pub fn install_prebuilt_shards_impl(
 
     let new_shards = make_empty_index_shards()
     let new_gens = make_zero_index_u64_table()
+    let new_owner_shards = make_empty_mint_owner_shards()
     for fi in 0u64..INDEX_FAMILY_COUNT {
         for si in 0u64..INDEX_SHARDS {
             new_gens[fi][si] = idx.shard_gens[fi][si]
@@ -494,6 +495,9 @@ pub fn install_prebuilt_shards_impl(
         if meta.generation > new_gens[fi][si] {
             new_gens[fi][si] = meta.generation
         }
+        if meta.family == INDEX_FAMILY_MINT {
+            new_owner_shards[si] = try_load_mint_owner_shard_meta(idx.dir, si, meta.generation, 0u32, meta.checksum)
+        }
         new_shards[fi][si] = .Some(move meta)
     }
 
@@ -511,6 +515,13 @@ pub fn install_prebuilt_shards_impl(
     } catch {
         e => fail safe_err_to_index_err("install_prebuilt_shards save_descriptor", e),
     }
+    let new_owner_incomplete = make_false_mint_owner_flags()
+    for si in 0u64..INDEX_SHARDS {
+        if new_shards[INDEX_FAMILY_MINT.to_u64()][si].is_some() && new_owner_shards[si].is_none() {
+            new_owner_incomplete[si] = true
+        }
+    }
+    save_mint_owner_state(idx.dir, desc, new_owner_incomplete.view_of())
 
     // Collect superseded old shard and delta-log files to unlink AFTER descriptor commit.
     let stale_paths: Vec<str> = []
@@ -527,11 +538,24 @@ pub fn install_prebuilt_shards_impl(
             }
         }
     }
+    for si in 0u64..INDEX_SHARDS {
+        if idx.mint_owner_shards[si] is .Some(old_om) {
+            let keep_om: bool = match new_owner_shards[si] {
+                .Some(new_om) => new_om.file_name == old_om.file_name,
+                .None => false,
+            }
+            if !keep_om {
+                stale_paths.push(std.path.join(idx.dir, old_om.file_name))
+            }
+        }
+    }
     for old_seg in idx.sealed_log_files.keys_view() {
         stale_paths.push(std.path.join(idx.dir, idx_log_filename(old_seg)))
+        stale_paths.push(std.path.join(idx.dir, idx_olog_filename(old_seg)))
     }
     if idx.active_log_segment != next_log_seg {
         stale_paths.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+        stale_paths.push(std.path.join(idx.dir, idx_olog_filename(idx.active_log_segment)))
     }
     for pname in idx.pending_stale_files {
         let keep_p: bool = false
@@ -544,6 +568,13 @@ pub fn install_prebuilt_shards_impl(
                 }
             }
         }
+        for si in 0u64..INDEX_SHARDS {
+            if new_owner_shards[si] is .Some(new_om) {
+                if new_om.file_name == pname {
+                    keep_p = true
+                }
+            }
+        }
         if !keep_p {
             stale_paths.push(std.path.join(idx.dir, pname))
         }
@@ -553,6 +584,8 @@ pub fn install_prebuilt_shards_impl(
     idx.base_slot = slot
     idx.total_supply = total_supply
     idx.shards = move new_shards
+    idx.mint_owner_shards = move new_owner_shards
+    idx.mint_owner_incomplete = move new_owner_incomplete
     note_index_all_changed(mut idx)
     idx.shard_gens = move new_gens
     idx.shard_compacted_seq = make_zero_index_u32_table()
@@ -560,11 +593,16 @@ pub fn install_prebuilt_shards_impl(
     idx.delta_delegate_tokens.clear()
     idx.delta_program_accounts.clear()
     idx.delta_mint_holders.clear()
+    idx.delta_mint_owners.clear()
     idx.delta_fields.clear()
     idx.unflushed_ops.clear()
+    idx.unflushed_mint_owner_ops.clear()
     idx.sealed_log_files.clear()
+    idx.sealed_log_meta.clear()
     idx.active_log_segment = next_log_seg
     idx.active_log_offset = 0u64
+    idx.active_olog_offset = 0u64
+    idx.active_log_meta = IdxLogSegmentMeta.empty(next_log_seg)
     idx.next_frame_seq = 1u32
     idx.persisted_slot = slot
     idx.persisted_total_supply = total_supply
@@ -576,6 +614,7 @@ pub fn install_prebuilt_shards_impl(
     idx.base_delegate_tokens.clear()
     idx.base_program_accounts.clear()
     idx.base_mint_holders.clear()
+    idx.base_mint_owners.clear()
     idx.base_fields.clear()
     idx.mem_prefix_keys_base.clear()
     idx.mem_prefix_keys_delta.clear()
@@ -605,8 +644,11 @@ pub fn flush_deltas_with_caps(
     let did_reset: bool = false
     let target_seg: u64 = idx.active_log_segment
     let target_off: u64 = idx.active_log_offset
+    let target_olog_off: u64 = idx.active_olog_offset
     let target_seq: u32 = if idx.next_frame_seq == 0u32 { 1u32 } else { idx.next_frame_seq }
     let sealed_copy: Map<u64, safe.FileChecksumEntry> = Map.new()
+    let sealed_meta_copy: Map<u64, IdxLogSegmentMeta> = Map.new()
+    let cur_active_meta: IdxLogSegmentMeta = IdxLogSegmentMeta.empty(target_seg)
 
     if idx.needs_log_reset {
         did_reset = true
@@ -617,20 +659,29 @@ pub fn flush_deltas_with_caps(
                 }
             }
         }
+        for si in 0u64..INDEX_SHARDS {
+            if idx.mint_owner_shards[si] is .Some(old_om) {
+                stale_paths.push(std.path.join(idx.dir, old_om.file_name))
+            }
+        }
         for pname in idx.pending_stale_files {
             stale_paths.push(std.path.join(idx.dir, pname))
         }
         for old_seg in idx.sealed_log_files.keys_view() {
             stale_paths.push(std.path.join(idx.dir, idx_log_filename(old_seg)))
+            stale_paths.push(std.path.join(idx.dir, idx_olog_filename(old_seg)))
         }
         if idx.active_log_offset > 0u64 || idx.has_persisted_desc || idx.active_log_segment > 0u64 {
             stale_paths.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+            stale_paths.push(std.path.join(idx.dir, idx_olog_filename(idx.active_log_segment)))
             target_seg = idx.active_log_segment + 1u64
         } else {
             target_seg = 0u64
         }
         target_off = 0u64
+        target_olog_off = 0u64
         target_seq = 1u32
+        cur_active_meta = IdxLogSegmentMeta.empty(target_seg)
     } else {
         for pname in idx.pending_stale_files {
             stale_paths.push(std.path.join(idx.dir, pname))
@@ -640,9 +691,17 @@ pub fn flush_deltas_with_caps(
         for i in 0u64..skeys.len() {
             sealed_copy.insert(skeys[i], clone_checksum_entry(svals[i]))
         }
+        let mkeys = idx.sealed_log_meta.keys_view()
+        let mvals = idx.sealed_log_meta.values_view()
+        for i in 0u64..mkeys.len() {
+            sealed_meta_copy.insert(mkeys[i], clone_idx_log_seg_meta(mvals[i]))
+        }
+        cur_active_meta = clone_idx_log_seg_meta(idx.active_log_meta)
+        cur_active_meta.segment = target_seg
     }
 
     if idx.unflushed_ops.is_empty()
+        && idx.unflushed_mint_owner_ops.is_empty()
         && !did_reset
         && idx.has_persisted_desc
         && idx.slot == idx.persisted_slot
@@ -665,40 +724,81 @@ pub fn flush_deltas_with_caps(
     }
 
     let next_seq_after: u32 = target_seq
-    if !idx.unflushed_ops.is_empty() {
+    if !idx.unflushed_ops.is_empty() || !idx.unflushed_mint_owner_ops.is_empty() {
         let total_ops: u64 = idx.unflushed_ops.len()
+        let total_owner_ops: u64 = idx.unflushed_mint_owner_ops.len()
         let op_pos: u64 = 0u64
+        let owner_pos: u64 = 0u64
         let cur_seq: u32 = target_seq
         let ops_view: [DeltaLogOp] = idx.unflushed_ops.view_of()
+        let owner_ops_view: [MintOwnerDeltaOp] = idx.unflushed_mint_owner_ops.view_of()
 
-        while op_pos < total_ops {
+        while op_pos < total_ops || owner_pos < total_owner_ops {
             if cur_seq == 0u32 || cur_seq == 0xffff_ffffu32 {
                 fail IndexError.Io { msg: "IndexStore.flush_deltas: frame_seq exhausted" }
             }
             // Rotate delta log segment if active segment reached segment cap.
-            if target_off >= eff_seg_cap {
+            if target_off > 0u64 && target_off >= eff_seg_cap {
                 let sealed_entry = checksum_idx_log_segment(idx.dir, target_seg, target_off)?
                 sealed_copy.insert(target_seg, move sealed_entry)
+                sealed_meta_copy.insert(target_seg, move cur_active_meta)
                 target_seg += 1u64
                 target_off = 0u64
+                target_olog_off = 0u64
+                cur_active_meta = IdxLogSegmentMeta.empty(target_seg)
             }
 
-            let op_end: u64 = if op_pos + eff_ops_cap < total_ops {
+            let rem_ops: u64 = total_ops - op_pos
+            let rem_owner: u64 = total_owner_ops - owner_pos
+            let op_end: u64 = if rem_ops > eff_ops_cap {
                 op_pos + eff_ops_cap
             } else {
                 total_ops
             }
+            let op_frames_left: u64 = if rem_ops == 0u64 {
+                1u64
+            } else {
+                (rem_ops + eff_ops_cap - 1u64) / eff_ops_cap
+            }
+            let owner_take: u64 = if rem_owner == 0u64 {
+                0u64
+            } else if op_frames_left <= 1u64 {
+                std.num.min(rem_owner, eff_ops_cap)
+            } else {
+                std.num.min(eff_ops_cap, (rem_owner + op_frames_left - 1u64) / op_frames_left)
+            }
+            let owner_end: u64 = owner_pos + owner_take
+
+            // Build BSIL frame first so BSOL binds its exact `(frame_seq, slot, bsil_crc32c)`.
+            let frame_ops = ops_view[op_pos..op_end]
+            let owner_frame_ops = owner_ops_view[owner_pos..owner_end]
+            let frame = encode_delta_frame(cur_seq, idx.slot, idx.total_supply, frame_ops)
+            let bsil_crc: u32 = std.bytes.load_u32_le(frame.view_of(), frame.len() - 4u64)
+
+            // Write companion BSOL frame aligned to `(cur_seq, idx.slot, bsil_crc)` BEFORE committing index.desc.
+            let olog_path: str = std.path.join(idx.dir, idx_olog_filename(target_seg))
+            truncate_stale_idx_olog_tail_if_needed(olog_path, target_olog_off)
+            let olog_frame = encode_mint_owner_delta_frame(cur_seq, idx.slot, bsil_crc, owner_frame_ops)
+            let new_olog_end: u64 = try {
+                safe.append_and_sync(olog_path, olog_frame.view_of())?
+            } catch {
+                e => fail safe_err_to_index_err("IndexStore.flush_deltas append_and_sync olog", e),
+            }
+            target_olog_off = new_olog_end
+
             let log_path: str = std.path.join(idx.dir, idx_log_filename(target_seg))
             truncate_stale_idx_log_tail_if_needed(log_path, target_off)?
-            let frame = encode_delta_frame(cur_seq, idx.slot, idx.total_supply, ops_view[op_pos..op_end])
             let new_end: u64 = try {
                 safe.append_and_sync(log_path, frame.view_of())?
             } catch {
                 e => fail safe_err_to_index_err("IndexStore.flush_deltas append_and_sync", e),
             }
+            cur_active_meta.record_frame(cur_seq, frame_ops)
+            cur_active_meta.record_mint_owner_frame(cur_seq, owner_frame_ops)
             target_off = new_end
             cur_seq += 1u32
             op_pos = op_end
+            owner_pos = owner_end
         }
         next_seq_after = cur_seq
     }
@@ -719,17 +819,24 @@ pub fn flush_deltas_with_caps(
 
     if did_reset {
         idx.shards = move empty_shards
+        idx.mint_owner_shards = make_empty_mint_owner_shards()
+        idx.mint_owner_incomplete = make_false_mint_owner_flags()
         note_index_all_changed(mut idx)
         idx.shard_compacted_seq = make_zero_index_u32_table()
         idx.base_slot = idx.slot
         idx.needs_log_reset = false
     }
+    save_mint_owner_state(idx.dir, desc, idx.mint_owner_incomplete.view_of())
     idx.pending_stale_files.clear()
     idx.sealed_log_files = move sealed_copy
+    idx.sealed_log_meta = move sealed_meta_copy
     idx.active_log_segment = target_seg
     idx.active_log_offset = target_off
+    idx.active_olog_offset = target_olog_off
+    idx.active_log_meta = move cur_active_meta
     idx.next_frame_seq = next_seq_after
     idx.unflushed_ops.clear()
+    idx.unflushed_mint_owner_ops.clear()
     idx.persisted_slot = idx.slot
     idx.persisted_total_supply = idx.total_supply
     idx.has_persisted_desc = true
@@ -741,7 +848,7 @@ pub fn flush_deltas_with_caps(
 /// Appends ONLY the uncommitted delta frame(s) (`BSIL` v1) to `idx_log_<seg:08>.bin` + `fsync`
 /// and atomically commits `index.desc` (never rewriting `BSIX` v2 base shards!).
 pub fn flush_deltas_impl(mut idx: IndexStore) needs { std.sys.Fs } fails { IndexError } {
-    flush_deltas_with_caps(mut idx, IDX_LOG_MAX_OPS_PER_FRAME, IDX_LOG_SEGMENT_CAP)?
+    flush_deltas_with_caps(mut idx, IDX_LOG_MAX_OPS_PER_FRAME, idx.log_segment_cap)?
 }
 
 /// Helper: materializes all in-RAM `base_*` + `delta_*` tables into partitioned `BSIX` v2 shards on disk
@@ -802,39 +909,77 @@ priv fn materialize_mem_tables_to_v2_shards(mut idx: IndexStore) needs { std.sys
         }
     }
 
-    // Mint family 3
-    let mint_buckets = compact_mint_table_view(idx.base_mint_holders.view_of(), idx.delta_mint_holders)
-    let mint_by_sh: Vec<Vec<u64>> = Vec.with_capacity(INDEX_SHARDS)
-    for _ in 0u64..INDEX_SHARDS {
-        mint_by_sh.push([])
-    }
-    for bi in 0u64..mint_buckets.len() {
-        let sh: u64 = index_shard_of_key(mint_buckets[bi].mint)
-        mint_by_sh[sh].push(bi)
-    }
-    for sh in 0u64..INDEX_SHARDS {
-        if mint_by_sh[sh].is_empty() {
-            continue
+    // Mint family 3 (write paired .bsix + .bsio when owner-complete, else .bsix only for legacy v1 upgrades)
+    if !idx.is_legacy_v1 {
+        let mint_owner_buckets = compact_mint_owner_table_view(idx.base_mint_owners.view_of(), idx.delta_mint_owners)
+        let mint_by_sh: Vec<Vec<u64>> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            mint_by_sh.push([])
         }
-        let gen: u64 = idx.shard_gens[INDEX_FAMILY_MINT.to_u64()][sh] + 1u64
-        let w = BsixV2StreamWriter.create(idx.dir, INDEX_FAMILY_MINT, sh, gen, slot, 0u32)?
-        let w_err: Option<IndexError> = try {
-            for bi in mint_by_sh[sh] {
-                let m = mint_buckets[bi].mint
-                for e in mint_buckets[bi].entries {
-                    w.push_mint_entry(m, e.amount, e.prefix8, e.count)?
-                }
+        for bi in 0u64..mint_owner_buckets.len() {
+            let sh: u64 = index_shard_of_key(mint_owner_buckets[bi].mint)
+            mint_by_sh[sh].push(bi)
+        }
+        for sh in 0u64..INDEX_SHARDS {
+            if mint_by_sh[sh].is_empty() {
+                continue
             }
-            .None
-        } catch {
-            e => .Some(e),
+            let gen: u64 = idx.shard_gens[INDEX_FAMILY_MINT.to_u64()][sh] + 1u64
+            let pw = PairedMintWriters.create(idx.dir, sh, gen, slot, 0u32)?
+            let w_err: Option<IndexError> = try {
+                for bi in mint_by_sh[sh] {
+                    let m = mint_owner_buckets[bi].mint
+                    for e in mint_owner_buckets[bi].entries {
+                        pw.push(m, e.amount, e.prefix8, e.owner, e.count)?
+                    }
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if w_err is .Some(err) {
+                pw.abort()
+                fail err
+            }
+            let (bsix_opt, _) = pw.finish(false, true)?
+            if bsix_opt is .Some(meta) {
+                built.push(move meta)
+            }
         }
-        if w_err is .Some(err) {
-            w.abort()
-            fail err
+    } else {
+        let mint_buckets = compact_mint_table_view(idx.base_mint_holders.view_of(), idx.delta_mint_holders)
+        let mint_by_sh: Vec<Vec<u64>> = Vec.with_capacity(INDEX_SHARDS)
+        for _ in 0u64..INDEX_SHARDS {
+            mint_by_sh.push([])
         }
-        if w.finish(false)? is .Some(meta) {
-            built.push(move meta)
+        for bi in 0u64..mint_buckets.len() {
+            let sh: u64 = index_shard_of_key(mint_buckets[bi].mint)
+            mint_by_sh[sh].push(bi)
+        }
+        for sh in 0u64..INDEX_SHARDS {
+            if mint_by_sh[sh].is_empty() {
+                continue
+            }
+            let gen: u64 = idx.shard_gens[INDEX_FAMILY_MINT.to_u64()][sh] + 1u64
+            let w = BsixV2StreamWriter.create(idx.dir, INDEX_FAMILY_MINT, sh, gen, slot, 0u32)?
+            let w_err: Option<IndexError> = try {
+                for bi in mint_by_sh[sh] {
+                    let m = mint_buckets[bi].mint
+                    for e in mint_buckets[bi].entries {
+                        w.push_mint_entry(m, e.amount, e.prefix8, e.count)?
+                    }
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if w_err is .Some(err) {
+                w.abort()
+                fail err
+            }
+            if w.finish(false)? is .Some(meta) {
+                built.push(move meta)
+            }
         }
     }
 
@@ -1168,9 +1313,10 @@ pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { Inde
             return decoded
         }
 
-        // V2 path (`BSIX` v2 shards + append-only `idx_log_*.bin` delta segments).
+        // V2 path (`BSIX` v2 shards + append-only `idx_log_*.bin` delta segments + optional `.bsio`/`idx_olog`).
         let total_supply: u64 = decode_total_supply_le(desc.lthash_bytes.view_of())?
         let shards = make_empty_index_shards()
+        let mint_owner_shards = make_empty_mint_owner_shards()
         let shard_gens = make_zero_index_u64_table()
         let shard_compacted_seq = make_zero_index_u32_table()
         let sealed_log_files: Map<u64, safe.FileChecksumEntry> = Map.new()
@@ -1183,6 +1329,9 @@ pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { Inde
                     fail IndexError.Io { msg: "IndexStore.open: duplicate shard in index.desc (${entry.name})" }
                 }
                 let (meta, cseq) = load_index_shard_meta(dir, fam, sh, gen, entry)?
+                if fam == INDEX_FAMILY_MINT {
+                    mint_owner_shards[sh] = try_load_mint_owner_shard_meta(dir, sh, gen, cseq, meta.checksum)
+                }
                 shards[fi][sh] = .Some(move meta)
                 if gen > shard_gens[fi][sh] {
                     shard_gens[fi][sh] = gen
@@ -1224,46 +1373,55 @@ pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { Inde
         }
         if active_seg < std.u64.MAX {
             cleanup_orphan_idx_logs(dir, active_seg + 1u64)
+            cleanup_orphan_idx_ologs(dir, active_seg + 1u64)
         }
 
         let delta_owner: Map<codec.Key, Map<u64, i64>> = Map.new()
         let delta_del: Map<codec.Key, Map<u64, i64>> = Map.new()
         let delta_prog: Map<codec.Key, Map<u64, i64>> = Map.new()
         let delta_mint: Map<codec.Key, Map<MintHolderKey, i64>> = Map.new()
+        let delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>> = Map.new()
         let delta_fields: Map<codec.Key, Map<u64, i64>> = Map.new()
+        let log_frames: Map<u32, (u64, u32)> = Map.new()
         let max_seq: u32 = 0u32
+        let sealed_log_meta: Map<u64, IdxLogSegmentMeta> = Map.new()
+        let active_log_meta = IdxLogSegmentMeta.empty(active_seg)
 
         sealed_seg_ids.sort_u64()
         for seg in sealed_seg_ids {
             if sealed_log_files.get_view(seg) is .Some(entry) {
-                let (sseq, _, _) = replay_idx_log_segment(
+                let (sseq, _, _, smeta) = replay_idx_log_segment_tracking_with_meta(
                     dir,
                     seg,
                     entry.len,
                     shard_compacted_seq.view_of(),
+                    mut log_frames,
                     mut delta_owner,
                     mut delta_del,
                     mut delta_prog,
                     mut delta_mint,
                     mut delta_fields,
                 )?
+                sealed_log_meta.insert(seg, move smeta)
                 if sseq > max_seq {
                     max_seq = sseq
                 }
             }
         }
         if active_end > 0u64 {
-            let (aseq, _, _) = replay_idx_log_segment(
+            let (aseq, _, _, ameta) = replay_idx_log_segment_tracking_with_meta(
                 dir,
                 active_seg,
                 active_end,
                 shard_compacted_seq.view_of(),
+                mut log_frames,
                 mut delta_owner,
                 mut delta_del,
                 mut delta_prog,
                 mut delta_mint,
                 mut delta_fields,
             )?
+            active_log_meta = move ameta
             if aseq > max_seq {
                 max_seq = aseq
             }
@@ -1279,21 +1437,82 @@ pub fn IndexStore.open(dir: str) -> IndexStore needs { std.sys.Fs } fails { Inde
             fail IndexError.Io { msg: "IndexStore.open: frame_seq watermark overflow" }
         }
 
+        // Verify sidecar `idx_mown.state` against the exact committed `index.desc`.
+        // If missing or mismatched (e.g. an older binary applied `SetAuthority`, folded shards, or
+        // retired `idx_log`), do NOT trust any existing `.bsio` or `idx_olog` — mark all populated
+        // shards `mint_owner_incomplete = true` so they fall back to reading accounts until backfilled!
+        let mint_owner_incomplete = make_false_mint_owner_flags()
+        let active_olog_end: u64 = 0u64
+        match try_load_mint_owner_state(dir, desc) {
+            .Some(saved_mask) => {
+                let matched_olog_seqs: Set<u32> = Set.new()
+                let prev_olog_seq: u32 = 0u32
+                let mint_cseq = shard_compacted_seq[INDEX_FAMILY_MINT.to_u64()].view_of()
+                for seg in sealed_seg_ids {
+                    let sm = match sealed_log_meta.remove(seg) {
+                        .Some(existing) => move existing,
+                        .None => IdxLogSegmentMeta.empty(seg),
+                    }
+                    let _ = replay_idx_olog_segment_with_meta(
+                        dir, seg, max_seq, mint_cseq, log_frames, mut prev_olog_seq, mut matched_olog_seqs, mut delta_mint_owners, mut sm,
+                    )
+                    sealed_log_meta.insert(seg, move sm)
+                }
+                if active_end > 0u64 {
+                    active_olog_end = replay_idx_olog_segment_with_meta(
+                        dir, active_seg, max_seq, mint_cseq, log_frames, mut prev_olog_seq, mut matched_olog_seqs, mut delta_mint_owners, mut active_log_meta,
+                    )
+                }
+                truncate_stale_idx_olog_tail_if_needed(std.path.join(dir, idx_olog_filename(active_seg)), active_olog_end)
+
+                let missing_olog_seq_max: u32 = 0u32
+                for fseq in log_frames.keys_view() {
+                    if !matched_olog_seqs.contains(fseq) && fseq > missing_olog_seq_max {
+                        missing_olog_seq_max = fseq
+                    }
+                }
+                for si in 0u64..INDEX_SHARDS {
+                    let saved_bit: bool = ((saved_mask >> si) & 1u64) != 0u64
+                    let missing_bsio: bool = shards[INDEX_FAMILY_MINT.to_u64()][si].is_some() && mint_owner_shards[si].is_none()
+                    let missing_log: bool = missing_olog_seq_max > shard_compacted_seq[INDEX_FAMILY_MINT.to_u64()][si]
+                    if saved_bit || missing_bsio || missing_log {
+                        mint_owner_incomplete[si] = true
+                    }
+                }
+            },
+            .None => {
+                truncate_stale_idx_olog_tail_if_needed(std.path.join(dir, idx_olog_filename(active_seg)), 0u64)
+                let has_any_log: bool = !log_frames.is_empty()
+                for si in 0u64..INDEX_SHARDS {
+                    if has_any_log || shards[INDEX_FAMILY_MINT.to_u64()][si].is_some() {
+                        mint_owner_incomplete[si] = true
+                    }
+                }
+            },
+        }
+
         let out = IndexStore.empty(dir)
         out.slot = desc.exact_slot
         out.base_slot = desc.base_slot
         out.total_supply = total_supply
         out.shards = move shards
+        out.mint_owner_shards = move mint_owner_shards
+        out.mint_owner_incomplete = move mint_owner_incomplete
         out.shard_gens = move shard_gens
         out.shard_compacted_seq = move shard_compacted_seq
         out.delta_owner_tokens = move delta_owner
         out.delta_delegate_tokens = move delta_del
         out.delta_program_accounts = move delta_prog
         out.delta_mint_holders = move delta_mint
+        out.delta_mint_owners = move delta_mint_owners
         out.delta_fields = move delta_fields
         out.sealed_log_files = move sealed_log_files
+        out.sealed_log_meta = move sealed_log_meta
         out.active_log_segment = active_seg
         out.active_log_offset = active_end
+        out.active_olog_offset = active_olog_end
+        out.active_log_meta = move active_log_meta
+        out.compact_state = load_index_compact_state(dir) ?? IndexCompactState.empty()
         out.next_frame_seq = max_seq + 1u32
         out.persisted_slot = desc.exact_slot
         out.persisted_total_supply = total_supply

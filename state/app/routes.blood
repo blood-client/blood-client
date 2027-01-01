@@ -891,6 +891,7 @@ priv fn account_lookup_json(
     s: StateServer,
     key: codec.Key,
     acct_opt: Option<codec.StoredAccount>,
+    changed_slot: Option<u64>,
 ) -> codec.JsonValue {
     let exact_slot = s.rpc_ctx.exact.exact_slot
     let has_snap = exact_slot > 0u64
@@ -935,7 +936,7 @@ priv fn account_lookup_json(
         ("stale", .Bool(touched)),
         ("exact", .Bool(exact_ok)),
         ("partial", .Bool(has_snap && !covers)),
-        ("changedSlot", .Null),
+        ("changedSlot", match changed_slot { .Some(cs) => .Uint(cs), .None => .Null }),
         ("account", move acct_json),
     ])
 }
@@ -948,11 +949,11 @@ priv fn handle_state_get_account(
     let .Ok(key) = try codec.key_from_base58(pk_str.trim()) else {
         return rest_error(400u16, "invalid base58 pubkey", req_headers)
     }
-    let acct_opt = match try s.rpc_ctx.store.get(key) {
-        .Ok(opt) => opt,
+    let (acct_opt, changed_slot) = match try s.rpc_ctx.store.get_with_slot(key) {
+        .Ok(pair) => move pair,
         .Err(_) => return rest_error(500u16, "account store read error", req_headers),
     }
-    rest_json_response(200u16, account_lookup_json(s, key, acct_opt), "no-store", req_headers)
+    rest_json_response(200u16, account_lookup_json(s, key, acct_opt, changed_slot), "no-store", req_headers)
 }
 
 priv fn handle_state_post_accounts(
@@ -987,8 +988,8 @@ priv fn handle_state_post_accounts(
         }
     }
 
-    let (_, rows) = match try s.rpc_ctx.store.get_many_checked(valid_keys.view_of(), s.rpc_ctx.exact.exact_slot) {
-        .Ok(r) => r,
+    let (_, rows, changed_slots) = match try s.rpc_ctx.store.get_many_checked_with_slots(valid_keys.view_of(), s.rpc_ctx.exact.exact_slot) {
+        .Ok(r) => move r,
         .Err(_) => return rest_error(500u16, "account store batch read error", req.headers),
     }
 
@@ -1003,7 +1004,7 @@ priv fn handle_state_post_accounts(
                         return rest_error(400u16, "these accounts have more than 32 MB of data, ask for fewer at once", req.headers)
                     }
                 }
-                out.push(account_lookup_json(s, valid_keys[vidx], rows[vidx]))
+                out.push(account_lookup_json(s, valid_keys[vidx], rows[vidx], changed_slots[vidx]))
             },
             .None => {
                 out.push(.Object([
@@ -1230,32 +1231,31 @@ priv fn handle_state_get_address(
     addr_str: str,
     query: str,
     req_headers: [(str, str)],
-) -> http.HttpResponse needs { std.sys.Fs } {
+) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
     let .Ok(addr) = try codec.key_from_base58(addr_str.trim()) else {
         return rest_error(400u16, "invalid Solana address", req_headers)
     }
-    let (limit, before, until) = match parse_signatures_query(query) {
-        .Ok(q) => q,
-        .Err(msg) => return rest_error(400u16, msg, req_headers),
+    // Use the exact same complete signature resolution (including `HISTORY_OLDER_URL` stitching)
+    // as `/state/signatures/<address>`.
+    let listed = match sync_signatures_with_older(mut s, addr_str, query) {
+        .Ok((200u16, body)) => move body,
+        .Ok((status, body)) => return rest_json_response(status, body, "no-store", req_headers),
+        .Err((status, why)) => return rest_error(status, why, req_headers),
     }
-    let acct_opt = match try s.rpc_ctx.store.get(addr) {
-        .Ok(opt) => opt,
+    let signatures = rpc_chain.json_get_cloned(listed, "signatures") ?? .Array([])
+    let indexed_since = rpc_chain.json_get_cloned(listed, "indexedSince") ?? .Null
+    let complete = rpc_chain.json_get_cloned(listed, "complete") ?? .Bool(false)
+    let (acct_opt, changed_slot) = match try s.rpc_ctx.store.get_with_slot(addr) {
+        .Ok(pair) => move pair,
         .Err(_) => return rest_error(500u16, "account read failed", req_headers),
     }
-    let page = match try s.rpc_ctx.hist.signatures_for_address_include_unverified(addr, before, until, limit) {
-        .Ok(p) => p,
-        .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg, req_headers),
-        .Err(_) => return rest_error(500u16, "history query failed", req_headers),
-    }
-    let snap = s.rpc_ctx.store.exact_slot()
-    let indexed_since: codec.JsonValue = if snap > 0u64 { .Uint(snap) } else { .Null }
     let payload: codec.JsonValue = .Object([
         ("slot", .Uint(s.head_slot())),
         ("address", .Str(addr_str.clone())),
-        ("account", account_lookup_json(s, addr, acct_opt)),
-        ("complete", .Bool(false)),
+        ("account", account_lookup_json(s, addr, acct_opt, changed_slot)),
+        ("complete", move complete),
         ("indexedSince", move indexed_since),
-        ("signatures", .Array(sig_entries_to_json(page.entries.view_of()))),
+        ("signatures", move signatures),
     ])
     rest_json_response(200u16, payload, "no-store", req_headers)
 }
@@ -1286,6 +1286,7 @@ priv fn handle_state_post_statuses(
         let status_str: str = "not_found"
         let err_opt: Option<codec.JsonValue> = .None
 
+        let conf_str: str = "confirmed"
         if (try codec.sig_from_base58(tok)) is .Ok(sig) {
             if (try s.rpc_ctx.hist.get_tx_by_sig(sig, true)) is .Ok(.Some((slot, tx_rec))) {
                 found = true
@@ -1313,6 +1314,29 @@ priv fn handle_state_post_statuses(
                 } else {
                     status_str = "unknown"
                 }
+            } else if (try s.rpc_ctx.hist.get_tx_summary(sig)) is .Ok(.Some(row)) {
+                found = true
+                tx_slot = row.slot
+                if row.slot > max_slot { max_slot = row.slot }
+                conf_str = "finalized"
+                if row.result_known {
+                    exec_verified = true
+                    match row.err_json {
+                        .None => {
+                            status_str = "ok"
+                            err_opt = .Some(.Null)
+                        },
+                        .Some(ej) => {
+                            status_str = "failed"
+                            err_opt = .Some(match try codec.json_parse(std.bytes.of_str(ej).view_of()) {
+                                .Ok(v) => v,
+                                .Err(_) => .Str(ej),
+                            })
+                        },
+                    }
+                } else {
+                    status_str = "unknown"
+                }
             }
         }
 
@@ -1326,7 +1350,7 @@ priv fn handle_state_post_statuses(
         if err_opt is .Some(ev) {
             fields.push(("err", move ev))
         }
-        fields.push(("confirmationStatus", .Str("confirmed")))
+        fields.push(("confirmationStatus", .Str(conf_str)))
         out.push(.Object(move fields))
     }
 
@@ -1350,7 +1374,14 @@ priv fn handle_state_get_tx(
         .Err(_) => return rest_error(500u16, "history tx read error", req_headers),
     }
     let .Some((slot, tx_rec)) = found else {
-        return rest_error(404u16, "transaction not found", req_headers)
+        match try s.rpc_ctx.hist.get_tx_summary(sig) {
+            .Ok(.Some(row)) => {
+                let told = rpc_chain.format_rest_state_tx_from_summary(row)
+                return rest_json_response(told.status, told.body, "no-store", req_headers)
+            },
+            .Ok(.None) => return rest_error(404u16, "transaction not found", req_headers),
+            .Err(_) => return rest_error(500u16, "history summary read error", req_headers),
+        }
     }
 
     let block_time: i64 = 0
@@ -1835,7 +1866,7 @@ pub fn build_proof_epoch_json(
     } else {
         .None
     }
-    proof.build_epoch_validators_proof_json(
+    proof.build_epoch_validators_proof_json_opt(
         s.proof_signer,
         .Some(target_epoch),
         known,
@@ -1917,6 +1948,10 @@ priv fn handle_v1_alpenglow(s: StateServer, req_headers: [(str, str)]) -> http.H
         .Some(r) => .Str(proof.encode_hex(r)),
         .None => .Null,
     }
+    let att_pk: codec.JsonValue = match s.proof_signer {
+        .Some(ps) => .Str(ps.pubkey_base58()),
+        .None => .Null,
+    }
     let payload: codec.JsonValue = .Object([
         ("ok", .Bool(true)),
         ("slot", .Uint(head)),
@@ -1924,7 +1959,7 @@ priv fn handle_v1_alpenglow(s: StateServer, req_headers: [(str, str)]) -> http.H
         ("epochValidatorSetRoot", move root_b58),
         ("epochValidatorSetRootHex", move root_hex),
         ("ordering", .Str("SIMD-0357 (stake DESC, bls_pubkey ASC)")),
-        ("attestationPubkey", .Str(s.proof_signer.pubkey_base58())),
+        ("attestationPubkey", move att_pk),
         ("nodeReachable", .Bool(false)),
         ("nodeStatus", .Null),
         ("nodeAlpenglow", .Null),
@@ -2105,9 +2140,12 @@ priv fn handle_v1_proof_account(
     let .Ok(pk) = try codec.key_from_base58(pk_str.trim()) else {
         return rest_error(400u16, "invalid Solana pubkey", req_headers)
     }
+    let .Some(signer) = s.proof_signer else {
+        return rest_error(503u16, "proof signing key not configured", req_headers)
+    }
     let state = s.read_exact_account_state(pk)
     let anchor_store = clone_proof_store_window(s.proof_store, state.slot)
-    match try proof.prove_account_tier2_json(s.proof_signer, pk, state, anchor_store, s.active_bls, now_ms) {
+    match try proof.prove_account_tier2_json(signer, pk, state, anchor_store, s.active_bls, now_ms) {
         .Ok(val) => {
             let resp = rest_json_response(200u16, val, "no-store", req_headers)
             http.set_blood_proof_tier(mut resp, proof.PROOF_TIER_ATTESTATION)

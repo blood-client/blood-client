@@ -102,7 +102,7 @@ pub fn eval_chain_method_with_older(
     want_proof: bool,
     now_ms: u64,
     votor_finalized_slot: u64,
-    proof_signer: proof.ProofSigner,
+    proof_signer: Option<proof.ProofSigner>,
     stores_cell: evloop.PublishedCell<StoreViews>,
     meta_cell: evloop.PublishedCell<LiveMetaView>,
     sched_cell: evloop.PublishedCell<EpochStaticView>,
@@ -293,18 +293,41 @@ pub fn eval_chain_method_with_older(
         }
 
         let resolved: Vec<Option<(u64, codec.Key, u32)>> = Vec.with_capacity(sigs.len())
+        let summary_resolved: Vec<Option<history.TxSummaryRow>> = Vec.with_capacity(sigs.len())
         let local_present: Vec<bool> = Vec.with_capacity(sigs.len())
+        let any_missing_full = false
         for si in 0u64..sigs.len() {
             match try resolve_sig_offlock(hist_lock, sigs[si], true) {
                 .Ok(.Some((sl, bh, rk, _, _))) => {
                     resolved.push(.Some((sl, bh, rk)))
+                    summary_resolved.push(.None)
                     local_present.push(true)
                 },
                 .Ok(.None) => {
                     resolved.push(.None)
+                    summary_resolved.push(.None)
                     local_present.push(false)
+                    any_missing_full = true
                 },
                 .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history read error: ${he}", .None), "blood-state", .None)),
+            }
+        }
+        // Check local compact summary volumes 100% OFF `hist_lock` BEFORE forwarding to `HISTORY_OLDER_URL`!
+        if any_missing_full {
+            let sum_vols = hist_lock.with_mutex { h => h.snapshot_summary_volumes() }
+            if !sum_vols.is_empty() {
+                for si in 0u64..sigs.len() {
+                    if !local_present[si] {
+                        match try history.find_tx_summary_offlock(sum_vols.view_of(), sigs[si]) {
+                            .Ok(.Some(row)) => {
+                                summary_resolved[si] = .Some(move row)
+                                local_present[si] = true
+                            },
+                            .Ok(.None) => {},
+                            .Err(he) => return .Some((make_rpc_error(clone_json(id), ERR_INTERNAL_ERROR, "history summary read error: ${he}", .None), "blood-state", .None)),
+                        }
+                    }
+                }
             }
         }
 
@@ -323,9 +346,10 @@ pub fn eval_chain_method_with_older(
             mv_ref.with { mv =>
                 let bm = clone_bank_manifest_header(mv.bank_state)
                 hist_lock.with_mutex { hist =>
-                    let r = try rpc_chain.finish_get_signature_statuses_ram(
+                    let r = try rpc_chain.finish_get_signature_statuses_with_summaries_ram(
                         sigs.view_of(),
                         resolved.view_of(),
+                        summary_resolved.view_of(),
                         include,
                         hist,
                         mv.exact,
@@ -526,44 +550,68 @@ pub fn eval_chain_method_with_older(
             } else {
                 // Fast off-lock scan when `before` and `until` are `.None`, else full local query.
                 let mv_ref2 = meta_cell.load()
-                let prep_res = mv_ref2.with { mv =>
-                    let bm = clone_bank_manifest_header(mv.bank_state)
-                    hist_lock.with_mutex { hist =>
-                        try rpc_chain.prepare_get_signatures_for_address_offlock(
-                            clone_json(params),
-                            hist,
-                            mv.exact,
-                            bm,
-                            ctx,
-                        )
-                    }
-                }
-                let offlock_outcome: Option<Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>> = match move prep_res {
-                    .Err(e) => .Some(.Err(move e)),
-                    .Ok(.None) => .None,
-                    .Ok(.Some(prep)) => {
-                        match try history.scan_addr_postings_offlock(prep.plan) {
-                            .Err(history.HistoryError.VolumeGap { missing_from }) => .Some(.Err(rpc_chain.block_hole_err(missing_from, missing_from))),
-                            .Err(he) => .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}"))),
-                            .Ok((batches, hit_cap)) => {
-                                let resolved = hist_lock.with_mutex { hist =>
-                                    hist.resolve_addr_postings_ram(prep.plan, batches, hit_cap)
-                                }
-                                if resolved.need_fallback {
-                                    .None
-                                } else {
-                                    match try history.finish_addr_entries_offlock(resolved) {
-                                        .Err(he) => .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}"))),
-                                        .Ok(page) => match try rpc_chain.format_get_signatures_for_address_offlock(prep, page) {
-                                            .Ok(.Some(out)) => .Some(.Ok(move out)),
-                                            .Ok(.None) => .None,
-                                            .Err(ce) => .Some(.Err(move ce)),
-                                        },
-                                    }
-                                }
-                            },
+                let offlock_outcome: Option<Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError>> = .None
+                for attempt in 0u64..2u64 {
+                    let (gen_before, prep_res) = mv_ref2.with { mv =>
+                        let bm = clone_bank_manifest_header(mv.bank_state)
+                        hist_lock.with_mutex { hist =>
+                            (
+                                hist.layout_gen(),
+                                try rpc_chain.prepare_get_signatures_for_address_offlock(
+                                    clone_json(params),
+                                    hist,
+                                    mv.exact,
+                                    bm,
+                                    ctx,
+                                ),
+                            )
                         }
-                    },
+                    }
+                    let retry_evict = false
+                    offlock_outcome = match move prep_res {
+                        .Err(e) => .Some(.Err(move e)),
+                        .Ok(.None) => .None,
+                        .Ok(.Some(prep)) => {
+                            match try history.scan_addr_postings_offlock(prep.plan) {
+                                .Err(history.HistoryError.VolumeGap { missing_from }) => .Some(.Err(rpc_chain.block_hole_err(missing_from, missing_from))),
+                                .Err(he) => {
+                                    if attempt == 0u64 && (he is history.HistoryError.Io { .. }) {
+                                        let gen_after = hist_lock.with_mutex { h => h.layout_gen() }
+                                        if gen_after != gen_before {
+                                            retry_evict = true
+                                        }
+                                    }
+                                    .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}")))
+                                },
+                                .Ok((batches, hit_cap)) => {
+                                    let resolved = hist_lock.with_mutex { hist =>
+                                        hist.resolve_addr_postings_ram(prep.plan, batches, hit_cap)
+                                    }
+                                    if resolved.need_fallback {
+                                        .None
+                                    } else {
+                                        match try history.finish_addr_entries_offlock(resolved) {
+                                            .Err(he) => {
+                                                if attempt == 0u64 && (he is history.HistoryError.Io { .. }) {
+                                                    let gen_after = hist_lock.with_mutex { h => h.layout_gen() }
+                                                    if gen_after != gen_before {
+                                                        retry_evict = true
+                                                    }
+                                                }
+                                                .Some(.Err(rpc_chain.ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${he}")))
+                                            },
+                                            .Ok(page) => match try rpc_chain.format_get_signatures_for_address_offlock(prep, page) {
+                                                .Ok(.Some(out)) => .Some(.Ok(move out)),
+                                                .Ok(.None) => .None,
+                                                .Err(ce) => .Some(.Err(move ce)),
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                    if !retry_evict { break }
                 }
 
                 let local_res: Result<rpc_chain.ChainRpcOutcome, rpc_chain.ChainRpcError> = match move offlock_outcome {
@@ -671,62 +719,150 @@ pub fn mt_signatures_with_older(
         .Err(msg) => return .Err((400u16, msg)),
     }
 
-    let before_slot_opt: Option<u64> = match before {
-        .Some(bsig) => match try resolve_sig_offlock(hist_lock, bsig, true) {
-            .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
-            .Ok(.None) => .None,
-            .Err(_) => return .Err((500u16, "history signatures query failed")),
-        },
-        .None => .None,
-    }
-    let until_slot_opt: Option<u64> = match until {
-        .Some(usig) => match try resolve_sig_offlock(hist_lock, usig, true) {
-            .Ok(.Some((sl, _, _, _, _))) => .Some(sl),
-            .Ok(.None) => .None,
-            .Err(_) => return .Err((500u16, "history signatures query failed")),
-        },
-        .None => .None,
-    }
-
     let (mv_ref, sv_ref) = load_consistent_mt_views(meta_cell, stores_cell)
     let snap_slot = sv_ref.with { sv => sv.acct_view.slot() }
     let head_slot = mv_ref.with { mv => mv.head_slot }
     std.sync.Shared.release(move mv_ref)
     std.sync.Shared.release(move sv_ref)
 
-    let (has_local, local_first): (bool, u64) = hist_lock.with_mutex { hist =>
-        (rpc_chain.history_has_local_blocks(hist), hist.first_available_slot())
-    }
-    let before_is_local = match before_slot_opt {
-        .Some(bslot) => has_local && bslot >= local_first,
-        .None => false,
-    }
-    let until_is_local = match until_slot_opt {
-        .Some(uslot) => has_local && uslot >= local_first,
-        .None => false,
+    let (has_local_blocks, local_first, oldest_sum, sum_vols): (bool, u64, Option<u64>, Vec<history.SummaryVolumeMeta>) =
+        hist_lock.with_mutex { hist =>
+            (
+                rpc_chain.history_has_local_blocks(hist),
+                hist.first_available_slot(),
+                hist.oldest_summary_slot(),
+                hist.snapshot_summary_volumes(),
+            )
+        }
+    let has_summaries = !sum_vols.is_empty()
+
+    let before_in_full = false
+    let before_in_summary = false
+    let before_pos: Option<(u64, u32)> = .None
+    if before is .Some(bsig) {
+        if has_local_blocks {
+            match try resolve_sig_offlock(hist_lock, bsig, true) {
+                .Ok(.Some((sl, _, rk, _, _))) => {
+                    if sl >= local_first {
+                        before_in_full = true
+                        before_pos = .Some((sl, rk))
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .Err((500u16, "history signatures query failed")),
+            }
+        }
+        if !before_in_full && has_summaries {
+            match try history.find_tx_summary_offlock(sum_vols.view_of(), bsig) {
+                .Ok(.Some(row)) => {
+                    before_in_summary = true
+                    before_pos = .Some((row.slot, row.place))
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .Err((500u16, "history summary query failed")),
+            }
+        }
     }
 
-    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
-        []
+    let until_in_full = false
+    let until_in_summary = false
+    let until_pos: Option<(u64, u32)> = .None
+    if until is .Some(usig) {
+        if has_local_blocks {
+            match try resolve_sig_offlock(hist_lock, usig, true) {
+                .Ok(.Some((sl, _, rk, _, _))) => {
+                    if sl >= local_first {
+                        until_in_full = true
+                        until_pos = .Some((sl, rk))
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .Err((500u16, "history signatures query failed")),
+            }
+        }
+        if !until_in_full && has_summaries {
+            match try history.find_tx_summary_offlock(sum_vols.view_of(), usig) {
+                .Ok(.Some(row)) => {
+                    until_in_summary = true
+                    until_pos = .Some((row.slot, row.place))
+                },
+                .Ok(.None) => {},
+                .Err(_) => return .Err((500u16, "history summary query failed")),
+            }
+        }
+    }
+
+    let before_is_local = before_in_full || before_in_summary
+    let until_is_local = until_in_full || until_in_summary
+    let empty_cursor_range: bool = match (before_pos, until_pos) {
+        (.Some((bsl, bpl)), .Some((usl, upl))) => bsl < usl || (bsl == usl && bpl <= upl),
+        _ => false,
+    }
+
+    let local_entries: Vec<codec.JsonValue> = []
+    if !empty_cursor_range && limit > 0u64 {
+        // 1. Full history entries (skip when `before` already points into older summary rows or unknown older server).
+        if has_local_blocks && !before_in_summary && (before.is_none() || before_in_full) {
+            let full_until: Option<codec.Signature> = if until_in_full { until } else { .None }
+            let page_res = hist_lock.with_mutex { mut hist =>
+                try hist.signatures_for_address_include_unverified(addr, before, full_until, limit)
+            }
+            match move page_res {
+                .Ok(page) => {
+                    let full_json = sig_entries_to_json(page.entries.view_of())
+                    for fi in 0u64..full_json.len() {
+                        local_entries.push(rpc_chain.json_clone(full_json[fi]))
+                    }
+                },
+                .Err(history.HistoryError.InvalidCursor { msg }) => return .Err((400u16, msg)),
+                .Err(_) => return .Err((500u16, "history signatures query failed")),
+            }
+        }
+        // 2. Continue seamlessly into local summary rows 100% OFF `hist_lock` (strictly `< local_first` when full blocks exist!).
+        if local_entries.len() < limit && !until_in_full && has_summaries && (before.is_none() || before_is_local) {
+            let rem = limit - local_entries.len()
+            let max_slot_excl: Option<u64> = if has_local_blocks { .Some(local_first) } else { .None }
+            let sum_before: Option<(u64, u32)> = if before_in_summary { before_pos } else { .None }
+            let sum_until: Option<(u64, u32)> = if until_in_summary { until_pos } else { .None }
+            let sum_entries = match try history.signatures_for_address_summaries_offlock(
+                sum_vols.view_of(),
+                addr,
+                max_slot_excl,
+                sum_before,
+                sum_until,
+                rem,
+            ) {
+                .Ok(es) => move es,
+                .Err(_) => return .Err((500u16, "history summary signatures query failed")),
+            }
+            let sum_json = rpc_chain.summary_addr_entries_to_state_json(sum_entries.view_of())
+            for si in 0u64..sum_json.len() {
+                local_entries.push(rpc_chain.json_clone(sum_json[si]))
+            }
+        }
+    }
+
+    let has_local = has_local_blocks || oldest_sum.is_some()
+    let eff_local_first: u64 = match (has_local_blocks, oldest_sum) {
+        (true, .Some(os)) => std.num.min(local_first, os),
+        (true, .None) => local_first,
+        (false, .Some(os)) => os,
+        (false, .None) => 0u64,
+    }
+    let local_indexed_since: Option<u64> = if has_local {
+        .Some(eff_local_first)
+    } else if snap_slot > 0u64 {
+        .Some(snap_slot)
     } else {
-        let page_res = hist_lock.with_mutex { mut hist =>
-            try hist.signatures_for_address_include_unverified(addr, before, until, limit)
-        }
-        match move page_res {
-            .Ok(page) => sig_entries_to_json(page.entries.view_of()),
-            .Err(history.HistoryError.InvalidCursor { msg }) => return .Err((400u16, msg)),
-            .Err(_) => return .Err((500u16, "history signatures query failed")),
-        }
+        .None
     }
-
-    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if snap_slot > 0u64 { .Some(snap_slot) } else { .None }
     let rest_res = rpc_chain.older_stitch_rest_signatures(
         addr,
         move local_entries,
         head_slot,
         local_indexed_since,
         has_local,
-        local_first,
+        eff_local_first,
         before,
         before_is_local,
         until,
@@ -758,6 +894,88 @@ pub fn forward_mt_rest_older(
     rest_error(502u16, "older history service returned HTTP ${resp.status} (${label})", req_headers)
 }
 
+/// Single-threaded REST `GET /state/signatures/:address` & `GET /state/address/:address`
+/// shared core with `HISTORY_OLDER_URL` stitching (uses Net-only transport so
+/// `StateServer.handle_http_request` keeps its `{ Fs, Net }` signature).
+pub fn sync_signatures_with_older(
+    mut s: StateServer,
+    addr_str: str,
+    query: str,
+) -> Result<(u16, codec.JsonValue), (u16, str)> needs { std.sys.Fs, std.sys.Net } {
+    let older = rpc_chain.HistoryOlderClient.from_url(s.config.history_older_url)
+
+    let .Ok(addr) = try codec.key_from_base58(addr_str.trim()) else {
+        return .Err((400u16, "invalid Solana address"))
+    }
+    let (limit, before, until) = match parse_signatures_query(query) {
+        .Ok(q) => q,
+        .Err(msg) => return .Err((400u16, msg)),
+    }
+
+    let has_local_blocks = rpc_chain.history_has_local_blocks(s.rpc_ctx.hist)
+    let local_first = s.rpc_ctx.hist.first_available_slot()
+    let oldest_sum = s.rpc_ctx.hist.oldest_summary_slot()
+    let has_local = has_local_blocks || oldest_sum.is_some()
+    let eff_local_first: u64 = match (has_local_blocks, oldest_sum) {
+        (true, .Some(os)) => std.num.min(local_first, os),
+        (true, .None) => local_first,
+        (false, .Some(os)) => os,
+        (false, .None) => 0u64,
+    }
+    let snap = s.rpc_ctx.store.exact_slot()
+    let local_indexed_since: Option<u64> = if has_local {
+        .Some(eff_local_first)
+    } else if snap > 0u64 {
+        .Some(snap)
+    } else {
+        .None
+    }
+
+    if !older.is_enabled() {
+        let (items, _, _) = match try rpc_chain.build_state_signature_items_with_summaries(addr, before, until, limit, false, mut s.rpc_ctx.hist) {
+            .Ok(t) => move t,
+            .Err(history.HistoryError.InvalidCursor { msg }) => return .Err((400u16, msg)),
+            .Err(_) => return .Err((500u16, "history signatures query failed")),
+        }
+        let indexed_since: codec.JsonValue = match local_indexed_since {
+            .Some(sl) => .Uint(sl),
+            .None => .Null,
+        }
+        let payload: codec.JsonValue = .Object([
+            ("slot", .Uint(s.head_slot())),
+            ("complete", .Bool(false)),
+            ("indexedSince", move indexed_since),
+            ("signatures", .Array(move items)),
+        ])
+        return .Ok((200u16, move payload))
+    }
+
+    let (local_entries, before_is_local, until_is_local): (Vec<codec.JsonValue>, bool, bool) = if !has_local || limit == 0u64 {
+        ([], false, false)
+    } else {
+        match try rpc_chain.build_state_signature_items_with_summaries(addr, before, until, limit, true, mut s.rpc_ctx.hist) {
+            .Ok(triple) => move triple,
+            .Err(history.HistoryError.InvalidCursor { msg }) => return .Err((400u16, msg)),
+            .Err(_) => return .Err((500u16, "history signatures query failed")),
+        }
+    }
+    let rest_res = rpc_chain.older_stitch_rest_signatures_net(
+        addr,
+        move local_entries,
+        s.head_slot(),
+        local_indexed_since,
+        has_local,
+        eff_local_first,
+        before,
+        before_is_local,
+        until,
+        until_is_local,
+        limit,
+        older,
+    )
+    .Ok((rest_res.status, rest_res.body))
+}
+
 /// Single-threaded REST `GET /state/signatures/:address` helper with `HISTORY_OLDER_URL` stitching
 /// (uses Net-only transport so `StateServer.handle_http_request` keeps its `{ Fs, Net }` signature).
 pub fn handle_state_get_signatures_sync_with_older(
@@ -766,73 +984,8 @@ pub fn handle_state_get_signatures_sync_with_older(
     query: str,
     req_headers: [(str, str)],
 ) -> http.HttpResponse needs { std.sys.Fs, std.sys.Net } {
-    let older = rpc_chain.HistoryOlderClient.from_url(s.config.history_older_url)
-
-    let .Ok(addr) = try codec.key_from_base58(addr_str.trim()) else {
-        return rest_error(400u16, "invalid Solana address", req_headers)
+    match sync_signatures_with_older(mut s, addr_str, query) {
+        .Ok((status, body)) => rest_json_response(status, body, "no-store", req_headers),
+        .Err((status, why)) => rest_error(status, why, req_headers),
     }
-    let (limit, before, until) = match parse_signatures_query(query) {
-        .Ok(q) => q,
-        .Err(msg) => return rest_error(400u16, msg, req_headers),
-    }
-
-    if !older.is_enabled() {
-        let page = match try s.rpc_ctx.hist.signatures_for_address_include_unverified(addr, before, until, limit) {
-            .Ok(p) => p,
-            .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg, req_headers),
-            .Err(_) => return rest_error(500u16, "history signatures query failed", req_headers),
-        }
-        let snap = s.rpc_ctx.store.exact_slot()
-        let indexed_since: codec.JsonValue = if snap > 0u64 { .Uint(snap) } else { .Null }
-        let payload: codec.JsonValue = .Object([
-            ("slot", .Uint(s.head_slot())),
-            ("complete", .Bool(false)),
-            ("indexedSince", move indexed_since),
-            ("signatures", .Array(sig_entries_to_json(page.entries.view_of()))),
-        ])
-        return rest_json_response(200u16, payload, "no-store", req_headers)
-    }
-
-    let has_local = rpc_chain.history_has_local_blocks(s.rpc_ctx.hist)
-    let local_first = s.rpc_ctx.hist.first_available_slot()
-    let before_is_local = false
-    if before is .Some(bsig) && has_local {
-        if (try s.rpc_ctx.hist.find_tx_slot_and_rank(bsig, true)) is .Ok(.Some((bslot, _, _))) {
-            before_is_local = bslot >= local_first
-        }
-    }
-    let until_is_local = false
-    if until is .Some(usig) && has_local {
-        if (try s.rpc_ctx.hist.find_tx_slot_and_rank(usig, true)) is .Ok(.Some((uslot, _, _))) {
-            until_is_local = uslot >= local_first
-        }
-    }
-
-    let local_entries: Vec<codec.JsonValue> = if !has_local || ((before is .Some(_)) && !before_is_local) || limit == 0u64 {
-        []
-    } else {
-        match try s.rpc_ctx.hist.signatures_for_address_include_unverified(addr, before, until, limit) {
-            .Ok(page) => sig_entries_to_json(page.entries.view_of()),
-            .Err(history.HistoryError.InvalidCursor { msg }) => return rest_error(400u16, msg, req_headers),
-            .Err(_) => return rest_error(500u16, "history signatures query failed", req_headers),
-        }
-    }
-
-    let snap = s.rpc_ctx.store.exact_slot()
-    let local_indexed_since: Option<u64> = if has_local { .Some(local_first) } else if snap > 0u64 { .Some(snap) } else { .None }
-    let rest_res = rpc_chain.older_stitch_rest_signatures_net(
-        addr,
-        move local_entries,
-        s.head_slot(),
-        local_indexed_since,
-        has_local,
-        local_first,
-        before,
-        before_is_local,
-        until,
-        until_is_local,
-        limit,
-        older,
-    )
-    rest_json_response(rest_res.status, rest_res.body, "no-store", req_headers)
 }

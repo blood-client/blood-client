@@ -44,7 +44,7 @@ pub enum RpcTarget {
 }
 
 /// Complete list of supported HTTP JSON-RPC 2.0 methods advertised on `GET /` / `GET /rpc`.
-pub const SUPPORTED_HTTP_METHODS: [str; 72] = [
+pub const SUPPORTED_HTTP_METHODS: [str; 73] = [
     "getHealth",
     "getVersion",
     "getGenesisHash",
@@ -63,6 +63,7 @@ pub const SUPPORTED_HTTP_METHODS: [str; 72] = [
     "getTransactionCount",
     "getInflationGovernor",
     "getInflationRate",
+    "getInflationReward",
     "getSupply",
     "getStakeMinimumDelegation",
     "getStakeActivation",
@@ -143,12 +144,12 @@ pub const WS_SUBSCRIPTION_METHODS: [str; 20] = [
     "bloodSpecUnsubscribe",
 ]
 
-/// Routes EVERY ONE of the 72 supported HTTP methods, 2 explicitly refused methods
-/// (`getInflationReward`, `getLargestAccounts`), and 20 WebSocket subscription methods
+/// Routes EVERY ONE of the 73 supported HTTP methods, 1 explicitly refused method
+/// (`getLargestAccounts`), and 20 WebSocket subscription methods
 /// to its authoritative workspace package.
 pub fn classify_rpc_method(method: str) -> RpcTarget {
     // Explicitly refused per docs/rpc.md Section 11 (must always return -32601).
-    if method == "getInflationReward" || method == "getLargestAccounts" {
+    if method == "getLargestAccounts" {
         return .ExplicitlyRefused
     }
 
@@ -191,6 +192,7 @@ pub fn classify_rpc_method(method: str) -> RpcTarget {
         || method == "getTransactionCount"
         || method == "getInflationGovernor"
         || method == "getInflationRate"
+        || method == "getInflationReward"
         || method == "getClusterNodes"
         || method == "getRecentPerformanceSamples"
         || method == "getMaxRetransmitSlot"
@@ -513,8 +515,6 @@ priv fn dispatch_rpc_method(
         .ExplicitlyRefused => {
             let msg = if method == "getLargestAccounts" {
                 "getLargestAccounts is not available on this node: it does not order the accounts by their lamports"
-            } else if method == "getInflationReward" {
-                "getInflationReward is not available on this node: rewards are not in the blocks that it records"
             } else {
                 "Method not found: $method"
             }
@@ -561,6 +561,22 @@ priv fn dispatch_rpc_method(
             return maybe_attach_proof(mut s, method, params, move base_resp, "blood-state", want_proof, now_ms)
         },
         .Chain => {
+            if method == "getInflationReward" {
+                let ctx = s.light_chain_context(now_ms)
+                let res = try rpc_chain.rpc_get_inflation_reward_net(
+                    clone_json(params),
+                    s.rpc_ctx.hist,
+                    s.rpc_ctx.exact,
+                    s.rpc_ctx.bank_state,
+                    ctx,
+                    s.config.replay_url,
+                )
+                let (base_resp, source): (codec.JsonValue, str) = match move res {
+                    .Ok(val) => (make_rpc_result(clone_json(id), val, .None), chain_method_source(method)),
+                    .Err(err) => (make_rpc_error(clone_json(id), err.code, err.message, err.data), "blood-state"),
+                }
+                return maybe_attach_proof(mut s, method, params, move base_resp, source, want_proof, now_ms)
+            }
             let needs_full_ctx = method == "getRecentPrioritizationFees"
                 || method == "getPriorityFeeEstimate"
                 || method == "blood_getPriorityFees"
@@ -765,10 +781,18 @@ priv fn dispatch_proof_rpc(
                 source: "blood-proof",
                 proof_tier: .Some(proof.PROOF_TIER_L1),
             },
-            .Err(err) => RpcDispatchResult {
-                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
-                source: "blood-proof",
-                proof_tier: .None,
+            .Err(err) => {
+                let err_data: Option<codec.JsonValue> = match err {
+                    .AccountUnknown { pubkey } => .Some(.Object([
+                        ("staleAccounts", .Array([.Str(codec.key_to_base58(pubkey))])),
+                    ])),
+                    _ => .None,
+                }
+                RpcDispatchResult {
+                    response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), err_data),
+                    source: "blood-proof",
+                    proof_tier: .None,
+                }
             },
         }
     }
@@ -795,10 +819,18 @@ priv fn dispatch_proof_rpc(
                 source: "blood-proof",
                 proof_tier: .Some(proof.PROOF_TIER_L1),
             },
-            .Err(err) => RpcDispatchResult {
-                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
-                source: "blood-proof",
-                proof_tier: .None,
+            .Err(err) => {
+                let err_data: Option<codec.JsonValue> = match err {
+                    .AccountUnknown { pubkey } => .Some(.Object([
+                        ("staleAccounts", .Array([.Str(codec.key_to_base58(pubkey))])),
+                    ])),
+                    _ => .None,
+                }
+                RpcDispatchResult {
+                    response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), err_data),
+                    source: "blood-proof",
+                    proof_tier: .None,
+                }
             },
         }
     }
@@ -818,10 +850,17 @@ priv fn dispatch_proof_rpc(
                 proof_tier: .None,
             }
         }
+        let .Some(signer) = s.proof_signer else {
+            return RpcDispatchResult {
+                response: make_rpc_error(id, proof.proof_error_rpc_code(.SignerUnavailable), proof_error_message(.SignerUnavailable), .None),
+                source: "blood-proof",
+                proof_tier: .None,
+            }
+        }
         let acct_state = s.read_exact_account_state(pk)
         let anchor_store = clone_proof_store_window(s.proof_store, acct_state.slot)
         let acct_res = try proof.prove_account_tier2_json(
-            s.proof_signer,
+            signer,
             pk,
             acct_state,
             anchor_store,
@@ -834,10 +873,18 @@ priv fn dispatch_proof_rpc(
                 source: "blood-proof",
                 proof_tier: .Some(proof.PROOF_TIER_ATTESTATION),
             },
-            .Err(err) => RpcDispatchResult {
-                response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), .None),
-                source: "blood-proof",
-                proof_tier: .None,
+            .Err(err) => {
+                let err_data: Option<codec.JsonValue> = match err {
+                    .AccountUnknown { pubkey } => .Some(.Object([
+                        ("staleAccounts", .Array([.Str(codec.key_to_base58(pubkey))])),
+                    ])),
+                    _ => .None,
+                }
+                RpcDispatchResult {
+                    response: make_rpc_error(id, proof.proof_error_rpc_code(err), proof_error_message(err), err_data),
+                    source: "blood-proof",
+                    proof_tier: .None,
+                }
             },
         }
     }
@@ -875,26 +922,33 @@ priv fn maybe_attach_proof(
     let proof_pair: Option<(codec.JsonValue, str)> = .None
 
     if method == "getBalance" || method == "getAccountInfo" {
-        if json_index(params, 0) is .Some(.Str(pk_s)) {
-            if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
-                let st = s.read_exact_account_state(pk)
-                let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
-                if (try proof.prove_account_tier2_json(s.proof_signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
-                    proof_pair = .Some((move pv, proof.PROOF_TIER_ATTESTATION))
+        if s.proof_signer is .Some(signer) {
+            if json_index(params, 0) is .Some(.Str(pk_s)) {
+                if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
+                    let st = s.read_exact_account_state(pk)
+                    let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
+                    if (try proof.prove_account_tier2_json(signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
+                        proof_pair = .Some((move pv, proof.PROOF_TIER_ATTESTATION))
+                    }
                 }
             }
         }
     } else if method == "getMultipleAccounts" {
-        if json_index(params, 0) is .Some(.Array(pk_items)) {
-            let receipts: Vec<codec.JsonValue> = []
-            let all_ok = true
-            for i in 0u64..pk_items.len() {
-                if pk_items[i].as_str() is .Some(pk_s) {
-                    if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
-                        let st = s.read_exact_account_state(pk)
-                        let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
-                        if (try proof.prove_account_tier2_json(s.proof_signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
-                            receipts.push(move pv)
+        if s.proof_signer is .Some(signer) {
+            if json_index(params, 0) is .Some(.Array(pk_items)) {
+                let receipts: Vec<codec.JsonValue> = []
+                let all_ok = true
+                for i in 0u64..pk_items.len() {
+                    if pk_items[i].as_str() is .Some(pk_s) {
+                        if (try codec.key_from_base58(pk_s.trim())) is .Ok(pk) {
+                            let st = s.read_exact_account_state(pk)
+                            let anchor_store = clone_proof_store_window(s.proof_store, st.slot)
+                            if (try proof.prove_account_tier2_json(signer, pk, st, anchor_store, s.active_bls, now_ms)) is .Ok(pv) {
+                                receipts.push(move pv)
+                            } else {
+                                all_ok = false
+                                break
+                            }
                         } else {
                             all_ok = false
                             break
@@ -903,14 +957,11 @@ priv fn maybe_attach_proof(
                         all_ok = false
                         break
                     }
-                } else {
-                    all_ok = false
-                    break
                 }
-            }
-            if all_ok && !receipts.is_empty() {
-                let batch_proof = proof.build_multiple_accounts_proof_json(s.proof_signer, move receipts)
-                proof_pair = .Some((move batch_proof, proof.PROOF_TIER_ATTESTATION))
+                if all_ok && !receipts.is_empty() {
+                    let batch_proof = proof.build_multiple_accounts_proof_json(signer, move receipts)
+                    proof_pair = .Some((move batch_proof, proof.PROOF_TIER_ATTESTATION))
+                }
             }
         }
     } else if method == "getTransaction" {
@@ -977,6 +1028,7 @@ pub fn proof_error_message(err: proof.ProofError) -> str {
             let pk = codec.key_to_base58(pubkey)
             "Account state for $pk is not known exactly yet"
         },
+        .SignerUnavailable => "proof signing key not configured",
         .VerificationFailed { msg } => msg.clone(),
     }
 }

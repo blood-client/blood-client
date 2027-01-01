@@ -31,6 +31,21 @@ priv fn same_mint_deltas(a: Map<codec.Key, Map<MintHolderKey, i64>>, b: Map<code
     true
 }
 
+priv fn same_mint_owner_deltas(a: Map<codec.Key, Map<MintOwnerKey, i64>>, b: Map<codec.Key, Map<MintOwnerKey, i64>>) -> bool {
+    if a.len() != b.len() { return false }
+    let ks = a.keys_view()
+    let vs = a.values_view()
+    for i in 0u64..ks.len() {
+        let .Some(other) = b.get_view(ks[i]) else { return false }
+        if other.len() != vs[i].len() { return false }
+        let ps = vs[i].keys_view()
+        for j in 0u64..ps.len() {
+            if other.lookup(ps[j]) != vs[i].lookup(ps[j]) { return false }
+        }
+    }
+    true
+}
+
 priv fn same_index_views(a: IndexSnapshotView, b: IndexSnapshotView) -> bool {
     if a.slot != b.slot || a.total_supply != b.total_supply || a.version != b.version { return false }
     for fi in 0u64..a.shards.len() {
@@ -45,6 +60,17 @@ priv fn same_index_views(a: IndexSnapshotView, b: IndexSnapshotView) -> bool {
             if !same { return false }
         }
     }
+    for si in 0u64..a.mint_owner_shards.len() {
+        if a.mint_owner_incomplete[si] != b.mint_owner_incomplete[si] { return false }
+        let same = match a.mint_owner_shards[si] {
+            .Some(m) => match b.mint_owner_shards[si] {
+                .Some(n) => m.file_name == n.file_name && m.pages.len() == n.pages.len() && m.entry_count == n.entry_count,
+                .None => false,
+            },
+            .None => b.mint_owner_shards[si].is_none(),
+        }
+        if !same { return false }
+    }
     let overlays = match a.overlay {
         .Some(o) => match b.overlay {
             .Some(p) => o.slot == p.slot && o.changed.len() == p.changed.len(),
@@ -58,6 +84,7 @@ priv fn same_index_views(a: IndexSnapshotView, b: IndexSnapshotView) -> bool {
         && same_prefix_deltas(a.delta_program_accounts, b.delta_program_accounts)
         && same_prefix_deltas(a.delta_fields, b.delta_fields)
         && same_mint_deltas(a.delta_mint_holders, b.delta_mint_holders)
+        && same_mint_owner_deltas(a.delta_mint_owners, b.delta_mint_owners)
 }
 
 priv fn next_index_random(mut state: u64) -> u64 {

@@ -525,13 +525,14 @@ test "Phase B emits exact 40-byte and 48-byte index spill records" {
         }
         assert saw_tok_prog
 
-        // Family 3 (mint_holders): 48 bytes = mint[32] || amount_u64_le[8] || tok_p8_le[8]
+        // Family 3 (mint_holders + owners): 80 bytes = mint[32] || amount_u64_le[8] || tok_p8_le[8] || owner[32]
         let f3_path = idx_spill_path(idx_spills, index.INDEX_FAMILY_MINT, index.index_shard_of_key(mint))
         let f3 = std.sys.Fs.read(f3_path)?
-        assert f3.len() == 48u64
+        assert f3.len() == 80u64
         assert copy_key_at(f3.view_of(), 0u64) == mint
         assert std.bytes.load_u64_le(f3.view_of(), 32u64) == 987_654_321u64
         assert std.bytes.load_u64_le(f3.view_of(), 40u64) == tok_p8
+        assert copy_key_at(f3.view_of(), 48u64) == owner
 
         // Family 4 (fields): all 3 fixed-offset stake keys (`field_list_keys_for_account`)
         let expected_fks = index.field_list_keys_for_account(codec.STAKE_PROGRAM_ID, stake_data.view_of())
@@ -579,6 +580,12 @@ test "Phase B emits exact 40-byte and 48-byte index spill records" {
         assert by_del.len() == 1u64 && by_del[0].0 == k_tok
         let by_mint = reopened_idx.holders_by_mint(store2, mint, 10u64)?
         assert by_mint.len() == 1u64 && by_mint[0].0 == k_tok && by_mint[0].1 == 987_654_321u64
+        assert reopened_idx.has_mint_owners_for_shard(index.index_shard_of_key(mint))
+        let mint_entries = reopened_idx.snapshot_view().mint_entries(mint, 10u64, 0u64)?
+        assert mint_entries.has_all_owners
+        assert mint_entries.filled == 1u64 && mint_entries.items.len() == 1u64
+        assert mint_entries.items[0].amount == 987_654_321u64
+        assert mint_entries.items[0].owner == .Some(owner)
         let (stake_rows, _) = reopened_idx.program_accounts(store2, index.ProgramQuery {
             program: codec.STAKE_PROGRAM_ID,
             filters: [index.AccountFilter.Memcmp { offset: 12u64, bytes: staker.bytes.to_vec() }],
@@ -1258,6 +1265,8 @@ test "fastload_file_streaming: full-base reload increments index generations and
         let mint1_sh = index.index_shard_of_key(mint1)
         let .Some(m1_meta) = idx_store.shard_meta_cloned(index.INDEX_FAMILY_MINT, mint1_sh) else { assert false; return }
         assert m1_meta.generation == 1u64
+        assert idx_store.has_mint_owners_for_shard(mint1_sh)
+        assert idx_store.mint_owner_shard_meta_cloned(mint1_sh) is .Some(_)
 
         // Plant a stale orphan generation file on disk to verify `compute_next_index_generations`
         // skips past both live AND on-disk generations (`max(live, on_disk) + 1`).

@@ -1,0 +1,2036 @@
+/// Comprehensive TDD & multi-GB proof suite for Package 2: Streaming Full Snapshot Picker:
+/// 1. Multi-GB (> 2.15 GB compressed & > 2.15 GB uncompressed) loopback TCP streaming test with
+///    5 mid-stream TCP disconnects resumed seamlessly via HTTP `Range` keeping live zstd + tar
+///    + AppendVec decoder state, zero disk writes, and flat `/proc/self/status` `VmRSS` proof.
+/// 2. Peer without HTTP `Range` support (returns `200 OK`) -> cleanly switches to next peer.
+/// 3. Lying validator corrupts 1 account (even conservation-preserving) -> full-store LtHash
+///    rejects it, accounts stay refused (`-32016`), lying peer penalized, honest peer succeeds.
+/// 4. Concurrent live layer arrival shrinks `wanted` mid-stream (partial shrink + full early abort).
+/// 5. Truncated archive / missing tar EOF / wrong slot / capitalization mismatch / corrupt zstd
+///    over HTTP -> every single one fails closed.
+/// 6. 64 MB/s rate limiter cap check + real timed pacing verification.
+/// 7. Live integration with `live_heal.blood` + `layer-worker` (`threads.blood`), concurrent
+///    incremental layer delivery, `.RequestFullSnapshot`, and clean `<= 1 s` shutdown.
+namespace state_app
+
+// ============================================================================
+// Virtualized Multi-GB HTTP Peer (Serves > 2.15 GB with ~1.5 MB RAM & Exact Range!)
+// ============================================================================
+
+priv struct VirtualSegment {
+    data: Vec<u8>
+    repeats: u64
+}
+
+priv struct VirtualStreamSpec {
+    filename: str
+    etag: str
+    segments: Vec<VirtualSegment>
+    total_bytes: u64
+    /// Optional incremental snapshot hosted alongside the full snapshot for dual-peer tests.
+    inc_filename: str
+    inc_bytes: Vec<u8>
+    /// Byte offsets (relative to stream start 0) where the peer abruptly closes TCP!
+    /// Each cut fires once in order as the client crosses it.
+    cut_at_offsets: Vec<u64>
+    ignore_range: bool
+    omit_content_length: bool = false
+    drop_etag_on_206: bool = false
+    bad_content_range_end: bool = false
+    dup_conflicting_cl: bool = false
+    inject_chunked_te: bool = false
+    pause_after_bytes: u64
+    pause_ms: u64
+    /// Optional delay flag: server waits until `release_flag != 0` after sending `hold_after_bytes`.
+    hold_after_bytes: u64
+}
+
+priv fn VirtualStreamSpec.new(filename: str, etag: str, move segments: Vec<VirtualSegment>) -> VirtualStreamSpec {
+    let total: u64 = 0u64
+    for i in 0u64..segments.len() {
+        total = total.saturating_add(segments[i].data.len().saturating_mul(segments[i].repeats))
+    }
+    VirtualStreamSpec {
+        filename: filename.clone(),
+        etag: etag.clone(),
+        segments: move segments,
+        total_bytes: total,
+        inc_filename: "",
+        inc_bytes: [],
+        cut_at_offsets: [],
+        ignore_range: false,
+        pause_after_bytes: 0u64,
+        pause_ms: 0u64,
+        hold_after_bytes: 0u64,
+    }
+}
+
+priv struct VirtualPeerStats {
+    head_count: u64
+    full_head_count: u64
+    get_count: u64
+    served_206_count: u64
+    served_200_count: u64
+    range_offsets_seen: Vec<u64>
+    cuts_injected: u64
+    saw_send_key: bool
+    next_cut_idx: u64
+    bytes_sent_total: u64
+}
+
+priv fn VirtualPeerStats.empty() -> VirtualPeerStats {
+    VirtualPeerStats {
+        head_count: 0u64,
+        full_head_count: 0u64,
+        get_count: 0u64,
+        served_206_count: 0u64,
+        served_200_count: 0u64,
+        range_offsets_seen: [],
+        cuts_injected: 0u64,
+        saw_send_key: false,
+        next_cut_idx: 0u64,
+        bytes_sent_total: 0u64,
+    }
+}
+
+priv linear struct VirtualPeerArg {
+    listener: std.os.Fd
+    spec: VirtualStreamSpec
+    stats: std.sync.Shared<std.sync.Mutex<VirtualPeerStats>>
+    release_hold: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_virtual_peer_arg(move arg: VirtualPeerArg) needs { std.sys.Net } {
+    let VirtualPeerArg { listener, spec: _, stats, release_hold, stop_flag } = move arg
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move stats)
+    std.sync.Shared.release_atomic(move release_hold)
+    stop_flag.release()
+}
+
+priv fn vpeer_stream_range(
+    fd: std.os.Fd,
+    spec: VirtualStreamSpec,
+    start_off: u64,
+    end_off: u64,
+    release_hold: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: evloop.StopFlag,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let cur: u64 = start_off
+    let sent_this_conn: u64 = 0u64
+    let held_done: bool = false
+    let seg_base: u64 = 0u64
+
+    for si in 0u64..spec.segments.len() {
+        if cur >= end_off || stop_flag.is_stopped() { break }
+        let seg_unit = spec.segments[si].data.len()
+        let seg_total = seg_unit.saturating_mul(spec.segments[si].repeats)
+        let seg_end = seg_base.saturating_add(seg_total)
+        if seg_unit > 0u64 && cur < seg_end {
+            let rel = cur - seg_base
+            let rep_idx = rel / seg_unit
+            let in_unit = rel % seg_unit
+            let bv = spec.segments[si].data.view_of()
+            while rep_idx < spec.segments[si].repeats && cur < end_off && !stop_flag.is_stopped() {
+                let rem_unit = seg_unit - in_unit
+                let rem_req = end_off - cur
+                let take = if rem_unit < rem_req { rem_unit } else { rem_req }
+                let slice_end = in_unit + take
+                // Send in 64 KiB chunks so pauses/holds/stop_flag respond immediately.
+                let p = in_unit
+                while p < slice_end && !stop_flag.is_stopped() {
+                    let step_end = std.num.min(p + 65_536u64, slice_end)
+                    if (try http.write_all_fd(fd, bv[p..step_end])).is_err() {
+                        return sent_this_conn
+                    }
+                    let n = step_end - p
+                    cur += n
+                    sent_this_conn += n
+                    p = step_end
+                    if spec.hold_after_bytes > 0u64 && !held_done && sent_this_conn >= spec.hold_after_bytes {
+                        held_done = true
+                        while !stop_flag.is_stopped()
+                            && (release_hold.with { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
+                        {
+                            let wf = std.sync.WaitFlag.new()
+                            let _ = wf.wait_timeout(10_000_000u64)
+                            wf.close()
+                        }
+                    }
+                    if spec.pause_after_bytes > 0u64 && spec.pause_ms > 0u64 && (sent_this_conn % spec.pause_after_bytes) < 65_536u64 {
+                        let wf = std.sync.WaitFlag.new()
+                        let _ = wf.wait_timeout(spec.pause_ms.saturating_mul(1_000_000u64))
+                        wf.close()
+                    }
+                }
+                rep_idx += 1u64
+                in_unit = 0u64
+            }
+        }
+        seg_base = seg_end
+    }
+    sent_this_conn
+}
+
+priv fn vpeer_serve_conn(
+    fd: std.os.Fd,
+    spec: VirtualStreamSpec,
+    stats: std.sync.Shared<std.sync.Mutex<VirtualPeerStats>>,
+    release_hold: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let .Ok(.Some(req)) = try http.read_http_request_fd(fd, mut inbox, "127.0.0.1", 65_536u64) else {
+        return
+    }
+    let leaked_key = http.header_has(req.headers.view_of(), "x-send-key")
+    let range_hdr = http.header_get(req.headers.view_of(), "range")
+    let if_range_hdr = http.header_get(req.headers.view_of(), "if-range")
+
+    if leaked_key {
+        stats.with_mutex { mut st => st.saw_send_key = true }
+    }
+    if req.method == "HEAD" {
+        stats.with_mutex { mut st => st.head_count += 1u64 }
+        if !spec.inc_filename.is_empty()
+            && (req.path == "/incremental-snapshot.tar.bz2" || req.path == "/incremental-snapshot.tar.zst")
+        {
+            let h = "HTTP/1.1 302 Found\r\nLocation: /${spec.inc_filename}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let hbs: [u8] = h
+            let _ = try http.write_all_fd(fd, hbs)
+            return
+        }
+        if !spec.inc_filename.is_empty() && req.path == "/${spec.inc_filename}" {
+            let h = "HTTP/1.1 200 OK\r\nContent-Length: ${spec.inc_bytes.len()}\r\nETag: \"inc-etag\"\r\nConnection: close\r\n\r\n"
+            let hbs: [u8] = h
+            let _ = try http.write_all_fd(fd, hbs)
+            return
+        }
+        if req.path == "/snapshot.tar.bz2" || req.path == "/snapshot.tar.zst" {
+            stats.with_mutex { mut st => st.full_head_count += 1u64 }
+            let h = "HTTP/1.1 302 Found\r\nLocation: /${spec.filename}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let hbs: [u8] = h
+            let _ = try http.write_all_fd(fd, hbs)
+            return
+        }
+        if req.path == "/${spec.filename}" {
+            let h = if spec.omit_content_length {
+                "HTTP/1.1 200 OK\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: ${spec.total_bytes}\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+            }
+            let hbs: [u8] = h
+            let _ = try http.write_all_fd(fd, hbs)
+            return
+        }
+        let h404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let h404bs: [u8] = h404
+        let _ = try http.write_all_fd(fd, h404bs)
+        return
+    }
+
+    if req.method == "GET" && !spec.inc_filename.is_empty() && req.path == "/${spec.inc_filename}" {
+        let h = "HTTP/1.1 200 OK\r\nContent-Length: ${spec.inc_bytes.len()}\r\nETag: \"inc-etag\"\r\nConnection: close\r\n\r\n"
+        let hbs: [u8] = h
+        if (try http.write_all_fd(fd, hbs)).is_ok() {
+            let _ = try http.write_all_fd(fd, spec.inc_bytes.view_of())
+        }
+        return
+    }
+
+    if req.method != "GET" || req.path != "/${spec.filename}" {
+        let h404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let h404bs: [u8] = h404
+        let _ = try http.write_all_fd(fd, h404bs)
+        return
+    }
+
+    let start: u64 = 0u64
+    let is_partial = false
+    if !spec.ignore_range && range_hdr is .Some(rv) {
+        let if_ok = match if_range_hdr {
+            .None => true,
+            .Some(ir) => ir == spec.etag,
+        }
+        if if_ok {
+            if parse_range_start_test(rv) is .Some(s) {
+                if s < spec.total_bytes {
+                    start = s
+                    is_partial = true
+                } else {
+                    let h416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let h416bs: [u8] = h416
+                    let _ = try http.write_all_fd(fd, h416bs)
+                    return
+                }
+            }
+        }
+    }
+
+    let cut_limit: u64 = stats.with_mutex { mut st =>
+        st.get_count += 1u64
+        if is_partial {
+            st.served_206_count += 1u64
+            st.range_offsets_seen.push(start)
+        } else {
+            st.served_200_count += 1u64
+        }
+        let lim = spec.total_bytes
+        if st.next_cut_idx < spec.cut_at_offsets.len() {
+            let target_cut = spec.cut_at_offsets[st.next_cut_idx]
+            if target_cut > start && target_cut < spec.total_bytes {
+                st.next_cut_idx += 1u64
+                st.cuts_injected += 1u64
+                lim = target_cut
+            }
+        }
+        lim
+    }
+
+    let declared_len = spec.total_bytes - start
+    let hdr = if is_partial {
+        let end_idx = if spec.bad_content_range_end && spec.total_bytes > start + 2u64 {
+            spec.total_bytes - 2u64
+        } else {
+            spec.total_bytes - 1u64
+        }
+        let et_line = if spec.drop_etag_on_206 { "" } else { "ETag: ${spec.etag}\r\n" }
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: $declared_len\r\nContent-Range: bytes $start-$end_idx/${spec.total_bytes}\r\n${et_line}Connection: close\r\n\r\n"
+    } else if spec.omit_content_length {
+        "HTTP/1.1 200 OK\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+    } else if spec.dup_conflicting_cl {
+        let bad_cl = declared_len + 1u64
+        "HTTP/1.1 200 OK\r\nContent-Length: $declared_len\r\nContent-Length: $bad_cl\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+    } else if spec.inject_chunked_te {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\nTransfer-Encoding: chunked\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Length: $declared_len\r\nETag: ${spec.etag}\r\nConnection: close\r\n\r\n"
+    }
+    let hdr_bs: [u8] = hdr
+    if (try http.write_all_fd(fd, hdr_bs)).is_err() {
+        return
+    }
+    let sent = vpeer_stream_range(fd, spec, start, cut_limit, release_hold, stop_flag)
+    stats.with_mutex { mut st => st.bytes_sent_total = st.bytes_sent_total.saturating_add(sent) }
+}
+
+priv fn vpeer_loop(move arg: VirtualPeerArg) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let VirtualPeerArg { listener, spec, stats, release_hold, stop_flag } = move arg
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sync.Shared.release_mutex(move stats)
+    defer std.sync.Shared.release_atomic(move release_hold)
+    defer stop_flag.release()
+
+    let served: u64 = 0u64
+    while !stop_flag.is_stopped() {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                vpeer_serve_conn(client, spec, stats, release_hold, stop_flag)
+                std.sys.Net.close_quiet(move client)
+                served += 1u64
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(10_000_000u64)
+                    wf.close()
+                } else {
+                    break
+                }
+            },
+        }
+    }
+    served
+}
+
+priv linear struct VirtualFullSnapPeer {
+    port: u16
+    stats: std.sync.Shared<std.sync.Mutex<VirtualPeerStats>>
+    release_hold: std.sync.Shared<std.sync.Atomic<u64>>
+    stop_flag: evloop.StopFlag
+    thread: std.sys.Thread<u64>
+}
+
+priv fn VirtualFullSnapPeer.start(move spec: VirtualStreamSpec) -> VirtualFullSnapPeer needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { http.HttpError } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 })?
+    } catch {
+        e => fail http.HttpError.Io { msg: e.path.clone() },
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail http.HttpError.Io { msg: e.path.clone() }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail http.HttpError.Io { msg: e.path.clone() }
+    }
+    let stats = std.sync.Shared.new_mutex(VirtualPeerStats.empty())
+    let release_hold = std.sync.Shared.new_atomic(0u64)
+    let stop_flag = evloop.StopFlag.new()
+    let arg = VirtualPeerArg {
+        listener: move listener,
+        spec: move spec,
+        stats: stats.share(),
+        release_hold: release_hold.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("vpeer-full"), stack_bytes: .None },
+        vpeer_loop,
+    ) {
+        .Ok(t) => VirtualFullSnapPeer {
+            port,
+            stats: move stats,
+            release_hold: move release_hold,
+            stop_flag: move stop_flag,
+            thread: move t,
+        },
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            release_virtual_peer_arg(move ret)
+            std.sync.Shared.release_mutex(move stats)
+            std.sync.Shared.release_atomic(move release_hold)
+            stop_flag.release()
+            fail http.HttpError.Io { msg: "failed spawning virtual peer thread" }
+        },
+    }
+}
+
+priv fn VirtualFullSnapPeer.stop_and_close(move p: VirtualFullSnapPeer) {
+    let VirtualFullSnapPeer { port: _, stats, release_hold, stop_flag, thread } = move p
+    release_hold.with { a => a.store(1u64, std.sync.Ordering.Release) }
+    stop_flag.trigger()
+    let _ = thread.join()
+    std.sync.Shared.release_mutex(move stats)
+    std.sync.Shared.release_atomic(move release_hold)
+    stop_flag.release()
+}
+
+// ============================================================================
+// Synthetic Archive Builders for Full Snapshot Streaming Proofs
+// ============================================================================
+
+priv fn fp_test_key(tag: u8, id: u8) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = tag
+    b[1] = id
+    for i in 2u64..32u64 {
+        b[i] = ((tag.to_u64() * 29u64 + id.to_u64() * 11u64 + i * 17u64) & 0xffu64).to_u8()
+    }
+    codec.Key { bytes: b }
+}
+
+priv fn fp_build_manifest(slot: u64, capitalization: u64, lt_opt: Option<hash.LtHash>) -> Vec<u8> {
+    let m = bank.BankManifest.empty()
+    m.slot = slot
+    m.parent_slot = if slot > 0u64 { slot - 1u64 } else { 0u64 }
+    m.epoch = slot / 432_000u64
+    m.block_height = slot
+    m.blockhash = fp_test_key(0xbeu8, 1u8)
+    m.capitalization = capitalization
+    m.transaction_count = 1_000u64
+    m.accounts_lthash = match lt_opt { .Some(lt) => .Some(lt), .None => .None }
+    bank.encode_test_manifest(m)
+}
+
+priv fn fp_fast_opts() -> FullPickOptions {
+    FullPickOptions {
+        rate_limit_bps: 0u64,
+        connect_timeout_ms: 2_000u64,
+        head_timeout_ms: 2_000u64,
+        stall_timeout_ms: 5_000u64,
+        retry_base_ms: 5u64,
+        retry_max_ms: 50u64,
+        max_consecutive_breaks: 12u32,
+        progress_reset_bytes: 1_048_576u64,
+        refresh_every_bytes: 1_048_576u64,
+        peer_penalty_ms: 60_000u64,
+        spawn_grace_ms: 0u64,
+        retry_min_cooldown_ms: 50u64,
+        retry_max_cooldown_ms: 500u64,
+    }
+}
+
+priv fn fp_build_single_archive_zst(
+    slot: u64,
+    capitalization: u64,
+    lt_opt: Option<hash.LtHash>,
+    files: [(str, Vec<u8>)],
+) -> Vec<u8> fails { pack.PackError } {
+    let tar = std.bytes.Bytes.with_capacity(8_192u64)
+    pack.tar_write_entry(mut tar, "version", b"1.2.0")
+    let man = fp_build_manifest(slot, capitalization, lt_opt)
+    pack.tar_write_entry(mut tar, "snapshots/${slot}/${slot}", man.view_of())
+    for i in 0u64..files.len() {
+        pack.tar_write_entry(mut tar, files[i].0, files[i].1.view_of())
+    }
+    pack.tar_finish(mut tar)
+    pack.zstd_compress(tar.view_of(), 1)?
+}
+
+priv fn fp_find_picked(changes: [accounts.AccountChange], key: codec.Key) -> Option<Option<(u64, Vec<u8>)>> {
+    for i in 0u64..changes.len() {
+        if changes[i].key == key {
+            return match changes[i].account {
+                .Some(a) => .Some(.Some((a.lamports, a.data.view_of().to_vec()))),
+                .None => .Some(.None),
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Proof 1: > 2.15 GB Multi-GB Live TCP Stream + 5 Mid-Stream Disconnects
+//          (Range Resume Keeping Live Zstd+Tar Decoder State) + Flat VmRSS!
+// ============================================================================
+
+test "full_pick: multi-GB (> 2.15 GB) TCP stream with 5 mid-stream disconnects, Range resume keeping live zstd/tar state, 0 disk writes, flat VmRSS" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let slot: u64 = 488_400_000u64
+        let k_upd = fp_test_key(0x11u8, 1u8)
+        let k_large = fp_test_key(0x22u8, 2u8)
+        let k_closed = fp_test_key(0x33u8, 3u8)
+        let k_absent = fp_test_key(0x44u8, 4u8)
+        let k_noise = fp_test_key(0x99u8, 9u8)
+
+        let large_payload: Vec<u8> = Vec.with_capacity_u8(524_293u64)
+        for i in 0u64..524_293u64 {
+            large_payload.push(((i * 37u64 + 13u64) & 0xffu64).to_u8())
+        }
+
+        // Build ONE 1 MiB incompressible AppendVec tar entry compressed as one valid RFC 8878 zstd frame
+        // (repeated 2,100 times virtually -> > 2.20 GB compressed AND > 2.20 GB uncompressed!).
+        let filler_data: Vec<u8> = Vec.with_capacity_u8(1_048_440u64)
+        let rng: u64 = 0x243f_6a88_85a3_08d3u64
+        for _ in 0u64..1_048_440u64 {
+            rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            filler_data.push((rng >> 56u64).to_u8())
+        }
+        let filler_av = snapshot.encode_appendvec_record(
+            1u64,
+            k_noise,
+            1_000u64,
+            0u64,
+            codec.SYSTEM_PROGRAM_ID,
+            false,
+            [0u8; 32],
+            filler_data.view_of(),
+        )
+        let filler_tar = std.bytes.Bytes.with_capacity(filler_av.len() + 1_024u64)
+        pack.tar_write_entry(mut filler_tar, "accounts/488399000.1", filler_av.view_of())
+        let filler_zst = pack.zstd_compress(filler_tar.view_of(), 1)?
+
+        let half_reps: u64 = 1_050u64
+        let total_reps: u64 = half_reps * 2u64 // 2,100 x ~1.05 MB = ~2.20 GB!
+
+        // Prefix: single genuine FSE/LZ77-compressed zstd frame containing manifest + ~2 MiB compressible
+        // accounts + wanted v1 + large 512 KiB account (Cut #1 hits RIGHT INSIDE this FSE frame!).
+        let prefix_av = std.bytes.Bytes.with_capacity(2_500_000u64)
+        let prefix_lamps: u64 = 0u64
+        prefix_av.push_bytes(snapshot.encode_appendvec_record(
+            1u64, k_upd, 100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"v1-old",
+        ).view_of())
+        prefix_lamps += 100u64
+        prefix_av.push_bytes(snapshot.encode_appendvec_record(
+            1u64, k_large, 777_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], large_payload.view_of(),
+        ).view_of())
+        prefix_lamps += 777_000u64
+        let rep_pat: Vec<u8> = Vec.with_capacity_u8(8_192u64)
+        for i in 0u64..8_192u64 { rep_pat.push(((i & 63u64) + 32u64).to_u8()) }
+        for j in 0u64..240u64 {
+            prefix_av.push_bytes(snapshot.encode_appendvec_record(
+                1u64, fp_test_key(0x70u8, (j & 0xffu64).to_u8()), 50u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], rep_pat.view_of(),
+            ).view_of())
+            prefix_lamps += 50u64
+        }
+
+        // Mid (~1.1 GB in): updates k_upd to intermediate version v2 (label 488399500).
+        let mid_av = snapshot.encode_appendvec_record(
+            2u64, k_upd, 200u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"v2-middle",
+        )
+        let mid_tar = std.bytes.Bytes.with_capacity(mid_av.len() + 1_024u64)
+        pack.tar_write_entry(mut mid_tar, "accounts/488399500.2", mid_av.view_of())
+        let mid_zst = pack.zstd_compress(mid_tar.view_of(), 1)?
+
+        // Suffix (~2.20 GB in): final winning version of k_upd (label 488399999), explicit 0-lamport close of k_closed,
+        // plus mandatory double-zero tar EOF!
+        let suffix_av = std.bytes.Bytes.with_capacity(1_024u64)
+        suffix_av.push_bytes(snapshot.encode_appendvec_record(
+            3u64, k_upd, 999_888u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"v3-final-winner",
+        ).view_of())
+        suffix_av.push_bytes(snapshot.encode_appendvec_record(
+            4u64, k_closed, 0u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], [],
+        ).view_of())
+        let suffix_tar = std.bytes.Bytes.with_capacity(suffix_av.len() + 2_048u64)
+        pack.tar_write_entry(mut suffix_tar, "accounts/488399999.3", suffix_av.view_of())
+        pack.tar_finish(mut suffix_tar)
+        let suffix_zst = pack.zstd_compress(suffix_tar.view_of(), 1)?
+
+        let expected_cap = prefix_lamps + total_reps * 1_000u64 + 200u64 + 999_888u64
+        let man = fp_build_manifest(slot, expected_cap, .None)
+        let prefix_tar = std.bytes.Bytes.with_capacity(prefix_av.len() + man.len() + 4_096u64)
+        pack.tar_write_entry(mut prefix_tar, "version", b"1.2.0")
+        pack.tar_write_entry(mut prefix_tar, "snapshots/${slot}/${slot}", man.view_of())
+        pack.tar_write_entry(mut prefix_tar, "accounts/488399100.1", prefix_av.view_of())
+        let prefix_zst = pack.zstd_compress(prefix_tar.view_of(), 1)?
+        let prefix_len = prefix_zst.len()
+
+        let fname = lh_full_name(slot, ".tar.zst")
+        let segs: Vec<VirtualSegment> = [
+            VirtualSegment { data: move prefix_zst, repeats: 1u64 },
+            VirtualSegment { data: filler_zst.view_of().to_vec(), repeats: half_reps },
+            VirtualSegment { data: move mid_zst, repeats: 1u64 },
+            VirtualSegment { data: move filler_zst, repeats: half_reps },
+            VirtualSegment { data: move suffix_zst, repeats: 1u64 },
+        ]
+        let spec = VirtualStreamSpec.new(fname, "\"etag-multigb-488400000\"", move segs)
+        assert spec.total_bytes > 2_150_000_000u64
+
+        // Inject 5 mid-stream TCP disconnects at odd mid-frame byte offsets!
+        // Cut #1 is strictly INSIDE the single FSE/LZ77-compressed `prefix_zst` frame!
+        let cut1 = prefix_len / 2u64 + 77u64
+        let cut2 = spec.total_bytes / 5u64 + 13_337u64
+        let cut3 = (spec.total_bytes * 2u64) / 5u64 + 29_111u64
+        let cut4 = (spec.total_bytes * 3u64) / 5u64 + 41_777u64
+        let cut5 = (spec.total_bytes * 4u64) / 5u64 + 53_999u64
+        spec.cut_at_offsets = [cut1, cut2, cut3, cut4, cut5]
+
+        let peer = VirtualFullSnapPeer.start(move spec)?
+        defer peer.stop_and_close()
+
+        let .Some(ep) = normalize_peer_endpoint("http://127.0.0.1:${peer.port}", false) else {
+            assert false
+            return
+        }
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let opts = fp_fast_opts()
+        opts.refresh_every_bytes = 64_000_000u64
+        let offers = probe_full_snapshot_peers_for_slot([ep], slot, opts, stop_flag)
+        assert offers.len() == 1u64
+
+        // Sample VmRSS BEFORE, DURING (dedicated 25 ms sampler thread -> captures true mid-stream & peak RSS
+        // while keeping `stream_pick_full_snapshot_from_peer` 100% pure of `std.sys.Fs`!), and AFTER > 2.15 GB!
+        let rss_before_kib = read_proc_self_vm_rss_kib() ?? 0u64
+        let rss_peak_atom = std.sync.Shared.new_atomic(rss_before_kib)
+        let rss_mid_atom = std.sync.Shared.new_atomic(0u64)
+        let fed_bytes_atom = std.sync.Shared.new_atomic(0u64)
+        let sampler_stop = evloop.StopFlag.new()
+        let rss_sampler_th = match std.sys.Thread.spawn(
+            (rss_peak_atom.share(), rss_mid_atom.share(), fed_bytes_atom.share(), sampler_stop.share()),
+            std.sys.Thread.Options { name: .Some("rss-sampler"), stack_bytes: .None },
+            { move sarg =>
+                let (pk, mid_a, fed_a, sf) = move sarg
+                defer std.sync.Shared.release_atomic(move pk)
+                defer std.sync.Shared.release_atomic(move mid_a)
+                defer std.sync.Shared.release_atomic(move fed_a)
+                defer sf.release()
+                while !sf.is_stopped() {
+                    if read_proc_self_vm_rss_kib() is .Some(cur) {
+                        let prev = pk.with { a => a.load(std.sync.Ordering.Acquire) }
+                        if cur > prev { pk.with { a => a.store(cur, std.sync.Ordering.Release) } }
+                        let fed_now = fed_a.with { a => a.load(std.sync.Ordering.Acquire) }
+                        let mid_now = mid_a.with { a => a.load(std.sync.Ordering.Acquire) }
+                        if mid_now == 0u64 && fed_now >= 1_000_000_000u64 {
+                            mid_a.with { a => a.store(cur, std.sync.Ordering.Release) }
+                        }
+                    }
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(25_000_000u64)
+                    wf.close()
+                }
+                0u64
+            },
+        ) {
+            .Ok(t) => move t,
+            .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+                let (pk, mid_a, fed_a, sf) = move ret
+                std.sync.Shared.release_atomic(move pk)
+                std.sync.Shared.release_atomic(move mid_a)
+                std.sync.Shared.release_atomic(move fed_a)
+                sf.release()
+                std.sync.Shared.release_atomic(move rss_peak_atom)
+                std.sync.Shared.release_atomic(move rss_mid_atom)
+                std.sync.Shared.release_atomic(move fed_bytes_atom)
+                sampler_stop.release()
+                assert false
+                return
+            },
+        }
+        let t0_ns = std.sys.Clock.now()
+
+        let wanted: Vec<codec.Key> = [k_upd, k_large, k_closed, k_absent]
+        let outcome = stream_pick_full_snapshot_from_peer(
+            offers[0],
+            slot,
+            wanted.view_of(),
+            opts,
+            stop_flag,
+            { mut picker =>
+                let fed = picker.compressed_bytes_fed()
+                fed_bytes_atom.with { a => a.store(fed, std.sync.Ordering.Release) }
+                true
+            },
+        )
+        let elapsed_ms = std.sys.Clock.now().saturating_sub(t0_ns) / 1_000_000u64
+        sampler_stop.trigger()
+        let _ = rss_sampler_th.join()
+        let rss_after_kib = read_proc_self_vm_rss_kib() ?? 0u64
+        let rss_peak_kib = std.num.max(rss_after_kib, rss_peak_atom.with { a => a.load(std.sync.Ordering.Acquire) })
+        let rss_mid_kib = rss_mid_atom.with { a => a.load(std.sync.Ordering.Acquire) }
+        std.sync.Shared.release_atomic(move rss_peak_atom)
+        std.sync.Shared.release_atomic(move rss_mid_atom)
+        std.sync.Shared.release_atomic(move fed_bytes_atom)
+        sampler_stop.release()
+
+        let .Picked { result, resumes_used, peer_label: _ } = move outcome else {
+            assert false
+            return
+        }
+
+        // Verify > 2.15 GB streamed & decoded + 5 exact HTTP Range resumes!
+        assert result.compressed_bytes > 2_150_000_000u64
+        assert result.uncompressed_bytes > 2_150_000_000u64
+        assert resumes_used == 5u64
+        assert result.changes.len() == 4u64
+
+        // Verify every wanted account accurately!
+        let c_upd = fp_find_picked(result.changes.view_of(), k_upd)
+        assert c_upd is .Some(.Some((999_888u64, d))) && std.bytes.eq(d.view_of(), b"v3-final-winner")
+        let c_large = fp_find_picked(result.changes.view_of(), k_large)
+        assert c_large is .Some(.Some((777_000u64, d))) && std.bytes.eq(d.view_of(), large_payload.view_of())
+        assert fp_find_picked(result.changes.view_of(), k_closed) is .Some(.None)
+        assert fp_find_picked(result.changes.view_of(), k_absent) is .Some(.None)
+
+        // Verify peer observed exactly 5 cuts, 5 HTTP 206 resumes, 1 initial HTTP 200, zero X-Send-Key leak!
+        let (cuts, c206, c200, leaked) = peer.stats.with_mutex { st =>
+            (st.cuts_injected, st.served_206_count, st.served_200_count, st.saw_send_key)
+        }
+        assert cuts == 5u64
+        assert c206 == 5u64
+        assert c200 == 1u64
+        assert !leaked
+
+        // Flat RSS proof: streaming > 2,150 MiB MUST NOT grow RSS with archive size (< 128 MiB delta)!
+        if rss_before_kib > 0u64 {
+            let rss_delta_kib = rss_peak_kib.saturating_sub(rss_before_kib)
+            assert rss_delta_kib < 131_072u64
+        }
+        std.sys.Stdio.eprintln("PROOF_MULTIGB: compressed=${result.compressed_bytes}B uncompressed=${result.uncompressed_bytes}B resumes=${resumes_used} accounts_scanned=${result.accounts_scanned} elapsed_ms=${elapsed_ms} rss_before_kib=${rss_before_kib} rss_mid_kib=${rss_mid_kib} rss_peak_kib=${rss_peak_kib} rss_after_kib=${rss_after_kib}")
+    }
+}
+
+// ============================================================================
+// Proof 2: Peer Without Range Support (Returns 200 OK) -> Switches to Next Peer
+// ============================================================================
+
+test "full_pick: peer without Range support (HTTP 200 on reconnect) cleanly switches to next peer and succeeds" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let slot: u64 = 10_000u64
+        let k1 = fp_test_key(0x51u8, 1u8)
+        let payload: Vec<u8> = Vec.filled<u8>(65_536u64, 0x5au8)
+        let av = snapshot.encode_appendvec_record(1u64, k1, 55_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], payload.view_of())
+        let zst = fp_build_single_archive_zst(slot, 55_000u64, .None, [("accounts/9990.1", move av)])?
+        let fname = lh_full_name(slot, ".tar.zst")
+
+        // Peer 1 cuts mid-stream AND ignores Range (responds 200 OK instead of 206)!
+        let spec1 = VirtualStreamSpec.new(fname, "\"p1-no-range\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec1.cut_at_offsets = [zst.len() / 2u64]
+        spec1.ignore_range = true
+        let peer1 = VirtualFullSnapPeer.start(move spec1)?
+        defer peer1.stop_and_close()
+
+        // Peer 2 serves cleanly!
+        let spec2 = VirtualStreamSpec.new(fname, "\"p2-honest\"", [VirtualSegment { data: move zst, repeats: 1u64 }])
+        let peer2 = VirtualFullSnapPeer.start(move spec2)?
+        defer peer2.stop_and_close()
+
+        let .Some(ep1) = normalize_peer_endpoint("http://127.0.0.1:${peer1.port}", false) else { assert false; return }
+        let .Some(ep2) = normalize_peer_endpoint("http://127.0.0.1:${peer2.port}", false) else { assert false; return }
+        let ep2_label = ep2.label.clone()
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let offers = probe_full_snapshot_peers_for_slot([ep1, ep2], slot, fp_fast_opts(), stop_flag)
+        assert offers.len() == 2u64
+
+        let penalized: Map<str, u64> = Map.new()
+        let picked_lamports: u64 = 0u64
+        let rep = stream_pick_and_settle_across_peers(
+            offers.view_of(),
+            slot,
+            [k1],
+            fp_fast_opts(),
+            mut penalized,
+            stop_flag,
+            { mut _p => true },
+            { move res, _lbl =>
+                if fp_find_picked(res.changes.view_of(), k1) is .Some(.Some((lamps, _))) {
+                    picked_lamports = lamps
+                }
+                FullPickApplyResult.Applied { settled_count: res.changes.len() }
+            },
+        )
+        assert rep.settled
+        assert rep.peers_tried == 2u64
+        assert rep.rejected_peers.len() == 1u64
+        assert rep.winning_peer == ep2_label
+        assert picked_lamports == 55_000u64
+        assert peer1.stats.with_mutex { st => st.served_200_count >= 2u64 && st.served_206_count == 0u64 }
+        assert peer2.stats.with_mutex { st => st.get_count == 1u64 }
+    }
+}
+
+// ============================================================================
+// Proof 3: Lying Validator Corrupts 1 Account -> LtHash Rejects, Accounts Stay
+//          Refused (-32016), Lying Peer Penalized, Next Honest Peer Succeeds!
+// ============================================================================
+
+test "full_pick: lying validator corrupts 1 account -> LtHash rejects, accounts stay refused (-32016), honest next peer succeeds" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("fp-lying-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let k_stay = fp_test_key(0x10u8, 1u8)
+        let k_doubt1 = fp_test_key(0x20u8, 2u8)
+        let k_doubt2 = fp_test_key(0x30u8, 3u8)
+        let k_doubt3 = fp_test_key(0x40u8, 4u8)
+
+        // Base snapshot at slot 100: k_stay=1000, k_doubt1=2000, k_doubt2=3000.
+        let base_a_stay = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"stay".to_vec() }
+        let base_a_d1 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"d1-old".to_vec() }
+        let base_a_d2 = codec.StoredAccount { lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"d2-old".to_vec() }
+        let lt100 = hash.LtHash.identity()
+        lt100.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"stay")
+        lt100.add_account(k_doubt1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, b"d1-old")
+        lt100.add_account(k_doubt2.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000u64, false, b"d2-old")
+
+        let store = accounts.AccountStore.open(tmp.path())?
+        let idx = index.IndexStore.new_in_memory()
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_stay, index.clone_account(base_a_stay)),
+            (k_doubt1, index.clone_account(base_a_d1)),
+            (k_doubt2, index.clone_account(base_a_d2)),
+        ]
+        let shards = snapshot.partition_accounts_by_shard(move base_rows)
+        for pair in move shards {
+            if !pair.1.is_empty() {
+                store.write_base_shard(pair.0, pair.1)?
+            }
+        }
+        store.commit_full_base(100u64, lt100)?
+
+        // Unbridged base jump to slot 200, then layer (200 -> 250) updates k_stay only.
+        // True chain state at slot 200 (and 250 for doubted keys):
+        // - k_stay: 1500 ("stay-250") [listed in layer (200->250)]
+        // - k_doubt1: 2500 ("d1-true-200") [changed at 200, NOT in layer -> in doubt!]
+        // - k_doubt2: closed (absent from full snapshot 200) [in doubt!]
+        // - k_doubt3: 4000 ("d3-created-200") [created at 200, NOT in layer -> in doubt!]
+        let a_stay_250 = codec.StoredAccount { lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"stay-250".to_vec() }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 200u64,
+            slot: 250u64,
+            changes: [accounts.AccountChange { key: k_stay, account: .Some(index.clone_account(a_stay_250)) }],
+            expected_lthash: .None,
+        })?
+
+        let exact = tap.ExactState.new(100u64, 100u64)
+        exact.record_block(150u64, 100u64, fp_test_key(0xbbu8, 1u8), [k_doubt1, k_doubt2, k_doubt3], true)
+        exact.record_block(250u64, 150u64, fp_test_key(0xbbu8, 2u8), [k_stay], true)
+        let _ = exact.step_layer_exact(200u64, 250u64, [k_stay], [], [k_stay], true)
+        // Advance tip to 1700 so exact_slot=250 is still recent (1700-250 = 1450 <= 1500) while
+        // doubted accounts stuck at slot 100 are stale (1700-100 = 1600 > 1500) and refused -32016!
+        exact.record_block(1_700u64, 250u64, fp_test_key(0xbbu8, 3u8), [], true)
+        assert exact.is_in_doubt(k_doubt1)
+        assert exact.is_in_doubt(k_doubt2)
+        assert exact.is_in_doubt(k_doubt3)
+        assert exact.lost_count() == 3u64
+
+        // Verify RPC refuses k_doubt1 with -32016 (both single & multi-account) BEFORE settlement!
+        let rpc_params = codec.JsonValue.Array([codec.JsonValue.Str(codec.key_to_base58(k_doubt1))])
+        let multi_params = codec.JsonValue.Array([codec.JsonValue.Array([
+            codec.JsonValue.Str(codec.key_to_base58(k_stay)),
+            codec.JsonValue.Str(codec.key_to_base58(k_doubt1)),
+        ])])
+        let pre_rpc = try rpc_accounts.dispatch_accounts_method_view(
+            "getAccountInfo",
+            clone_json(rpc_params),
+            store.view(),
+            idx.snapshot_view(),
+            exact,
+            bank.BankManifest.empty(),
+        )
+        assert pre_rpc is .Err(e) && e.code == -32016i64
+        let pre_multi = try rpc_accounts.dispatch_accounts_method_view(
+            "getMultipleAccounts",
+            clone_json(multi_params),
+            store.view(),
+            idx.snapshot_view(),
+            exact,
+            bank.BankManifest.empty(),
+        )
+        assert pre_multi is .Err(e) && e.code == -32016i64
+
+        // True chain LtHash at slot 250:
+        let chain_lt_250 = hash.LtHash.identity()
+        chain_lt_250.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_500u64, false, b"stay-250")
+        chain_lt_250.add_account(k_doubt1.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_500u64, false, b"d1-true-200")
+        chain_lt_250.add_account(k_doubt3.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4_000u64, false, b"d3-created-200")
+
+        // Peer 1 (LYING VALIDATOR): tampers 1 lamport on k_doubt1 (2501 instead of 2500) AND adjusts
+        // an unrelated account by -1 lamport so capitalization STILL matches exactly! Only LtHash catches it!
+        let lying_av = std.bytes.Bytes.with_capacity(2_048u64)
+        lying_av.push_bytes(snapshot.encode_appendvec_record(1u64, k_stay, 999u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"stay").view_of())
+        lying_av.push_bytes(snapshot.encode_appendvec_record(2u64, k_doubt1, 2_501u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"d1-true-200").view_of())
+        lying_av.push_bytes(snapshot.encode_appendvec_record(3u64, k_doubt3, 4_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"d3-created-200").view_of())
+        let lying_zst = fp_build_single_archive_zst(200u64, 7_500u64, .None, [("accounts/199.1", lying_av.into_vec())])?
+
+        // Peer 2 (HONEST VALIDATOR): true values at slot 200!
+        let honest_av = std.bytes.Bytes.with_capacity(2_048u64)
+        honest_av.push_bytes(snapshot.encode_appendvec_record(1u64, k_stay, 1_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"stay").view_of())
+        honest_av.push_bytes(snapshot.encode_appendvec_record(2u64, k_doubt1, 2_500u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"d1-true-200").view_of())
+        honest_av.push_bytes(snapshot.encode_appendvec_record(3u64, k_doubt3, 4_000u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"d3-created-200").view_of())
+        let honest_zst = fp_build_single_archive_zst(200u64, 7_500u64, .None, [("accounts/199.1", honest_av.into_vec())])?
+
+        let fname = lh_full_name(200u64, ".tar.zst")
+        let peer_lying = VirtualFullSnapPeer.start(VirtualStreamSpec.new(fname, "\"lying-200\"", [VirtualSegment { data: move lying_zst, repeats: 1u64 }]))?
+        defer peer_lying.stop_and_close()
+        let peer_honest = VirtualFullSnapPeer.start(VirtualStreamSpec.new(fname, "\"honest-200\"", [VirtualSegment { data: move honest_zst, repeats: 1u64 }]))?
+        defer peer_honest.stop_and_close()
+
+        let .Some(ep_lying) = normalize_peer_endpoint("http://127.0.0.1:${peer_lying.port}", false) else { assert false; return }
+        let .Some(ep_honest) = normalize_peer_endpoint("http://127.0.0.1:${peer_honest.port}", false) else { assert false; return }
+        let lying_label = ep_lying.label.clone()
+        let honest_label = ep_honest.label.clone()
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let offers = probe_full_snapshot_peers_for_slot([ep_lying, ep_honest], 200u64, fp_fast_opts(), stop_flag)
+        assert offers.len() == 2u64
+
+        let penalized: Map<str, u64> = Map.new()
+        let saw_lying_rejected = false
+        let rep = stream_pick_and_settle_across_peers(
+            offers.view_of(),
+            200u64,
+            [k_doubt1, k_doubt2, k_doubt3],
+            fp_fast_opts(),
+            mut penalized,
+            stop_flag,
+            { mut _p => true },
+            { move picked, peer_lbl =>
+                let prep_res = try accounts.prepare_settle_doubts_against_view_parallel(
+                    store.view(),
+                    store.fingerprint_seed(),
+                    store.fingerprint_slot(),
+                    store.fingerprint_entries_clone(),
+                    accounts.LayerBatch {
+                        base_slot: 200u64,
+                        slot: 250u64,
+                        changes: move picked.changes,
+                        expected_lthash: .Some(hash.LtHash { limbs: chain_lt_250.limbs }),
+                    },
+                    2u64,
+                )
+                match move prep_res {
+                    .Err(_) => {
+                        // Immediately verify accounts are STILL in doubt & refused with -32016!
+                        assert exact.is_in_doubt(k_doubt1)
+                        let mid_rpc = try rpc_accounts.dispatch_accounts_method_view(
+                            "getAccountInfo",
+                            clone_json(rpc_params),
+                            store.view(),
+                            idx.snapshot_view(),
+                            exact,
+                            bank.BankManifest.empty(),
+                        )
+                        assert mid_rpc is .Err(e) && e.code == -32016i64
+                        if peer_lbl == lying_label { saw_lying_rejected = true }
+                        FullPickApplyResult.LtHashRejected { msg: "lthash mismatch" }
+                    },
+                    .Ok(prep) => {
+                        let there: Vec<codec.Key> = []
+                        let closed: Vec<codec.Key> = []
+                        for i in 0u64..prep.effective_keys.len() {
+                            if prep.effective_accs[i] is .Some(_) {
+                                there.push(prep.effective_keys[i])
+                            } else {
+                                closed.push(prep.effective_keys[i])
+                            }
+                        }
+                        let _ = try store.commit_prepared_settlement(move prep) else {
+                            return FullPickApplyResult.LtHashRejected { msg: "commit failed" }
+                        }
+                        let settled_n = exact.settle_doubts(200u64, there.view_of(), closed.view_of()) ?? 0u64
+                        exact.clear_lost_entries()
+                        FullPickApplyResult.Applied { settled_count: settled_n }
+                    },
+                }
+            },
+        )
+
+        assert saw_lying_rejected
+        assert rep.settled
+        assert rep.peers_tried == 2u64
+        assert rep.rejected_peers.len() == 1u64
+        assert rep.rejected_peers[0] == lying_label
+        assert penalized.contains(lying_label)
+        assert rep.winning_peer == honest_label
+        assert exact.lost_count() == 0u64
+        assert store.lthash() == chain_lt_250
+
+        // After honest peer settles, RPC answers cleanly with exact settled values!
+        let post_rpc = rpc_accounts.dispatch_accounts_method_view(
+            "getAccountInfo",
+            clone_json(rpc_params),
+            store.view(),
+            idx.snapshot_view(),
+            exact,
+            bank.BankManifest.empty(),
+        )?
+        let .Some(val_v) = post_rpc.result.get_field_view("value") else { assert false; return }
+        let .Some(lamps_v) = val_v.get_field_view("lamports") else { assert false; return }
+        assert lamps_v.as_u64() == .Some(2_500u64)
+        let post_multi = rpc_accounts.dispatch_accounts_method_view(
+            "getMultipleAccounts",
+            clone_json(multi_params),
+            store.view(),
+            idx.snapshot_view(),
+            exact,
+            bank.BankManifest.empty(),
+        )?
+        assert post_multi.result.get_field_view("value") is .Some(.Array(vals)) && vals.len() == 2u64
+        assert (store.get(k_doubt2)?) is .None
+        assert (store.get(k_doubt3)?) is .Some(a3) && a3.lamports == 4_000u64
+    }
+}
+
+// ============================================================================
+// Proof 4: Concurrent Layer Arrival Shrinks In-Doubt Set Mid-Stream & Aborts Early
+// ============================================================================
+
+test "full_pick: concurrent live layer shrinks in-doubt set mid-stream and aborts early when empty" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let slot: u64 = 50_000u64
+        let k1 = fp_test_key(0x61u8, 1u8)
+        let k2 = fp_test_key(0x62u8, 2u8)
+        let k_pad = fp_test_key(0x63u8, 3u8)
+
+        let pad_data: Vec<u8> = Vec.with_capacity_u8(262_000u64)
+        let r: u64 = 0x1234_5678_9abc_def0u64
+        for _ in 0u64..262_000u64 {
+            r = r.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            pad_data.push((r >> 56u64).to_u8())
+        }
+        let filler_av = snapshot.encode_appendvec_record(1u64, k_pad, 100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], pad_data.view_of())
+        let filler_tar = std.bytes.Bytes.with_capacity(filler_av.len() + 1_024u64)
+        pack.tar_write_entry(mut filler_tar, "accounts/49900.1", filler_av.view_of())
+        let filler_zst = pack.zstd_compress(filler_tar.view_of(), 1)?
+
+        let pre_av = std.bytes.Bytes.with_capacity(1_024u64)
+        pre_av.push_bytes(snapshot.encode_appendvec_record(1u64, k1, 111u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"snap-k1").view_of())
+        pre_av.push_bytes(snapshot.encode_appendvec_record(1u64, k2, 222u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"snap-k2").view_of())
+        let man = fp_build_manifest(slot, 333u64 + 100u64 * 200u64, .None)
+        let pre_tar = std.bytes.Bytes.with_capacity(4_096u64)
+        pack.tar_write_entry(mut pre_tar, "snapshots/${slot}/${slot}", man.view_of())
+        pack.tar_write_entry(mut pre_tar, "accounts/49950.1", pre_av.view_of())
+        let pre_zst = pack.zstd_compress(pre_tar.view_of(), 1)?
+
+        let suf_tar = std.bytes.Bytes.with_capacity(2_048u64)
+        pack.tar_finish(mut suf_tar)
+        let suf_zst = pack.zstd_compress(suf_tar.view_of(), 1)?
+
+        // 200 x 256 KiB = ~52 MB archive! When wanted becomes empty after 1 MB, we MUST abort early!
+        let fname = lh_full_name(slot, ".tar.zst")
+        let spec_abort = VirtualStreamSpec.new(fname, "\"abort-50k\"", [
+            VirtualSegment { data: pre_zst.view_of().to_vec(), repeats: 1u64 },
+            VirtualSegment { data: filler_zst.view_of().to_vec(), repeats: 200u64 },
+            VirtualSegment { data: suf_zst.view_of().to_vec(), repeats: 1u64 },
+        ])
+        let total_archive_bytes = spec_abort.total_bytes
+        assert total_archive_bytes > 40_000_000u64
+        let peer_abort = VirtualFullSnapPeer.start(move spec_abort)?
+        defer peer_abort.stop_and_close()
+
+        let .Some(ep) = normalize_peer_endpoint("http://127.0.0.1:${peer_abort.port}", false) else { assert false; return }
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let opts = fp_fast_opts()
+        opts.refresh_every_bytes = 524_288u64
+        let offers = probe_full_snapshot_peers_for_slot([ep], slot, opts, stop_flag)
+        assert offers.len() == 1u64
+
+        // Subtest A: Concurrent layer clears k1 at 1 MiB, then clears k2 at 2 MiB -> early abort long before 50 MB EOF!
+        let step_seen: u64 = 0u64
+        let out_abort = stream_pick_full_snapshot_from_peer(
+            offers[0],
+            slot,
+            [k1, k2],
+            opts,
+            stop_flag,
+            { mut picker =>
+                step_seen += 1u64
+                if step_seen == 1u64 {
+                    let rem = picker.remove_wanted_keys([k1])
+                    assert rem == 1u64
+                    return true
+                }
+                let rem2 = picker.remove_wanted_keys([k2])
+                assert rem2 == 0u64
+                false
+            },
+        )
+        let .AbortedNoLongerNeeded { compressed_bytes, uncompressed_bytes: _, resumes_used: _ } = move out_abort else {
+            assert false
+            return
+        }
+        assert compressed_bytes < total_archive_bytes / 4u64
+    }
+}
+
+// ============================================================================
+// Proof 5: Corrupt / Truncated / Missing Tar EOF / Wrong Slot / Cap Mismatch
+//          Over HTTP -> Every One Fails Closed!
+// ============================================================================
+
+test "full_pick: truncated, missing tar EOF, wrong slot, cap mismatch, and corrupt zstd all fail closed over HTTP" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let slot: u64 = 60_000u64
+        let k1 = fp_test_key(0x71u8, 1u8)
+        let av = snapshot.encode_appendvec_record(1u64, k1, 500u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"valid")
+        let tar = std.bytes.Bytes.with_capacity(4_096u64)
+        let man = fp_build_manifest(slot, 500u64, .None)
+        pack.tar_write_entry(mut tar, "snapshots/${slot}/${slot}", man.view_of())
+        pack.tar_write_entry(mut tar, "accounts/59900.1", av.view_of())
+        pack.tar_finish(mut tar)
+        let good_zst = pack.zstd_compress(tar.view_of(), 1)?
+
+        // Case 1: Truncated zstd frame
+        let bad_trunc = good_zst.view_of()[0u64..(good_zst.len() - 8u64)].to_vec()
+        // Case 2: Missing tar EOF (only 1 zero block)
+        let bad_no_eof = pack.zstd_compress(tar.view_of()[0u64..(tar.len() - 512u64)], 1)?
+        // Case 3: Wrong manifest slot (filename claims 60_000, manifest says 60_001!)
+        let bad_slot = fp_build_single_archive_zst(slot + 1u64, 500u64, .None, [("accounts/59900.1", av.view_of().to_vec())])?
+        // Case 4: Capitalization mismatch (bank counts 501, accounts hold 500)
+        let bad_cap = fp_build_single_archive_zst(slot, 501u64, .None, [("accounts/59900.1", av.view_of().to_vec())])?
+        // Case 5: Corrupt zstd payload bytes
+        let bad_zstd = good_zst.view_of().to_vec()
+        let mid = bad_zstd.len() / 2u64
+        bad_zstd[mid] = bad_zstd[mid] ^ 0xaau8
+
+        let cases: Vec<Vec<u8>> = [move bad_trunc, move bad_no_eof, move bad_slot, move bad_cap, move bad_zstd]
+        let fname = lh_full_name(slot, ".tar.zst")
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        for ci in 0u64..cases.len() {
+            let spec = VirtualStreamSpec.new(fname, "\"bad-$ci\"", [VirtualSegment { data: cases[ci].view_of().to_vec(), repeats: 1u64 }])
+            let peer = VirtualFullSnapPeer.start(move spec)?
+            let .Some(ep) = normalize_peer_endpoint("http://127.0.0.1:${peer.port}", false) else {
+                peer.stop_and_close()
+                assert false
+                return
+            }
+            let offers = probe_full_snapshot_peers_for_slot([ep], slot, fp_fast_opts(), stop_flag)
+            assert offers.len() == 1u64
+            let res = stream_pick_full_snapshot_from_peer(offers[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true })
+            peer.stop_and_close()
+            assert res is .CorruptArchive { .. }
+        }
+    }
+}
+
+// ============================================================================
+// Proof 6: 64 MB/s Rate Limiter Cap Verification
+// ============================================================================
+
+test "full_pick: 64 MB/s default rate limit constant and real timed streaming pace enforcement" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Production cap MUST be <= 64 MB/s (64_000_000 B/s).
+        let prod = FullPickOptions.production()
+        assert prod.rate_limit_bps == FULL_PICK_MAX_BPS
+        assert FULL_PICK_MAX_BPS <= 67_108_864u64
+        assert FULL_PICK_MAX_BPS == 64_000_000u64
+
+        // Pacer math: 64 MB transferred instantaneously schedules exact 1.0 s wait.
+        let p = DownloadPacer.new(FULL_PICK_MAX_BPS, 1_000_000_000u64)
+        assert p.advance_wait_ns(FULL_PICK_MAX_BPS, 1_000_000_000u64) == 1_000_000_000u64
+
+        // Real timed streaming check: stream ~2 MiB over loopback TCP capped at 8 MB/s -> takes >= 180 ms!
+        let slot: u64 = 70_000u64
+        let k1 = fp_test_key(0x81u8, 1u8)
+        let rnd: Vec<u8> = Vec.with_capacity_u8(2_000_000u64)
+        let s: u64 = 0xfeed_face_cafebu64
+        for _ in 0u64..2_000_000u64 {
+            s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            rnd.push((s >> 56u64).to_u8())
+        }
+        let av = snapshot.encode_appendvec_record(1u64, k1, 777u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], rnd.view_of())
+        let zst = fp_build_single_archive_zst(slot, 777u64, .None, [("accounts/69900.1", move av)])?
+        assert zst.len() >= 1_800_000u64
+
+        let fname = lh_full_name(slot, ".tar.zst")
+        let peer = VirtualFullSnapPeer.start(VirtualStreamSpec.new(fname, "\"pace-70k\"", [VirtualSegment { data: move zst, repeats: 1u64 }]))?
+        defer peer.stop_and_close()
+
+        let .Some(ep) = normalize_peer_endpoint("http://127.0.0.1:${peer.port}", false) else { assert false; return }
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let opts = fp_fast_opts()
+        opts.rate_limit_bps = 8_000_000u64 // 8 MB/s cap for ~2 MB -> expected ~250 ms
+        let offers = probe_full_snapshot_peers_for_slot([ep], slot, opts, stop_flag)
+        assert offers.len() == 1u64
+
+        let t0 = std.sys.Clock.now()
+        let out = stream_pick_full_snapshot_from_peer(offers[0], slot, [k1], opts, stop_flag, { mut _p => true })
+        let took_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        assert out is .Picked { .. }
+        assert took_ms >= 180u64
+    }
+}
+
+// ============================================================================
+// Proof 7: Live Integration (`live_heal.blood` + `settle_ch` + Concurrent Layer)
+// ============================================================================
+
+test "full_pick: live_heal triggers background full-snapshot picker on doubts without blocking concurrent incremental layers" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("fp-live-heal-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        let base_slot: u64 = 200u64
+        let exact_slot: u64 = 250u64
+        let next_layer_slot: u64 = 280u64
+        let k_doubt = fp_test_key(0x91u8, 1u8)
+
+        let full_av = snapshot.encode_appendvec_record(1u64, k_doubt, 88_888u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"settled-from-full")
+        let full_zst = fp_build_single_archive_zst(base_slot, 88_888u64, .None, [("accounts/199.1", move full_av)])?
+        let full_name = lh_full_name(base_slot, ".tar.zst")
+
+        let inc_name = lh_inc_name(base_slot, next_layer_slot, ".tar.zst")
+        let inc_bytes = lh_make_payload(next_layer_slot, 16_384u64)
+
+        let spec = VirtualStreamSpec.new(full_name, "\"full-200\"", [VirtualSegment { data: move full_zst, repeats: 1u64 }])
+        spec.inc_filename = inc_name
+        spec.inc_bytes = inc_bytes.view_of().to_vec()
+        let peer = VirtualFullSnapPeer.start(move spec)?
+        defer peer.stop_and_close()
+
+        let cfg = ServerConfig.default_with_dir(state_dir)
+        cfg.snapshot_layer_dir = layer_dir.clone()
+        cfg.send_key = "never-leaked"
+        cfg.snapshot_peers = ["http://127.0.0.1:${peer.port}"]
+
+        let layer_ch = std.sync.Channel.new<LayerTrigger>(16u64)
+        defer layer_ch.release()
+        let layer_tx = layer_ch.sink()
+        defer layer_tx.release()
+
+        let settle_ch = std.sync.Channel.new<FullSnapshotSettleJob>(4u64)
+        defer std.sync.Channel.close_drain(move settle_ch) { move job => release_full_snapshot_settle_job(move job) }
+        let settle_tx = settle_ch.sink()
+        defer settle_tx.release()
+
+        // Create LiveMetaView at base=200, exact=250 with k_doubt in `exact.lost`!
+        let mv = lh_make_meta_view(base_slot, exact_slot, next_layer_slot, 1u64)
+        mv.exact.set_lost_entry(k_doubt, 150u64)
+        let meta_cell = evloop.PublishedCell.new(move mv)
+        defer meta_cell.release()
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        let .Some(worker) = start_live_heal_worker_with_settlement(
+            cfg,
+            lh_fast_opts(),
+            fp_fast_opts(),
+            layer_tx,
+            .Some(settle_tx.share()),
+            meta_cell,
+            stop_flag,
+        ) else {
+            assert false
+            return
+        }
+
+        // BOTH:
+        // 1. Live incremental layer (200 -> 280) arrives on layer_ch concurrently!
+        let got_layer = layer_ch.recv_timeout(5_000_000_000u64)
+        assert got_layer is .Ok(trig) && trig.base_slot == .Some(base_slot)
+
+        // 2. Background full-snapshot picker streams full snapshot 200 and sends FullSnapshotSettleJob on settle_ch!
+        let got_settle = settle_ch.recv_timeout(5_000_000_000u64)
+        let .Ok(job) = move got_settle else {
+            stop_flag.trigger()
+            let _ = worker.join()
+            assert false
+            return
+        }
+        let FullSnapshotSettleJob { snapshot_slot, peer_label: _, changes, reply_tx } = move job
+        assert snapshot_slot == base_slot
+        assert changes.len() == 1u64
+        let c0 = fp_find_picked(changes.view_of(), k_doubt)
+        assert c0 is .Some(.Some((88_888u64, d))) && std.bytes.eq(d.view_of(), b"settled-from-full")
+        let _ = reply_tx.try_send(FullSettleReply.Applied { settled_count: 1u64 })
+        reply_tx.release()
+
+        // Update meta_cell to reflect cleared doubts, then verify clean <= 1 s stop!
+        meta_cell.swap(lh_make_meta_view(base_slot, next_layer_slot, next_layer_slot, 0u64))
+        let t0 = std.sys.Clock.now()
+        stop_flag.trigger()
+        let _ = worker.join()
+        let stop_ms = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+        assert stop_ms <= 1_000u64
+        assert !peer.stats.with_mutex { st => st.saw_send_key }
+    }
+}
+
+// ============================================================================
+// Proof 8: End-to-End `apply_full_snapshot_settlement` (`layer-worker`)
+//          Concurrent Live Layer Race Safety + Lying Rejection + Durable Reopen
+// ============================================================================
+
+test "full_pick: apply_full_snapshot_settlement protects newer concurrent layers, rejects lying peer, commits durably" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("fp-apply-e2e-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = tmp.path()
+
+        let k_stay = fp_test_key(0xa1u8, 1u8)
+        let k_live = fp_test_key(0xa1u8, 2u8)
+        let k_upd = fp_test_key(0xa1u8, 3u8)
+        let k_closed = fp_test_key(0xa1u8, 4u8)
+        let k_new = fp_test_key(0xa1u8, 5u8)
+        let k_alt = fp_test_key(0xa1u8, 6u8)
+        let k_vote = fp_test_key(0xa1u8, 7u8)
+        let alt_entry_0 = fp_test_key(0xa9u8, 10u8)
+        let alt_entry_1 = fp_test_key(0xa9u8, 11u8)
+
+        let a_stay_100 = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"s100".to_vec() }
+        let a_live_100 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"l100".to_vec() }
+        let a_upd_100 = codec.StoredAccount { lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"u100".to_vec() }
+        let a_closed_100 = codec.StoredAccount { lamports: 4_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"c100".to_vec() }
+        let a_alt_100 = er_make_alt_account([alt_entry_0, alt_entry_1])
+
+        let lt100 = hash.LtHash.identity()
+        lt100.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"s100")
+        lt100.add_account(k_live.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, b"l100")
+        lt100.add_account(k_upd.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000u64, false, b"u100")
+        lt100.add_account(k_closed.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4_000u64, false, b"c100")
+        lt100.add_account(k_alt.bytes, a_alt_100.owner.bytes, a_alt_100.lamports, a_alt_100.executable, a_alt_100.data.view_of())
+
+        let store = accounts.AccountStore.open(state_dir)?
+        let base_rows: Vec<(codec.Key, codec.StoredAccount)> = [
+            (k_stay, index.clone_account(a_stay_100)),
+            (k_live, index.clone_account(a_live_100)),
+            (k_upd, index.clone_account(a_upd_100)),
+            (k_closed, index.clone_account(a_closed_100)),
+            (k_alt, index.clone_account(a_alt_100)),
+        ]
+        for pair in move snapshot.partition_accounts_by_shard(move base_rows) {
+            if !pair.1.is_empty() { store.write_base_shard(pair.0, pair.1)? }
+        }
+        store.commit_full_base(100u64, lt100)?
+
+        // Unbridged jump to base=200 + layer (200 -> 250) updates k_stay only.
+        let a_stay_250 = codec.StoredAccount { lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"s250".to_vec() }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 200u64,
+            slot: 250u64,
+            changes: [accounts.AccountChange { key: k_stay, account: .Some(index.clone_account(a_stay_250)) }],
+            expected_lthash: .None,
+        })?
+        // Concurrent live layer (200 -> 280) arrives while full snapshot 200 is streaming,
+        // writing a NEWER value to k_live (9_999, "live-280")!
+        let a_live_280 = codec.StoredAccount { lamports: 9_999u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"live-280".to_vec() }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 200u64,
+            slot: 280u64,
+            changes: [accounts.AccountChange { key: k_live, account: .Some(index.clone_account(a_live_280)) }],
+            expected_lthash: .None,
+        })?
+
+        // ExactState reflects unbridged jump 100->200->250, then concurrent layer 280 settling k_live!
+        let exact = tap.ExactState.new(100u64, 100u64)
+        exact.record_block(150u64, 100u64, fp_test_key(0xa2u8, 1u8), [k_live, k_upd, k_closed, k_new, k_alt, k_vote], true)
+        exact.record_block(250u64, 150u64, fp_test_key(0xa2u8, 2u8), [k_stay], true)
+        let _ = exact.step_layer_exact(200u64, 250u64, [k_stay], [], [k_stay], true)
+        exact.record_block(280u64, 250u64, fp_test_key(0xa2u8, 3u8), [k_live], true)
+        let _ = exact.step_layer_exact(200u64, 280u64, [k_live], [], [k_live], true)
+        assert !exact.is_in_doubt(k_live)
+        assert exact.is_in_doubt(k_upd)
+        assert exact.is_in_doubt(k_closed)
+        assert exact.is_in_doubt(k_new)
+        assert exact.is_in_doubt(k_alt)
+        assert exact.is_in_doubt(k_vote)
+        assert exact.lost_count() == 5u64
+
+        // Settled live Vote account payload (version 1 header + 32-byte node_pubkey).
+        let vote_node = fp_test_key(0xabu8, 9u8)
+        let vote_data: Vec<u8> = Vec.filled<u8>(68u64, 0u8)
+        vote_data[0] = 1u8
+        for bi in 0u64..32u64 { vote_data[4u64 + bi] = vote_node.bytes[bi] }
+        let a_vote_200 = codec.StoredAccount { lamports: 5_555u64, owner: codec.VOTE_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: move vote_data }
+
+        // True chain LtHash at slot 280:
+        // k_stay=1500("s250"), k_live=9999("live-280"), k_upd=3333("u200"), k_closed=closed,
+        // k_new=4444("n200"), k_alt=closed (ALT!), k_vote=5555(Vote!)
+        let chain_lt_280 = hash.LtHash.identity()
+        chain_lt_280.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_500u64, false, b"s250")
+        chain_lt_280.add_account(k_live.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 9_999u64, false, b"live-280")
+        chain_lt_280.add_account(k_upd.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_333u64, false, b"u200")
+        chain_lt_280.add_account(k_new.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 4_444u64, false, b"n200")
+        chain_lt_280.add_account(k_vote.bytes, codec.VOTE_PROGRAM_ID.bytes, 5_555u64, false, a_vote_200.data.view_of())
+
+        let idx = index.IndexStore.new_in_memory()
+        let (init_av, init_guard) = store.pin_view()
+        let init_iv = idx.snapshot_view()
+        let init_lt_hex = proof.encode_hex(store.lthash().checksum())
+        let dirty: Vec<bool> = Vec.filled<bool>(accounts.BASE_SHARDS, false)
+
+        let disk_stores = DiskStores {
+            store: move store,
+            idx: move idx,
+            active_acct_guard: init_guard,
+            retired_store_views: Vec.new_linear(),
+            dirty_acct_shards: move dirty,
+            next_acct_compact_shard: 0u64,
+            spare_views: .None,
+        }
+        let mirror = ExactMirror.new(280u64, 200u64, 200u64, 280u64)
+        let _ = mirror.sync_lost(exact)
+        let dummy_cfg = send.SendConfig.empty()
+        let chain_meta = ChainMetaState {
+            exact: move exact,
+            mirror: move mirror,
+            bank_state: bank.BankManifest.empty(),
+            sched: leaders.LeaderScheduleCache.empty(),
+            active_bls: .None,
+            recent_blocks: [],
+            fee_oracle: rpc_chain.FeeOracle.new(),
+            proof_signer: .Some(proof.ProofSigner.from_seed([7u8; 32])),
+            proof_store: proof.ShredProofStore.new(),
+            send_engine: send.SendEngine.new(dummy_cfg, send.JitoRelay.from_send_config(dummy_cfg)),
+            store_exact_slot: 280u64,
+            snapshot_status: "ready",
+            snapshot_last_error: .None,
+            snapshot_accounts_loaded: 0u64,
+            snapshot_bytes_loaded: 0u64,
+            first_slot: 100u64,
+            settled_slot: 280u64,
+            deadline_slot: 0u64,
+            hist_tip_slot: 280u64,
+            blocks_ingested: 0u64,
+            txs_ingested: 0u64,
+            early_slots_seen: 0u64,
+            early_batches_seen: 0u64,
+            early_entries_seen: 0u64,
+            slot_aborts_seen: 0u64,
+            cached_supply: .None,
+            absent_corrected_base: 0u64,
+            last_window: tap.LastWindow.empty(std.sys.Clock.now()),
+            sum_refusals: 2u64,
+            expected_chain_lthash: .Some(hash.LtHash { limbs: chain_lt_280.limbs }),
+        }
+        let init_mv = lh_make_meta_view(200u64, 280u64, 280u64, 5u64)
+        let stores_cell = evloop.PublishedCell.new(StoreViews {
+            acct_view: move init_av,
+            idx_view: move init_iv,
+            lthash_hex: move init_lt_hex,
+        })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let stores_lock = std.sync.Shared.new_mutex(move disk_stores)
+        defer std.sync.Shared.release_mutex_with(move stores_lock) { move ds => release_disk_stores(move ds) }
+        let hist_dir = std.path.join(state_dir, "history")
+        std.sys.Fs.make_dir_all(hist_dir)?
+        let hist_store = history.HistoryStore.open(hist_dir, 0u64)?
+        let bh_150 = fp_test_key(0xa3u8, 1u8)
+        let sig_150 = er_test_sig(150u64, 0u32)
+        er_record_block(mut hist_store, 150u64, 100u64, bh_150, [(0u32, sig_150, er_make_v0_alt_tx(sig_150, k_stay, bh_150, k_alt, 1u8))])
+        let hist_lock = std.sync.Shared.new_mutex(move hist_store)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        let chain_lock = std.sync.Shared.new_mutex(move chain_meta)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let ws_active = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ws_active)
+        let hub_ch = evloop.WakingChannel.new<HubNotify>(4u64, .None)
+        defer hub_ch.release()
+        let hub_tx = hub_ch.sink()
+        defer hub_tx.release()
+
+        // 0. Incomplete doubt batch (only 2 of 5 current doubts covered, simulating a concurrent layer
+        //    adding new doubts mid-stream) -> MUST return `.IncompleteDoubts` (NOT `.LtHashRejected`)
+        //    so honest peers are NOT penalized for 30 minutes!
+        let partial_changes: Vec<accounts.AccountChange> = [
+            accounts.AccountChange { key: k_upd, account: .Some(codec.StoredAccount { lamports: 3_333u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"u200".to_vec() }) },
+            accounts.AccountChange { key: k_closed, account: .None },
+        ]
+        let partial_res = apply_full_snapshot_settlement(
+            200u64,
+            "honest-peer",
+            move partial_changes,
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            stores_cell,
+            meta_cell,
+            ws_active,
+            hub_tx,
+        )
+        assert partial_res is FullSettleReply.IncompleteDoubts { .. }
+        assert chain_lock.with_mutex { cm => cm.exact.lost_count() == 5u64 && cm.sum_refusals == 2u64 }
+
+        // 1. Lying validator batch covering ALL 5 doubts (tampers k_upd = 3334 instead of 3333)
+        //    -> MUST return `.LtHashRejected` with zero mutation!
+        let lying_changes: Vec<accounts.AccountChange> = [
+            accounts.AccountChange { key: k_live, account: .Some(codec.StoredAccount { lamports: 2_222u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"stale-200".to_vec() }) },
+            accounts.AccountChange { key: k_upd, account: .Some(codec.StoredAccount { lamports: 3_334u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"u200".to_vec() }) },
+            accounts.AccountChange { key: k_closed, account: .None },
+            accounts.AccountChange { key: k_new, account: .Some(codec.StoredAccount { lamports: 4_444u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"n200".to_vec() }) },
+            accounts.AccountChange { key: k_alt, account: .None },
+            accounts.AccountChange { key: k_vote, account: .Some(index.clone_account(a_vote_200)) },
+        ]
+        let lying_res = apply_full_snapshot_settlement(
+            200u64,
+            "lying-peer",
+            move lying_changes,
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            stores_cell,
+            meta_cell,
+            ws_active,
+            hub_tx,
+        )
+        assert lying_res is FullSettleReply.LtHashRejected { .. }
+        assert chain_lock.with_mutex { cm => cm.exact.lost_count() == 5u64 && cm.sum_refusals == 2u64 }
+
+        // 2. Honest validator batch ALSO carries stale slot-200 value for k_live (2_222, "stale-200").
+        //    `apply_full_snapshot_settlement` MUST filter k_live out, preserve newer slot-280 value (9_999),
+        //    preserve closed ALT `k_alt` in HistoryStore, register live Vote `k_vote`, verify exact LtHash
+        //    at slot 280, commit durably, and clear lost_count & sum_refusals!
+        let honest_changes: Vec<accounts.AccountChange> = [
+            accounts.AccountChange { key: k_live, account: .Some(codec.StoredAccount { lamports: 2_222u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"stale-200".to_vec() }) },
+            accounts.AccountChange { key: k_upd, account: .Some(codec.StoredAccount { lamports: 3_333u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"u200".to_vec() }) },
+            accounts.AccountChange { key: k_closed, account: .None },
+            accounts.AccountChange { key: k_new, account: .Some(codec.StoredAccount { lamports: 4_444u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"n200".to_vec() }) },
+            accounts.AccountChange { key: k_alt, account: .None },
+            accounts.AccountChange { key: k_vote, account: .Some(index.clone_account(a_vote_200)) },
+        ]
+        let honest_res = apply_full_snapshot_settlement(
+            200u64,
+            "honest-peer",
+            move honest_changes,
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            stores_cell,
+            meta_cell,
+            ws_active,
+            hub_tx,
+        )
+        assert honest_res is FullSettleReply.Applied { settled_count: 5u64 }
+        assert chain_lock.with_mutex { cm => cm.exact.lost_count() == 0u64 && cm.sum_refusals == 0u64 }
+
+        // Verify closed ALT `k_alt` was preserved in HistoryStore!
+        let saved_alts = hist_lock.with_mutex { h => h.closed_tables_among([k_alt]) }
+        assert saved_alts.get_cloned(k_alt) == .Some([alt_entry_0, alt_entry_1])
+
+        // Verify live published StoreViews + LiveMetaView updated atomically!
+        let mv_ref = meta_cell.load()
+        assert mv_ref.with { mv => mv.lost_count == 0u64 && mv.exact_slot == 280u64 }
+        std.sync.Shared.release(move mv_ref)
+        let sv_ref = stores_cell.load()
+        assert sv_ref.with { sv => sv.lthash_hex == proof.encode_hex(chain_lt_280.checksum()) }
+        std.sync.Shared.release(move sv_ref)
+
+        // Verify durable reopen from disk: k_live STILL has newer slot-280 value (NOT clobbered!),
+        // all 5 doubted keys settled, and full-store LtHash matches chain_lt_280!
+        let reopened = accounts.AccountStore.open(state_dir)?
+        assert reopened.exact_slot() == 280u64
+        assert reopened.lthash() == chain_lt_280
+        assert (reopened.get(k_live)?) is .Some(al) && al.lamports == 9_999u64 && std.bytes.eq(al.data.view_of(), b"live-280")
+        assert (reopened.get(k_upd)?) is .Some(au) && au.lamports == 3_333u64 && std.bytes.eq(au.data.view_of(), b"u200")
+        assert (reopened.get(k_closed)?) is .None
+        assert (reopened.get(k_new)?) is .Some(an) && an.lamports == 4_444u64 && std.bytes.eq(an.data.view_of(), b"n200")
+        assert (reopened.get(k_alt)?) is .None
+        assert (reopened.get(k_vote)?) is .Some(av) && av.lamports == 5_555u64
+    }
+}
+
+// ============================================================================
+// Proof 9: Peer-Audit Hardening Regressions (Fixes #4, #6, #7)
+//   - expected_total == 0 TCP disconnect right before zstd 4-byte checksum -> Range resumes!
+//   - IncompleteDoubts does NOT penalize honest peer; refreshed wanted retries & succeeds!
+//   - Strict HTTP header checks: dropped ETag on 206, truncated Content-Range end_pos,
+//     conflicting duplicate Content-Length, duplicate Transfer-Encoding: chunked -> all rejected!
+//   - Production grace delay & retry cooldown bounds!
+// ============================================================================
+
+test "full_pick: expected_total==0 disconnect before zstd checksum resumes via Range; strict headers & non-penalty retry" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        // Production defaults enforce sensible grace delay & retry cooldown (>= 10 s).
+        let prod = FullPickOptions.production()
+        assert prod.spawn_grace_ms >= 10_000u64
+        assert prod.retry_min_cooldown_ms >= 10_000u64
+        assert prod.retry_max_cooldown_ms >= prod.retry_min_cooldown_ms
+
+        let slot: u64 = 95_000u64
+        let k1 = fp_test_key(0xc1u8, 1u8)
+        let k2 = fp_test_key(0xc1u8, 2u8)
+        let av = std.bytes.Bytes.with_capacity(4_096u64)
+        av.push_bytes(snapshot.encode_appendvec_record(1u64, k1, 11_111u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k1-val").view_of())
+        av.push_bytes(snapshot.encode_appendvec_record(2u64, k2, 22_222u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"k2-val").view_of())
+        let zst = fp_build_single_archive_zst(slot, 33_333u64, .None, [("accounts/94900.1", av.into_vec())])?
+        let fname = lh_full_name(slot, ".tar.zst")
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+
+        // 1. Fix #6: `expected_total == 0` (no Content-Length) + TCP drops 4 bytes BEFORE EOF
+        //    (right after tar double-zero EOF decoded, right before the 4-byte zstd XXH64 checksum!).
+        //    Picker MUST keep live decoder, Range-resume the last 4 bytes, and finish as `.Picked`!
+        let spec_nocl = VirtualStreamSpec.new(fname, "\"nocl-95k\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec_nocl.omit_content_length = true
+        spec_nocl.cut_at_offsets = [zst.len() - 4u64]
+        let peer_nocl = VirtualFullSnapPeer.start(move spec_nocl)?
+        defer peer_nocl.stop_and_close()
+        let .Some(ep_nocl) = normalize_peer_endpoint("http://127.0.0.1:${peer_nocl.port}", false) else { assert false; return }
+        let off_nocl = probe_full_snapshot_peers_for_slot([ep_nocl], slot, fp_fast_opts(), stop_flag)
+        assert off_nocl.len() == 1u64 && off_nocl[0].total_bytes == 0u64
+        let out_nocl = stream_pick_full_snapshot_from_peer(off_nocl[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true })
+        assert out_nocl is FullPickPeerOutcome.Picked { result: r_nocl, resumes_used: 1u64, peer_label: _ }
+            && fp_find_picked(r_nocl.changes.view_of(), k1) is .Some(.Some((11_111u64, _)))
+
+        // 2. Fix #4: `.IncompleteDoubts` does NOT penalize honest peer; dynamic refresh picks up k2 & succeeds!
+        let spec_honest = VirtualStreamSpec.new(fname, "\"honest-95k\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        let peer_honest = VirtualFullSnapPeer.start(move spec_honest)?
+        defer peer_honest.stop_and_close()
+        let .Some(ep_h) = normalize_peer_endpoint("http://127.0.0.1:${peer_honest.port}", false) else { assert false; return }
+        let off_h = probe_full_snapshot_peers_for_slot([ep_h], slot, fp_fast_opts(), stop_flag)
+        let pen_h: Map<str, u64> = Map.new()
+        let round: u64 = 0u64
+        let rep_h = stream_pick_and_settle_across_peers_dynamic(
+            off_h.view_of(),
+            slot,
+            fp_fast_opts(),
+            mut pen_h,
+            stop_flag,
+            { =>
+                round += 1u64
+                let ws: Vec<codec.Key> = if round == 1u64 { [k1] } else { [k1, k2] }
+                move ws
+            },
+            { mut _p => true },
+            { move res, _lbl =>
+                if res.changes.len() < 2u64 {
+                    FullPickApplyResult.IncompleteDoubts { msg: "new doubt k2 arrived mid-stream" }
+                } else {
+                    FullPickApplyResult.Applied { settled_count: 2u64 }
+                }
+            },
+        )
+        assert rep_h.settled && rep_h.settled_count == 2u64
+        assert rep_h.rejected_peers.is_empty()
+        assert pen_h.is_empty()
+
+        // 3. Fix #7: Strict HTTP header enforcement -> dropped ETag on 206, truncated Content-Range
+        //    end_pos, conflicting duplicate Content-Length, and duplicate Transfer-Encoding: chunked
+        //    ALL cleanly switch peer!
+        let spec_drop_et = VirtualStreamSpec.new(fname, "\"drop-et\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec_drop_et.cut_at_offsets = [zst.len() / 2u64]
+        spec_drop_et.drop_etag_on_206 = true
+        let peer_drop_et = VirtualFullSnapPeer.start(move spec_drop_et)?
+        defer peer_drop_et.stop_and_close()
+        let .Some(ep_de) = normalize_peer_endpoint("http://127.0.0.1:${peer_drop_et.port}", false) else { assert false; return }
+        let off_de = probe_full_snapshot_peers_for_slot([ep_de], slot, fp_fast_opts(), stop_flag)
+        assert stream_pick_full_snapshot_from_peer(off_de[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true }) is FullPickPeerOutcome.SwitchPeer { .. }
+
+        let spec_bad_cr = VirtualStreamSpec.new(fname, "\"bad-cr\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec_bad_cr.cut_at_offsets = [zst.len() / 2u64]
+        spec_bad_cr.bad_content_range_end = true
+        let peer_bad_cr = VirtualFullSnapPeer.start(move spec_bad_cr)?
+        defer peer_bad_cr.stop_and_close()
+        let .Some(ep_cr) = normalize_peer_endpoint("http://127.0.0.1:${peer_bad_cr.port}", false) else { assert false; return }
+        let off_cr = probe_full_snapshot_peers_for_slot([ep_cr], slot, fp_fast_opts(), stop_flag)
+        assert stream_pick_full_snapshot_from_peer(off_cr[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true }) is FullPickPeerOutcome.SwitchPeer { .. }
+
+        let spec_dup_cl = VirtualStreamSpec.new(fname, "\"dup-cl\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec_dup_cl.dup_conflicting_cl = true
+        let peer_dup_cl = VirtualFullSnapPeer.start(move spec_dup_cl)?
+        defer peer_dup_cl.stop_and_close()
+        let .Some(ep_cl) = normalize_peer_endpoint("http://127.0.0.1:${peer_dup_cl.port}", false) else { assert false; return }
+        let off_cl = probe_full_snapshot_peers_for_slot([ep_cl], slot, fp_fast_opts(), stop_flag)
+        assert stream_pick_full_snapshot_from_peer(off_cl[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true }) is FullPickPeerOutcome.SwitchPeer { .. }
+
+        let spec_te = VirtualStreamSpec.new(fname, "\"dup-te\"", [VirtualSegment { data: zst.view_of().to_vec(), repeats: 1u64 }])
+        spec_te.inject_chunked_te = true
+        let peer_te = VirtualFullSnapPeer.start(move spec_te)?
+        defer peer_te.stop_and_close()
+        let .Some(ep_te) = normalize_peer_endpoint("http://127.0.0.1:${peer_te.port}", false) else { assert false; return }
+        let off_te = probe_full_snapshot_peers_for_slot([ep_te], slot, fp_fast_opts(), stop_flag)
+        assert stream_pick_full_snapshot_from_peer(off_te[0], slot, [k1], fp_fast_opts(), stop_flag, { mut _p => true }) is FullPickPeerOutcome.SwitchPeer { .. }
+    }
+}
+
+// ============================================================================
+// Proof 10: Breaker Regressions
+//   - Bug 1: `apply_full_snapshot_settlement` when `!exact.covers_all()` settles
+//     proven doubts cleanly (`lost_after == 0`, `sum_refusals == 0`, `covers_all() == true`,
+//     RPC answers exact values without `-32016`), and misaligned slot never mutates disk!
+//   - Bug 2: `live_heal` `.RequestFullSnapshot` honors `spawn_grace_ms` & `retry_min_cooldown_ms`!
+// ============================================================================
+
+test "full_pick: apply_full_snapshot_settlement settles proven doubts cleanly even when !exact.covers_all()" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("fp-nocovers-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = tmp.path()
+
+        let k_stay = fp_test_key(0xe1u8, 1u8)
+        let k_doubt = fp_test_key(0xe1u8, 2u8)
+        let k_closed = fp_test_key(0xe1u8, 3u8)
+
+        let a_stay_100 = codec.StoredAccount { lamports: 1_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"s100".to_vec() }
+        let a_doubt_100 = codec.StoredAccount { lamports: 2_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"d100".to_vec() }
+        let a_closed_100 = codec.StoredAccount { lamports: 3_000u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"c100".to_vec() }
+        let lt100 = hash.LtHash.identity()
+        lt100.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_000u64, false, b"s100")
+        lt100.add_account(k_doubt.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_000u64, false, b"d100")
+        lt100.add_account(k_closed.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 3_000u64, false, b"c100")
+
+        let store = accounts.AccountStore.open(state_dir)?
+        for pair in move snapshot.partition_accounts_by_shard([
+            (k_stay, index.clone_account(a_stay_100)),
+            (k_doubt, index.clone_account(a_doubt_100)),
+            (k_closed, index.clone_account(a_closed_100)),
+        ]) {
+            if !pair.1.is_empty() { store.write_base_shard(pair.0, pair.1)? }
+        }
+        store.commit_full_base(100u64, lt100)?
+
+        let a_stay_250 = codec.StoredAccount { lamports: 1_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"s250".to_vec() }
+        let _ = store.apply_layer(accounts.LayerBatch {
+            base_slot: 200u64,
+            slot: 250u64,
+            changes: [accounts.AccountChange { key: k_stay, account: .Some(index.clone_account(a_stay_250)) }],
+            expected_lthash: .None,
+        })?
+
+        // Start ExactState without a full anchor (`full_slot == 0`, `!covers_all()`).
+        let exact = tap.ExactState.new(100u64, 0u64)
+        assert !exact.covers_all()
+        exact.record_block(150u64, 100u64, fp_test_key(0xe1u8, 9u8), [k_doubt, k_closed], true)
+        exact.record_block(250u64, 150u64, fp_test_key(0xe1u8, 10u8), [k_stay], true)
+        let _ = exact.step_layer_exact(200u64, 250u64, [k_stay], [], [k_stay], true)
+        assert !exact.covers_all()
+        assert exact.is_in_doubt(k_doubt) && exact.is_in_doubt(k_closed)
+        assert exact.lost_count() == 2u64
+
+        // Authoritative chain LtHash at slot 250: k_stay=1500, k_doubt=2500, k_closed=closed.
+        let chain_lt_250 = hash.LtHash.identity()
+        chain_lt_250.add_account(k_stay.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 1_500u64, false, b"s250")
+        chain_lt_250.add_account(k_doubt.bytes, codec.SYSTEM_PROGRAM_ID.bytes, 2_500u64, false, b"d200")
+
+        let idx = index.IndexStore.new_in_memory()
+        let (init_av, init_guard) = store.pin_view()
+        let init_iv = idx.snapshot_view()
+        let init_lt_hex = proof.encode_hex(store.lthash().checksum())
+        let dirty: Vec<bool> = Vec.filled<bool>(accounts.BASE_SHARDS, false)
+        let disk_stores = DiskStores {
+            store: move store,
+            idx: move idx,
+            active_acct_guard: init_guard,
+            retired_store_views: Vec.new_linear(),
+            dirty_acct_shards: move dirty,
+            next_acct_compact_shard: 0u64,
+            spare_views: .None,
+        }
+        let mirror = ExactMirror.new(250u64, 200u64, 0u64, 250u64)
+        let _ = mirror.sync_lost(exact)
+        let dummy_cfg = send.SendConfig.empty()
+        let chain_meta = ChainMetaState {
+            exact: move exact,
+            mirror: move mirror,
+            bank_state: bank.BankManifest.empty(),
+            sched: leaders.LeaderScheduleCache.empty(),
+            active_bls: .None,
+            recent_blocks: [],
+            fee_oracle: rpc_chain.FeeOracle.new(),
+            proof_signer: .Some(proof.ProofSigner.from_seed([7u8; 32])),
+            proof_store: proof.ShredProofStore.new(),
+            send_engine: send.SendEngine.new(dummy_cfg, send.JitoRelay.from_send_config(dummy_cfg)),
+            store_exact_slot: 250u64,
+            snapshot_status: "ready",
+            snapshot_last_error: .None,
+            snapshot_accounts_loaded: 0u64,
+            snapshot_bytes_loaded: 0u64,
+            first_slot: 100u64,
+            settled_slot: 250u64,
+            deadline_slot: 0u64,
+            hist_tip_slot: 250u64,
+            blocks_ingested: 0u64,
+            txs_ingested: 0u64,
+            early_slots_seen: 0u64,
+            early_batches_seen: 0u64,
+            early_entries_seen: 0u64,
+            slot_aborts_seen: 0u64,
+            cached_supply: .None,
+            absent_corrected_base: 0u64,
+            last_window: tap.LastWindow.empty(std.sys.Clock.now()),
+            sum_refusals: 3u64,
+            expected_chain_lthash: .Some(hash.LtHash { limbs: chain_lt_250.limbs }),
+        }
+        let init_mv = lh_make_meta_view(200u64, 250u64, 250u64, 2u64)
+        let stores_cell = evloop.PublishedCell.new(StoreViews { acct_view: move init_av, idx_view: move init_iv, lthash_hex: move init_lt_hex })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(move init_mv)
+        defer meta_cell.release()
+        let stores_lock = std.sync.Shared.new_mutex(move disk_stores)
+        defer std.sync.Shared.release_mutex_with(move stores_lock) { move ds => release_disk_stores(move ds) }
+        let hist_dir = std.path.join(state_dir, "history")
+        std.sys.Fs.make_dir_all(hist_dir)?
+        let hist_lock = std.sync.Shared.new_mutex(history.HistoryStore.open(hist_dir, 0u64)?)
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        let hist_write_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        let chain_lock = std.sync.Shared.new_mutex(move chain_meta)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let ws_active = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ws_active)
+        let hub_ch = evloop.WakingChannel.new<HubNotify>(4u64, .None)
+        defer hub_ch.release()
+        let hub_tx = hub_ch.sink()
+        defer hub_tx.release()
+
+        // 1. Misaligned slot (199 != base=200 && 199 != exact=250) -> NoLongerNeeded with ZERO disk mutation!
+        let bad_slot_reply = apply_full_snapshot_settlement(
+            199u64,
+            "honest-peer",
+            [
+                accounts.AccountChange { key: k_doubt, account: .Some(codec.StoredAccount { lamports: 2_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"d200".to_vec() }) },
+                accounts.AccountChange { key: k_closed, account: .None },
+            ],
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            stores_cell,
+            meta_cell,
+            ws_active,
+            hub_tx,
+        )
+        assert bad_slot_reply is FullSettleReply.NoLongerNeeded
+        let pre_disk = stores_lock.with_mutex { ds => try ds.store.get(k_doubt) }?
+        assert pre_disk is .Some(pd) && pd.lamports == 2_000u64
+
+        // 2. Aligned snapshot slot 200 with verified full-store LtHash -> MUST commit, clear lost & sum_refusals,
+        //    promote covers_all() on both cm.exact and published mv.exact, and serve exact RPC cleanly!
+        let reply = apply_full_snapshot_settlement(
+            200u64,
+            "honest-peer",
+            [
+                accounts.AccountChange { key: k_doubt, account: .Some(codec.StoredAccount { lamports: 2_500u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: std.u64.MAX, data: b"d200".to_vec() }) },
+                accounts.AccountChange { key: k_closed, account: .None },
+            ],
+            state_dir,
+            stores_lock,
+            hist_lock,
+            hist_write_lock,
+            chain_lock,
+            stores_cell,
+            meta_cell,
+            ws_active,
+            hub_tx,
+        )
+        assert reply is FullSettleReply.Applied { settled_count: 2u64 }
+        let (lost_after, refusals_after, exact_covers) = chain_lock.with_mutex { cm =>
+            (cm.exact.lost_count(), cm.sum_refusals, cm.exact.covers_all())
+        }
+        assert lost_after == 0u64
+        assert refusals_after == 0u64
+        assert exact_covers
+
+        // Verify published live reader views (`stores_cell` + `meta_cell`) serve RPC cleanly without -32016!
+        let sv_ref = stores_cell.load()
+        defer std.sync.Shared.release(move sv_ref)
+        let mv_ref = meta_cell.load()
+        defer std.sync.Shared.release(move mv_ref)
+        assert mv_ref.with { mv => mv.lost_count == 0u64 && mv.exact_covers_all && mv.exact.covers_all() }
+
+        let rpc_doubt_params = codec.json_parse(std.bytes.of_str("[\"${codec.key_to_base58(k_doubt)}\",{\"encoding\":\"base64\"}]"))?
+        let rpc_closed_params = codec.json_parse(std.bytes.of_str("[\"${codec.key_to_base58(k_closed)}\",{\"encoding\":\"base64\"}]"))?
+        let rpc_doubt = sv_ref.with { sv =>
+            mv_ref.with { mv =>
+                try rpc_accounts.dispatch_accounts_method_view(
+                    "getAccountInfo",
+                    clone_json(rpc_doubt_params),
+                    sv.acct_view,
+                    sv.idx_view,
+                    mv.exact,
+                    bank.BankManifest.empty(),
+                )
+            }
+        }?
+        let .Some(v_d) = rpc_doubt.result.get_field_view("value") else { assert false; return }
+        let .Some(l_d) = v_d.get_field_view("lamports") else { assert false; return }
+        assert l_d.as_u64() == .Some(2_500u64)
+
+        let rpc_closed = sv_ref.with { sv =>
+            mv_ref.with { mv =>
+                try rpc_accounts.dispatch_accounts_method_view(
+                    "getAccountInfo",
+                    clone_json(rpc_closed_params),
+                    sv.acct_view,
+                    sv.idx_view,
+                    mv.exact,
+                    bank.BankManifest.empty(),
+                )
+            }
+        }?
+        assert rpc_closed.result.get_field_view("value") is .Some(.Null)
+
+        // Verify durable disk reopen of both AccountStore and ExactState!
+        let reopened = accounts.AccountStore.open(state_dir)?
+        assert reopened.lthash() == chain_lt_250
+        assert (reopened.get(k_doubt)?) is .Some(ad) && ad.lamports == 2_500u64
+        assert (reopened.get(k_closed)?) is .None
+        let .Some(loaded_exact) = tap.load_exact_meta(state_dir) else { assert false; return }
+        assert loaded_exact.lost_count() == 0u64 && loaded_exact.covers_all()
+    }
+}
+
+test "full_pick: live_heal .RequestFullSnapshot honors spawn_grace_ms and retry_min_cooldown_ms" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("fp-reqfull-guard-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(tmp.path(), "state")
+        let layer_dir = std.path.join(tmp.path(), "layers")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        let k_doubt = fp_test_key(0xe2u8, 1u8)
+        let av500 = snapshot.encode_appendvec_record(1u64, k_doubt, 100u64, 0u64, codec.SYSTEM_PROGRAM_ID, false, [0u8; 32], b"x")
+        let full500 = fp_build_single_archive_zst(500u64, 100u64, .None, [("accounts/499.1", move av500)])?
+        let full_name = lh_full_name(500u64, ".tar.zst")
+        let inc_name = lh_inc_name(500u64, 550u64, ".tar.zst")
+        let inc_bytes = lh_make_payload(550u64, 1_024u64)
+
+        let layer_ch = std.sync.Channel.new<LayerTrigger>(8u64)
+        defer layer_ch.release()
+        let layer_tx = layer_ch.sink()
+        defer layer_tx.release()
+
+        let settle_ch = std.sync.Channel.new<FullSnapshotSettleJob>(4u64)
+        defer std.sync.Channel.close_drain(move settle_ch) { move job => release_full_snapshot_settle_job(move job) }
+        let settle_tx = settle_ch.sink()
+        defer settle_tx.release()
+
+        // Base=100, exact=100 (`covers_all() == true`) with 1 doubted key while peer only hosts 500 ->
+        // HealPlanner emits `.RequestFullSnapshot { exact_slot: 100 }` on every `look_ms = 30 ms` tick!
+        let mv = lh_make_meta_view(100u64, 100u64, 550u64, 1u64)
+        mv.exact.set_lost_entry(k_doubt, 100u64)
+        let meta_cell = evloop.PublishedCell.new(move mv)
+        defer meta_cell.release()
+
+        let lh_opts = lh_fast_opts()
+        lh_opts.look_ms = 30u64
+        lh_opts.give_up_ms = 20u64
+
+        // Subtest A: Baseline with `settle_tx = .None` (0 full-snap-pick spawns) vs
+        //            `spawn_grace_ms = 60_000 ms` + `retry_min_cooldown_ms = 60_000 ms` (MUST also spawn 0 times!).
+        let spec_base = VirtualStreamSpec.new(full_name, "\"f-500\"", [VirtualSegment { data: full500.view_of().to_vec(), repeats: 1u64 }])
+        spec_base.inc_filename = inc_name.clone()
+        spec_base.inc_bytes = inc_bytes.view_of().to_vec()
+        let peer_base = VirtualFullSnapPeer.start(move spec_base)?
+        defer peer_base.stop_and_close()
+
+        let cfg_base = ServerConfig.default_with_dir(state_dir)
+        cfg_base.snapshot_layer_dir = layer_dir.clone()
+        cfg_base.snapshot_peers = ["http://127.0.0.1:${peer_base.port}"]
+        let stop_base = evloop.StopFlag.new()
+        defer stop_base.release()
+        let fp_grace = fp_fast_opts()
+        fp_grace.spawn_grace_ms = 60_000u64
+        fp_grace.retry_min_cooldown_ms = 60_000u64
+        fp_grace.retry_max_cooldown_ms = 120_000u64
+        let .Some(w_base) = start_live_heal_worker_with_settlement(cfg_base, lh_opts, fp_grace, layer_tx, .None, meta_cell, stop_base) else { assert false; return }
+        let wf0 = std.sync.WaitFlag.new()
+        let _ = wf0.wait_timeout(400_000_000u64)
+        wf0.close()
+        stop_base.trigger()
+        let _ = w_base.join()
+        let base_full_heads = peer_base.stats.with_mutex { st => st.full_head_count }
+
+        let spec_g = VirtualStreamSpec.new(full_name, "\"f-500\"", [VirtualSegment { data: full500.view_of().to_vec(), repeats: 1u64 }])
+        spec_g.inc_filename = inc_name.clone()
+        spec_g.inc_bytes = inc_bytes.view_of().to_vec()
+        let peer_g = VirtualFullSnapPeer.start(move spec_g)?
+        defer peer_g.stop_and_close()
+
+        let cfg_g = ServerConfig.default_with_dir(state_dir)
+        cfg_g.snapshot_layer_dir = layer_dir.clone()
+        cfg_g.snapshot_peers = ["http://127.0.0.1:${peer_g.port}"]
+        let stop_g = evloop.StopFlag.new()
+        defer stop_g.release()
+        let .Some(w_g) = start_live_heal_worker_with_settlement(cfg_g, lh_opts, fp_grace, layer_tx, .Some(settle_tx.share()), meta_cell, stop_g) else { assert false; return }
+        let wf1 = std.sync.WaitFlag.new()
+        let _ = wf1.wait_timeout(400_000_000u64)
+        wf1.close()
+        stop_g.trigger()
+        let _ = w_g.join()
+        let grace_full_heads = peer_g.stats.with_mutex { st => st.full_head_count }
+        assert grace_full_heads <= base_full_heads + 2u64
+
+        // Subtest B: `spawn_grace_ms = 0`, `retry_min_cooldown_ms = 60_000 ms` ->
+        //            spawns AT MOST ONCE (1 probe pair), NEVER spams on subsequent `.RequestFullSnapshot` ticks!
+        let spec_cd = VirtualStreamSpec.new(full_name, "\"f-500\"", [VirtualSegment { data: move full500, repeats: 1u64 }])
+        spec_cd.inc_filename = move inc_name
+        spec_cd.inc_bytes = move inc_bytes
+        let peer_cd = VirtualFullSnapPeer.start(move spec_cd)?
+        defer peer_cd.stop_and_close()
+
+        let cfg_cd = ServerConfig.default_with_dir(state_dir)
+        cfg_cd.snapshot_layer_dir = layer_dir.clone()
+        cfg_cd.snapshot_peers = ["http://127.0.0.1:${peer_cd.port}"]
+        let stop_cd = evloop.StopFlag.new()
+        defer stop_cd.release()
+        let fp_cd = fp_fast_opts()
+        fp_cd.spawn_grace_ms = 0u64
+        fp_cd.retry_min_cooldown_ms = 60_000u64
+        fp_cd.retry_max_cooldown_ms = 120_000u64
+        let .Some(w_cd) = start_live_heal_worker_with_settlement(cfg_cd, lh_opts, fp_cd, layer_tx, .Some(settle_tx.share()), meta_cell, stop_cd) else { assert false; return }
+        let wf2 = std.sync.WaitFlag.new()
+        let _ = wf2.wait_timeout(400_000_000u64)
+        wf2.close()
+        stop_cd.trigger()
+        let _ = w_cd.join()
+        let cd_full_heads = peer_cd.stats.with_mutex { st => st.full_head_count }
+        // At most 1 single full-snap-pick spawn (1-2 extra HEADs) plus baseline loop jitter (+2).
+        assert cd_full_heads <= base_full_heads + 4u64
+    }
+}

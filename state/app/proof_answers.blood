@@ -126,9 +126,9 @@ priv fn prove_account_offlock(
     now_ms: u64,
     chain_lock: std.sync.Shared<std.sync.Mutex<ChainMetaState>>,
 ) -> codec.JsonValue needs { std.sys.Fs } fails { proof.ProofError } {
-    let (signer, slots, active_bls) = chain_lock.with_mutex { cm =>
+    let (signer_opt, slots, active_bls) = chain_lock.with_mutex { cm =>
         let slots: Vec<u64> = []
-        if state.known {
+        if cm.proof_signer is .Some(_) && state.known {
             if state.last_write_slot is .Some(lw) {
                 if lw <= state.slot && cm.proof_store.has_block_proof(lw) && cm.proof_store.has_leaves(lw) { slots.push(lw) }
             }
@@ -140,6 +140,9 @@ priv fn prove_account_offlock(
             for i in 0u64..near.len() { slots.push(near[i]) }
         }
         (cm.proof_signer, slots, clone_epoch_bls_opt(cm.active_bls))
+    }
+    let .Some(signer) = signer_opt else {
+        fail proof.ProofError.SignerUnavailable
     }
     for i in 0u64..slots.len() {
         let one: [u64; 1] = [slots[i]]

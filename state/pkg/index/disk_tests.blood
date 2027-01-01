@@ -1595,9 +1595,8 @@ test "m6: compacting all dirty shards reclaims sealed & active idx_log files and
         assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
         assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(1u64)))?
 
-        // Compact shard 3 first (shard 8 still dirty -> logs MUST still exist!).
+        // Compact shard 3 first (shard 8 still dirty -> active log MUST still exist; sealed seg 0 may already retire if only shard 3 was in it).
         assert idx.compact_one_shard(INDEX_FAMILY_PROGRAM, 3u64)?
-        assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(0u64)))?
         assert std.sys.Fs.exists(std.path.join(dir, idx_log_filename(1u64)))?
 
         // Compact final dirty shard 8 -> ALL deltas now empty -> BOTH old logs MUST be reclaimed!

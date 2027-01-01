@@ -1,0 +1,308 @@
+// TDD tests for Package 5 (Less written) in `pkg/tap`:
+// - Incremental `exact_state.delta` (`EXD1`) + periodic full `exact_state.bin` (`EXS1`) checkpointing
+// - Byte-for-byte state equivalence vs writing full `exact_state.bin` on every layer
+// - Crash-safe truncated/corrupt tail recovery in `exact_state.delta`
+// - Stale delta ignored after full checkpoint overwrite (`prev_exact_slot` chain guard)
+// - Full checkpoint forced on base change & clean shutdown (100% Rule 1 safe with `f4ca2d8`)
+namespace tap
+
+priv fn ed_key(tag: u64) -> codec.Key {
+    let b: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut b, 0u64, tag)
+    std.bytes.store_u64_le_slice(mut b, 24u64, tag.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    codec.Key { bytes: b }
+}
+
+priv fn same_key_u64_map(a: Map<codec.Key, u64>, b: Map<codec.Key, u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        if a.get_cloned(k) != b.get_cloned(k) { return false }
+    }
+    true
+}
+
+priv fn same_key_bool_map(a: Map<codec.Key, bool>, b: Map<codec.Key, bool>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        if !b.contains(k) { return false }
+    }
+    true
+}
+
+priv fn exact_meta_states_equal(a: ExactState, b: ExactState) -> bool {
+    if a.exact_slot != b.exact_slot
+        || a.base_slot != b.base_slot
+        || a.contiguous_slot != b.contiguous_slot
+        || a.tip_slot != b.tip_slot
+        || a.full_slot != b.full_slot
+        || a.first_slot != b.first_slot
+        || a.silenced_checked != b.silenced_checked
+        || a.steps.len() != b.steps.len()
+        || a.left_layers.len() != b.left_layers.len()
+        || a.last_layer.base != b.last_layer.base
+        || a.last_layer.slot != b.last_layer.slot
+        || a.unfinished_layers.len() != b.unfinished_layers.len()
+    {
+        return false
+    }
+    for i in 0u64..a.steps.len() {
+        if a.steps[i].base != b.steps[i].base || a.steps[i].slot != b.steps[i].slot { return false }
+    }
+    for i in 0u64..a.left_layers.len() {
+        if a.left_layers[i].base != b.left_layers[i].base
+            || a.left_layers[i].slot != b.left_layers[i].slot
+            || !same_key_bool_map(a.left_layers[i].keys, b.left_layers[i].keys)
+            || !same_key_u64_map(a.left_layers[i].lost, b.left_layers[i].lost)
+        {
+            return false
+        }
+    }
+    same_key_u64_map(a.lost, b.lost)
+        && same_key_u64_map(a.account_slot, b.account_slot)
+        && same_key_bool_map(a.closed_accounts, b.closed_accounts)
+        && same_key_u64_map(a.opened, b.opened)
+        && same_key_bool_map(a.untold, b.untold)
+        && same_key_bool_map(a.silenced, b.silenced)
+        && same_key_bool_map(a.runtime, b.runtime)
+        && same_key_bool_map(a.last_layer.keys, b.last_layer.keys)
+        && same_key_u64_map(a.last_layer.lost, b.last_layer.lost)
+        && same_key_u64_map(a.unfinished_keys, b.unfinished_keys)
+}
+
+test "less-written tap: incremental exact_state.delta matches full exact_state.bin across 18 layers + base change and cuts bytes > 5x" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap-exact-delta-")?
+        defer tmp.close_quiet()
+
+        let ex = ExactState.new(1_000u64, 1_000u64)
+        ex.set_full_slot(1_000u64)
+
+        // Populate 600 baseline listed keys on base 1_000 so full exact_state.bin is sizeable (~45 KB)
+        // while each subsequent layer changes only ~15 keys!
+        let live_set: Vec<codec.Key> = []
+        for i in 1u64..=600u64 {
+            live_set.push(ed_key(i))
+        }
+        let prev_slot: u64 = 1_000u64
+        let layers_since_cp: u64 = 0u64
+        let total_delta_written: u64 = 0u64
+        let total_full_would_write: u64 = 0u64
+        let delta_frames_written: u64 = 0u64
+
+        // Layer 1 (slot 1010): initial full checkpoint (layers_since_cp == 0).
+        ex.record_block(1_010u64, 1_000u64, bh(1_010u64), live_set.view_of(), true)
+        let _ = ex.step_layer_exact(1_000u64, 1_010u64, live_set.view_of(), [], live_set.view_of(), true)
+        prev_slot = 1_010u64
+
+        let p0 = ex.prepare_meta_persist(layers_since_cp, 15u64, 0u64)
+        assert p0.is_full
+        let full_size_ref = p0.bytes.len()
+        let wrote_full0 = commit_exact_meta_persist(tmp.path(), move p0)?
+        assert wrote_full0
+        layers_since_cp = 1u64
+        total_delta_written += full_size_ref
+        total_full_would_write += full_size_ref
+
+        // Layers 2..14 (same base 1_000): each layer opens 5 new keys, updates 5 keys, closes 3 keys!
+        for step in 2u64..=14u64 {
+            let slot = 1_000u64 + step * 10u64
+            let newly_changed: Vec<codec.Key> = []
+            let newly_closed: Vec<codec.Key> = []
+            for j in 0u64..5u64 {
+                let nk = ed_key(10_000u64 + step * 100u64 + j)
+                live_set.push(nk)
+                newly_changed.push(nk)
+            }
+            for j in 1u64..=5u64 {
+                newly_changed.push(ed_key(j + step))
+            }
+            // Close 3 previously opened keys cleanly.
+            for j in 0u64..3u64 {
+                let ck = ed_key(10_000u64 + step * 100u64 + j)
+                if step > 2u64 {
+                    let old_ck = ed_key(10_000u64 + (step - 1u64) * 100u64 + j)
+                    newly_closed.push(old_ck)
+                    // Remove old_ck from live_set.
+                    let kept: Vec<codec.Key> = []
+                    for lk in live_set { if lk != old_ck { kept.push(lk) } }
+                    live_set = move kept
+                }
+            }
+            let block_written: Vec<codec.Key> = []
+            for k in newly_changed { block_written.push(k) }
+            for k in newly_closed { block_written.push(k) }
+            ex.record_block(slot, prev_slot, bh(slot), block_written.view_of(), true)
+            let _ = ex.step_layer_exact(1_000u64, slot, live_set.view_of(), newly_closed.view_of(), newly_changed.view_of(), true)
+            prev_slot = slot
+
+            total_full_would_write += ex.encode_meta().len()
+            let pl = ex.prepare_meta_persist(layers_since_cp, 15u64, 0u64)
+            assert !pl.is_full
+            let sz = pl.bytes.len()
+            total_delta_written += sz
+            delta_frames_written += 1u64
+            let wf = commit_exact_meta_persist(tmp.path(), move pl)?
+            assert !wf
+            layers_since_cp += 1u64
+
+            // Reload after EVERY intermediate delta layer and verify 100% exact equality!
+            let loaded_opt = load_exact_meta(tmp.path())
+            assert loaded_opt is .Some(_)
+            if loaded_opt is .Some(loaded) {
+                assert exact_meta_states_equal(loaded, ex)
+            }
+        }
+
+        assert delta_frames_written == 13u64
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), EXACT_DELTA_FILE))?
+        // Proof of massive write reduction (> 5x smaller total bytes written across the 14 layers)!
+        assert total_delta_written * 5u64 < total_full_would_write
+
+        // Layer 15 -> hits checkpoint_every == 15 -> MUST write full EXS1 `exact_state.bin` and remove `exact_state.delta`!
+        let slot15 = 1_150u64
+        let k15 = ed_key(99_001u64)
+        live_set.push(k15)
+        ex.record_block(slot15, prev_slot, bh(slot15), [k15], true)
+        let _ = ex.step_layer_exact(1_000u64, slot15, live_set.view_of(), [], [k15], true)
+        prev_slot = slot15
+        layers_since_cp = 15u64
+        let p15 = ex.prepare_meta_persist(layers_since_cp, 15u64, 0u64)
+        assert p15.is_full
+        assert commit_exact_meta_persist(tmp.path(), move p15)?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), EXACT_DELTA_FILE))?
+        layers_since_cp = 1u64
+
+        // Base change (base 1_000 -> base 1_150) MUST force full EXS1 checkpoint even when layers_since_cp == 1!
+        let slot16 = 1_160u64
+        let k16 = ed_key(99_002u64)
+        ex.record_block(slot16, prev_slot, bh(slot16), [k16], true)
+        let _ = ex.step_layer_exact(1_150u64, slot16, [k16], [], [k16], true)
+        let p16 = ex.prepare_meta_persist(layers_since_cp, 15u64, 0u64)
+        assert p16.is_full
+        assert commit_exact_meta_persist(tmp.path(), move p16)?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), EXACT_DELTA_FILE))?
+        if load_exact_meta(tmp.path()) is .Some(loaded16) {
+            assert exact_meta_states_equal(loaded16, ex)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "less-written tap: truncated/corrupt tail in exact_state.delta recovers cleanly to last valid frame and stale delta is ignored" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap-exact-delta-crash-")?
+        defer tmp.close_quiet()
+
+        let ex = ExactState.new(500u64, 500u64)
+        ex.set_full_slot(500u64)
+        let k1 = ed_key(1u64)
+        let k2 = ed_key(2u64)
+        let k3 = ed_key(3u64)
+
+        ex.record_block(510u64, 500u64, bh(510u64), [k1], true)
+        let _ = ex.step_layer_exact(500u64, 510u64, [k1], [], [k1], true)
+        let p1 = ex.prepare_meta_persist(0u64, 15u64, 0u64)
+        assert p1.is_full
+        assert commit_exact_meta_persist(tmp.path(), move p1)?
+
+        ex.record_block(520u64, 510u64, bh(520u64), [k2], true)
+        let _ = ex.step_layer_exact(500u64, 520u64, [k1, k2], [], [k2], true)
+        let p2 = ex.prepare_meta_persist(1u64, 15u64, 0u64)
+        assert !p2.is_full
+        assert !commit_exact_meta_persist(tmp.path(), move p2)?
+
+        // Append truncated partial garbage simulating crash mid-write on layer 530!
+        let delta_path = std.path.join(tmp.path(), EXACT_DELTA_FILE)
+        let _ = safe.append_and_sync(delta_path, b"EXD1\x01\x00\x00\x00truncated-partial")?
+
+        // load_exact_meta MUST cleanly recover slot 520 without failing!
+        let rec = load_exact_meta(tmp.path())
+        assert rec is .Some(_)
+        if rec is .Some(r) {
+            assert r.exact_slot == 520u64
+            assert exact_meta_states_equal(r, ex)
+        }
+
+        // Now save a full checkpoint at slot 530 via save_exact_meta -> removes delta AND even if a stale
+        // delta remained for slot 510->520, prev_exact_slot chain check ignores it!
+        let stale_delta_bytes = std.sys.Fs.read(delta_path)?
+        ex.record_block(530u64, 520u64, bh(530u64), [k3], true)
+        let _ = ex.step_layer_exact(500u64, 530u64, [k1, k2, k3], [], [k3], true)
+        save_exact_meta(tmp.path(), ex)?
+        assert !std.sys.Fs.exists(delta_path)?
+        // Re-plant stale delta to simulate crash right between exact_state.bin rename and delta unlink!
+        safe.write_atomic_durable(delta_path, stale_delta_bytes.view_of())?
+        let rec2 = load_exact_meta(tmp.path())
+        assert rec2 is .Some(_)
+        if rec2 is .Some(r2) {
+            assert r2.exact_slot == 530u64
+            assert exact_meta_states_equal(r2, ex)
+        }
+    }
+}
+
+test "less-written tap regression (Bug 2): stale exact_state.delta from f4ca2d8 rollback or truncated tail MUST NOT poison subsequent EXD1 deltas" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap-exact-bug2-poison-")?
+        defer tmp.close_quiet()
+
+        let ex = ExactState.new(1_000u64, 1_000u64)
+        ex.set_full_slot(1_000u64)
+        let k1 = ed_key(1u64)
+        let k2 = ed_key(2u64)
+        let k3 = ed_key(3u64)
+        let k4 = ed_key(4u64)
+        let k5 = ed_key(5u64)
+
+        // 1. Write full EXS1 at 1010 and EXD1 delta (1010 -> 1020).
+        ex.record_block(1_010u64, 1_000u64, bh(1_010u64), [k1], true)
+        let _ = ex.step_layer_exact(1_000u64, 1_010u64, [k1], [], [k1], true)
+        assert commit_exact_meta_persist(tmp.path(), ex.prepare_meta_persist(0u64, 15u64, 0u64))?
+
+        ex.record_block(1_020u64, 1_010u64, bh(1_020u64), [k2], true)
+        let _ = ex.step_layer_exact(1_000u64, 1_020u64, [k1, k2], [], [k2], true)
+        assert !commit_exact_meta_persist(tmp.path(), ex.prepare_meta_persist(1u64, 15u64, 0u64))?
+
+        // 2. Simulate rollback to f4ca2d8 (or crash before unlink): exact_state.bin advances to 1030
+        //    WITHOUT removing stale `exact_state.delta` (1010 -> 1020)!
+        ex.record_block(1_030u64, 1_020u64, bh(1_030u64), [k3], true)
+        let _ = ex.step_layer_exact(1_000u64, 1_030u64, [k1, k2, k3], [], [k3], true)
+        let f4_bytes = ex.encode_meta()
+        safe.write_atomic_durable(std.path.join(tmp.path(), EXACT_META_FILE), f4_bytes.view_of())?
+        let delta_path = std.path.join(tmp.path(), EXACT_DELTA_FILE)
+        assert std.sys.Fs.exists(delta_path)?
+
+        // 3. Upgrade back to new binary: load_exact_meta cleans stale delta, then layer 1040 commits EXD1!
+        let .Some(ex_re) = load_exact_meta(tmp.path()) else { assert false; return }
+        assert ex_re.exact_slot == 1_030u64
+        assert !std.sys.Fs.exists(delta_path)?
+
+        ex_re.record_block(1_040u64, 1_030u64, bh(1_040u64), [k4], true)
+        let _ = ex_re.step_layer_exact(1_000u64, 1_040u64, [k1, k2, k3, k4], [], [k4], true)
+        let p4 = ex_re.prepare_meta_persist(1u64, 15u64, 0u64)
+        assert !p4.is_full
+        assert !commit_exact_meta_persist(tmp.path(), move p4)?
+
+        let .Some(ex_after) = load_exact_meta(tmp.path()) else { assert false; return }
+        assert ex_after.exact_slot == 1_040u64
+        assert exact_meta_states_equal(ex_after, ex_re)
+
+        // 4. Direct poisoning guard: plant garbage/stale tail in exact_state.delta WITHOUT calling load_exact_meta,
+        //    then call commit_exact_meta_persist for 1040 -> 1050 (is_full = false) -> MUST self-heal or replace!
+        let stale_prefix = b"EXD1\x01\x00\x00\x00corrupt-stale-prefix-bytes-0123456789"
+        safe.write_atomic_durable(delta_path, stale_prefix)?
+        // Make full exact_state.bin sit at 1040 so 1040->1050 chains directly off exact_state.bin!
+        safe.write_atomic_durable(std.path.join(tmp.path(), EXACT_META_FILE), ex_re.encode_meta().view_of())?
+        ex_re.record_block(1_050u64, 1_040u64, bh(1_050u64), [k5], true)
+        let _ = ex_re.step_layer_exact(1_000u64, 1_050u64, [k1, k2, k3, k4, k5], [], [k5], true)
+        let p5 = ex_re.prepare_meta_persist(1u64, 15u64, 0u64)
+        assert !p5.is_full
+        assert !commit_exact_meta_persist(tmp.path(), move p5)?
+
+        let .Some(ex_final) = load_exact_meta(tmp.path()) else { assert false; return }
+        assert ex_final.exact_slot == 1_050u64
+        assert exact_meta_states_equal(ex_final, ex_re)
+    }
+}
+

@@ -13,9 +13,22 @@ pub struct IndexFold {
     /// The last frame of the log that is in the new file.
     priv last_frame: u32
     priv old: Option<IndexShardMeta>
+    priv old_owner: Option<IndexShardMeta>
+    priv owner_incomplete: bool
     priv lists: Vec<codec.Key>
     priv rows: Vec<(codec.Key, u64, i64)>
     priv mint_rows: Vec<(codec.Key, u64, u64, i64)>
+    priv mint_owner_rows: Vec<(codec.Key, u64, u64, codec.Key, i64)>
+}
+
+pub fn IndexFold.slot(f: IndexFold) -> u64 {
+    f.slot
+}
+
+/// True when this mint shard lacks a paired `.bsio` companion (or has log frames without owner deltas)
+/// and should resolve owners from `AccountSnapshotView` during off-lock `write_with_accounts`.
+pub fn IndexFold.needs_owner_backfill(f: IndexFold) -> bool {
+    f.family == INDEX_FAMILY_MINT && (f.owner_incomplete || (f.old.is_some() && f.old_owner.is_none()))
 }
 
 priv fn keys_in_shard(keys: [codec.Key], shard: u64) -> Vec<codec.Key> {
@@ -26,10 +39,26 @@ priv fn keys_in_shard(keys: [codec.Key], shard: u64) -> Vec<codec.Key> {
     out
 }
 
+priv fn changed_mint_lists_union(idx: IndexStore, shard: u64) -> Vec<codec.Key> {
+    let seen: Set<codec.Key> = Set.new()
+    let out: Vec<codec.Key> = []
+    for k in idx.delta_mint_holders.keys_view() {
+        if index_shard_of_key(k) == shard && seen.insert(k) {
+            out.push(k)
+        }
+    }
+    for k in idx.delta_mint_owners.keys_view() {
+        if index_shard_of_key(k) == shard && seen.insert(k) {
+            out.push(k)
+        }
+    }
+    out
+}
+
 /// The lists of the shard that have changed since it was written.
 priv fn changed_lists(idx: IndexStore, family: u8, shard: u64) -> Vec<codec.Key> {
     if family == INDEX_FAMILY_MINT {
-        keys_in_shard(idx.delta_mint_holders.keys_view(), shard)
+        changed_mint_lists_union(idx, shard)
     } else if family == INDEX_FAMILY_OWNER {
         keys_in_shard(idx.delta_owner_tokens.keys_view(), shard)
     } else if family == INDEX_FAMILY_DELEGATE {
@@ -42,8 +71,14 @@ priv fn changed_lists(idx: IndexStore, family: u8, shard: u64) -> Vec<codec.Key>
 }
 
 priv fn how_many_changed_lists(idx: IndexStore) -> u64 {
+    let mint_total: u64 = idx.delta_mint_holders.len()
+    for k in idx.delta_mint_owners.keys_view() {
+        if !idx.delta_mint_holders.contains(k) {
+            mint_total += 1u64
+        }
+    }
     idx.delta_owner_tokens.len() + idx.delta_delegate_tokens.len() + idx.delta_program_accounts.len()
-        + idx.delta_mint_holders.len() + idx.delta_fields.len()
+        + mint_total + idx.delta_fields.len()
 }
 
 priv fn changed_rows(table: Map<codec.Key, Map<u64, i64>>, lists: [codec.Key]) -> Vec<(codec.Key, u64, i64)> {
@@ -69,6 +104,22 @@ priv fn changed_mint_rows(table: Map<codec.Key, Map<MintHolderKey, i64>>, lists:
         }
     }
     if out.len() > 1u64 { out.sort_by { a, b => compare_mint_delta_row(a, b) } }
+    out
+}
+
+priv fn changed_mint_owner_rows(
+    table: Map<codec.Key, Map<MintOwnerKey, i64>>,
+    lists: [codec.Key],
+) -> Vec<(codec.Key, u64, u64, codec.Key, i64)> {
+    let out: Vec<(codec.Key, u64, u64, codec.Key, i64)> = []
+    for k in lists {
+        if table.get_view(k) is .Some(list) {
+            list.for_each { place, d =>
+                if d != 0i64 { out.push((k, place.amount, place.prefix8, place.owner, d)) }
+            }
+        }
+    }
+    if out.len() > 1u64 { out.sort_by { a, b => compare_mint_owner_delta_row(a, b) } }
     out
 }
 
@@ -104,17 +155,38 @@ priv fn take_mint_off(mut table: Map<codec.Key, Map<MintHolderKey, i64>>, r: (co
     let place = MintHolderKey { amount: r.1, prefix8: r.2 }
     let now: i64 = match table.get_view(r.0) {
         .Some(list) => list.lookup(place) ?? 0i64,
-        .None => return,
+        .None => 0i64,
     }
     let left = left_after(now, r.3)
-    let is_empty = false
-    let at = table.ensure(r.0, Map.new())
-    table.with_value_mut(at, { mut list =>
-        let _ = list.remove(place)
-        is_empty = list.is_empty()
-    })
-    if is_empty { let _ = table.remove(r.0) }
+    if table.get_view(r.0) is .Some(_) {
+        let is_empty = false
+        let at = table.ensure(r.0, Map.new())
+        table.with_value_mut(at, { mut list =>
+            let _ = list.remove(place)
+            is_empty = list.is_empty()
+        })
+        if is_empty { let _ = table.remove(r.0) }
+    }
     add_mint_delta(mut table, r.0, r.1, r.2, left)
+}
+
+priv fn take_mint_owner_off(mut table: Map<codec.Key, Map<MintOwnerKey, i64>>, r: (codec.Key, u64, u64, codec.Key, i64)) {
+    let place = MintOwnerKey { amount: r.1, prefix8: r.2, owner: r.3 }
+    let now: i64 = match table.get_view(r.0) {
+        .Some(list) => list.lookup(place) ?? 0i64,
+        .None => 0i64,
+    }
+    let left = left_after(now, r.4)
+    if table.get_view(r.0) is .Some(_) {
+        let is_empty = false
+        let at = table.ensure(r.0, Map.new())
+        table.with_value_mut(at, { mut list =>
+            let _ = list.remove(place)
+            is_empty = list.is_empty()
+        })
+        if is_empty { let _ = table.remove(r.0) }
+    }
+    add_mint_owner_delta(mut table, r.0, r.1, r.2, r.3, left)
 }
 
 /// The number of the last frame that stands in the log.
@@ -122,13 +194,52 @@ priv fn last_frame_of(idx: IndexStore) -> u32 {
     if idx.next_frame_seq > 1u32 { idx.next_frame_seq - 1u32 } else { 0u32 }
 }
 
-/// The first step: takes down what has changed in the shard. Nothing if nothing has.
-pub fn IndexStore.begin_fold(mut idx: IndexStore, family: u8, shard: u64) -> Option<IndexFold> needs { std.sys.Fs } fails { IndexError } {
+/// Round-robin scan starting at `start_shard % INDEX_SHARDS` for the next mint shard lacking a
+/// paired `.bsio` companion or marked owner-incomplete.
+pub fn IndexStore.mint_shard_needing_owners_from(idx: IndexStore, start_shard: u64) -> Option<u64> {
+    if idx.dir.is_empty() || idx.is_legacy_v1 {
+        return .None
+    }
+    let fm = INDEX_FAMILY_MINT.to_u64()
+    let base: u64 = start_shard % INDEX_SHARDS
+    for step in 0u64..INDEX_SHARDS {
+        let sh = (base + step) % INDEX_SHARDS
+        if idx.mint_owner_incomplete[sh] || (idx.shards[fm][sh].is_some() && idx.mint_owner_shards[sh].is_none()) {
+            return .Some(sh)
+        }
+    }
+    .None
+}
+
+/// Returns the first mint shard that lacks an owner-enriched `.bsio` companion
+/// (or has incomplete owner deltas after a rollback/roll-forward), or `.None` when all are complete.
+pub fn IndexStore.mint_shard_needing_owners(idx: IndexStore) -> Option<u64> {
+    idx.mint_shard_needing_owners_from(0u64)
+}
+
+priv fn begin_fold_inner(
+    mut idx: IndexStore,
+    family: u8,
+    shard: u64,
+    allow_empty_watermark: bool,
+) -> Option<IndexFold> needs { std.sys.Fs } fails { IndexError } {
     if idx.dir.is_empty() || idx.is_legacy_v1 || family >= INDEX_FAMILY_COUNT.to_u8() || shard >= INDEX_SHARDS { return .None }
     let lists = changed_lists(idx, family, shard)
-    if lists.is_empty() { return .None }
-    // Everything that goes into the new file has to stand in the log: the file names the last frame that is in it.
-    if !idx.unflushed_ops.is_empty() || !idx.has_persisted_desc || idx.needs_log_reset {
+    let needs_backfill: bool = family == INDEX_FAMILY_MINT
+        && (idx.mint_owner_incomplete[shard] || (idx.shards[INDEX_FAMILY_MINT.to_u64()][shard].is_some() && idx.mint_owner_shards[shard].is_none()))
+    let has_pending_flush: bool = !idx.unflushed_ops.is_empty()
+        || !idx.unflushed_mint_owner_ops.is_empty()
+        || !idx.has_persisted_desc
+        || idx.needs_log_reset
+    if lists.is_empty() && !needs_backfill {
+        if !allow_empty_watermark { return .None }
+        if has_pending_flush {
+            flush_deltas_impl(mut idx)?
+        }
+        let lf = last_frame_of(idx)
+        if lf <= idx.shard_compacted_seq[family.to_u64()][shard] { return .None }
+    } else if has_pending_flush {
+        // Everything that goes into the new file has to stand in the log: the file names the last frame that is in it.
         flush_deltas_impl(mut idx)?
     }
     let rows: Vec<(codec.Key, u64, i64)> = if family == INDEX_FAMILY_OWNER {
@@ -147,7 +258,25 @@ pub fn IndexStore.begin_fold(mut idx: IndexStore, family: u8, shard: u64) -> Opt
     } else {
         []
     }
+    let mint_owner_rows: Vec<(codec.Key, u64, u64, codec.Key, i64)> = if family == INDEX_FAMILY_MINT {
+        changed_mint_owner_rows(idx.delta_mint_owners, lists.view_of())
+    } else {
+        []
+    }
     let fi = family.to_u64()
+    let old_owner: Option<IndexShardMeta> = if family == INDEX_FAMILY_MINT {
+        match idx.mint_owner_shards[shard] {
+            .Some(m) => .Some(clone_index_shard_meta(m)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let owner_incomplete: bool = if family == INDEX_FAMILY_MINT {
+        idx.mint_owner_incomplete[shard]
+    } else {
+        false
+    }
     .Some(IndexFold {
         dir: idx.dir.clone(),
         family,
@@ -159,18 +288,54 @@ pub fn IndexStore.begin_fold(mut idx: IndexStore, family: u8, shard: u64) -> Opt
             .Some(m) => .Some(clone_index_shard_meta(m)),
             .None => .None,
         },
+        old_owner: move old_owner,
+        owner_incomplete,
         lists: move lists,
         rows: move rows,
         mint_rows: move mint_rows,
+        mint_owner_rows: move mint_owner_rows,
     })
 }
 
-/// The second step: writes the new file. The store is not needed for it.
+/// The first step: takes down what has changed in the shard. Nothing if nothing has.
+pub fn IndexStore.begin_fold(mut idx: IndexStore, family: u8, shard: u64) -> Option<IndexFold> needs { std.sys.Fs } fails { IndexError } {
+    begin_fold_inner(mut idx, family, shard, false)?
+}
+
+/// Variant of `begin_fold` that also allows advancing a shard's `compacted_seq` watermark when
+/// cross-segment `+1/-1` ops cancelled out to 0 net RAM deltas while still pinning an old sealed `idx_log`.
+pub fn IndexStore.begin_fold_for_reclaim(mut idx: IndexStore, family: u8, shard: u64) -> Option<IndexFold> needs { std.sys.Fs } fails { IndexError } {
+    begin_fold_inner(mut idx, family, shard, true)?
+}
+
+/// The second step: writes the new file (and paired `.bsio` for owner-complete mint shards).
+/// The store is not needed for it.
 pub fn IndexFold.write(f: IndexFold) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
     if f.family == INDEX_FAMILY_MINT {
-        compact_mint_shard_stream(f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of())?
+        if !f.needs_owner_backfill() {
+            compact_mint_owner_shard_stream(
+                f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old_owner, f.mint_owner_rows.view_of(),
+            )?
+        } else {
+            compact_mint_shard_stream(f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of())?
+        }
     } else {
         compact_prefix_shard_stream(f.dir, f.family, f.shard, f.gen, f.slot, f.last_frame, f.old, f.rows.view_of())?
+    }
+}
+
+/// Off-lock second step that also upgrades a legacy mint shard (lacking `.bsio` or owner deltas)
+/// by resolving verified owners from `acct_view` at `f.slot`.
+pub fn IndexFold.write_with_accounts(
+    f: IndexFold,
+    acct_view: accounts.AccountSnapshotView,
+) -> Option<IndexShardMeta> needs { std.sys.Fs } fails { IndexError } {
+    if f.needs_owner_backfill() {
+        compact_mint_shard_backfill_stream(
+            f.dir, f.shard, f.gen, f.slot, f.last_frame, f.old, f.mint_rows.view_of(), acct_view, !f.mint_rows.is_empty(),
+        )?
+    } else {
+        f.write()?
     }
 }
 
@@ -186,12 +351,19 @@ pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made:
     let fi = f.family.to_u64()
     let old_name = file_name_of(f.old)
     let new_name = file_name_of(made)
+    let old_owner_name = file_name_of(f.old_owner)
+    let candidate_owner_name = if f.family == INDEX_FAMILY_MINT {
+        mint_owner_shard_filename(f.shard, f.gen)
+    } else {
+        ""
+    }
     // If the indexes have been made anew meanwhile, the new file is about something that is gone.
     if idx.dir != f.dir || idx.is_legacy_v1 || idx.needs_log_reset || idx.shard_gens[fi][f.shard] + 1u64 != f.gen || file_name_of(idx.shards[fi][f.shard]) != old_name {
         if !new_name.is_empty() { remove_paths_quiet([std.path.join(f.dir, new_name)]) }
+        if !candidate_owner_name.is_empty() { remove_paths_quiet([std.path.join(f.dir, candidate_owner_name)]) }
         return []
     }
-    if !idx.unflushed_ops.is_empty() || !idx.has_persisted_desc {
+    if !idx.unflushed_ops.is_empty() || !idx.unflushed_mint_owner_ops.is_empty() || !idx.has_persisted_desc {
         flush_deltas_impl(mut idx)?
     }
     // When nothing is left to be folded in any shard, the whole log has done its duty.
@@ -199,6 +371,27 @@ pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made:
         && how_many_changed_lists(idx) == f.lists.len()
         && (idx.active_log_offset > 0u64 || !idx.sealed_log_files.is_empty())
         && idx.active_log_segment < std.u64.MAX
+
+    // Incremental sealed delta-log retirement under continuous live writes (`!is_log_done`):
+    // any sealed segment whose touched `(family, shard)` entries are all covered by post-fold
+    // `shard_compacted_seq` is immediately dropped from `index.desc` and retired for safe unlink!
+    let retire_sealed_ids: Vec<u64> = if !is_log_done {
+        compute_retireable_sealed_segments(
+            idx.sealed_log_files,
+            idx.sealed_log_meta,
+            idx.active_log_offset,
+            idx.active_log_meta,
+            idx.shard_compacted_seq.view_of(),
+            fi,
+            f.shard,
+            f.last_frame,
+            true,
+        )
+    } else {
+        []
+    }
+    let retire_sealed_set: Set<u64> = Set.new()
+    for seg in retire_sealed_ids { let _ = retire_sealed_set.insert(seg) }
 
     let desc_files: Vec<safe.FileChecksumEntry> = Vec.new<safe.FileChecksumEntry>()
     for a in 0u64..INDEX_FAMILY_COUNT {
@@ -214,7 +407,9 @@ pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made:
         let segments: Vec<u64> = idx.sealed_log_files.keys()
         segments.sort_u64()
         for seg in segments {
-            if idx.sealed_log_files.get_view(seg) is .Some(entry) { desc_files.push(clone_checksum_entry(entry)) }
+            if !retire_sealed_set.contains(seg) {
+                if idx.sealed_log_files.get_view(seg) is .Some(entry) { desc_files.push(clone_checksum_entry(entry)) }
+            }
         }
     }
     let next_segment: u64 = if is_log_done { idx.active_log_segment + 1u64 } else { idx.active_log_segment }
@@ -225,25 +420,74 @@ pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made:
     } catch {
         e => {
             if !new_name.is_empty() { remove_paths_quiet([std.path.join(idx.dir, new_name)]) }
+            if !candidate_owner_name.is_empty() { remove_paths_quiet([std.path.join(idx.dir, candidate_owner_name)]) }
             fail safe_err_to_index_err("IndexStore.finish_fold save_descriptor", e)
         },
     }
 
+    let new_owner_meta: Option<IndexShardMeta> = if f.family == INDEX_FAMILY_MINT {
+        match made {
+            .Some(m) => try_load_mint_owner_shard_meta(idx.dir, f.shard, f.gen, f.last_frame, m.checksum),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let new_owner_name = file_name_of(new_owner_meta)
+
     let retired: Vec<str> = []
+    let logs_retired_count: u64 = 0u64
     if !old_name.is_empty() && old_name != new_name { retired.push(std.path.join(idx.dir, old_name)) }
+    if !old_owner_name.is_empty() && old_owner_name != new_owner_name {
+        retired.push(std.path.join(idx.dir, old_owner_name))
+    }
     if is_log_done {
-        for seg in idx.sealed_log_files.keys_view() { retired.push(std.path.join(idx.dir, idx_log_filename(seg))) }
+        for seg in idx.sealed_log_files.keys_view() {
+            retired.push(std.path.join(idx.dir, idx_log_filename(seg)))
+            retired.push(std.path.join(idx.dir, idx_olog_filename(seg)))
+            logs_retired_count += 1u64
+        }
         retired.push(std.path.join(idx.dir, idx_log_filename(idx.active_log_segment)))
+        retired.push(std.path.join(idx.dir, idx_olog_filename(idx.active_log_segment)))
+        logs_retired_count += 1u64
         idx.sealed_log_files.clear()
+        idx.sealed_log_meta.clear()
         idx.active_log_segment = next_segment
         idx.active_log_offset = 0u64
+        idx.active_olog_offset = 0u64
+        idx.active_log_meta = IdxLogSegmentMeta.empty(next_segment)
+    } else if !retire_sealed_ids.is_empty() {
+        for seg in retire_sealed_ids {
+            let _ = idx.sealed_log_files.remove(seg)
+            let _ = idx.sealed_log_meta.remove(seg)
+            retired.push(std.path.join(idx.dir, idx_log_filename(seg)))
+            retired.push(std.path.join(idx.dir, idx_olog_filename(seg)))
+            logs_retired_count += 1u64
+        }
     }
+    let written_bytes: u64 = match made {
+        .Some(m) => m.file_len,
+        .None => 0u64,
+    }
+    if f.family == INDEX_FAMILY_MINT {
+        let got_owner_complete: bool = new_owner_meta.is_some() || made.is_none()
+        idx.mint_owner_shards[f.shard] = move new_owner_meta
+        if got_owner_complete {
+            idx.mint_owner_incomplete[f.shard] = false
+        }
+    }
+    save_mint_owner_state(idx.dir, desc, idx.mint_owner_incomplete.view_of())
     idx.shards[fi][f.shard] = move made
     idx.shard_gens[fi][f.shard] = f.gen
-    idx.shard_compacted_seq[fi][f.shard] = f.last_frame
+    if f.last_frame > idx.shard_compacted_seq[fi][f.shard] {
+        idx.shard_compacted_seq[fi][f.shard] = f.last_frame
+    }
     idx.persisted_slot = idx.slot
     idx.persisted_total_supply = idx.total_supply
     idx.has_persisted_desc = true
+
+    idx.compact_state.record_fold(f.family, f.shard, idx.slot, written_bytes, logs_retired_count)
+    let _ = save_index_compact_state(idx.dir, idx.compact_state)
 
     // What is in the new file is taken off. What came after the first step stays as it is.
     for r in f.rows {
@@ -258,8 +502,32 @@ pub fn IndexStore.finish_fold(mut idx: IndexStore, move f: IndexFold, move made:
         }
     }
     for r in f.mint_rows { take_mint_off(mut idx.delta_mint_holders, r) }
+    for r in f.mint_owner_rows { take_mint_owner_off(mut idx.delta_mint_owners, r) }
     note_index_shard_folded(mut idx, f.family, f.shard, f.lists.view_of())
     move retired
+}
+
+/// All three steps in one go, also allowing empty-delta watermark advances to unpin old sealed `idx_log`s.
+pub fn IndexStore.compact_one_shard_for_reclaim(
+    mut idx: IndexStore,
+    family: u8,
+    shard_id: u64,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.is_empty() || family >= INDEX_FAMILY_COUNT.to_u8() || shard_id >= INDEX_SHARDS { return false }
+    if idx.is_legacy_v1 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return true
+    }
+    let begun = idx.begin_fold_for_reclaim(family, shard_id)?
+    match move begun {
+        .Some(fold) => {
+            let made = fold.write()?
+            let retired = idx.finish_fold(move fold, move made)?
+            remove_paths_quiet(retired.view_of())
+            true
+        },
+        .None => false,
+    }
 }
 
 /// All three steps in one go. Says whether there was anything to fold, and which files nobody needs any more unless they have been removed here.
@@ -284,5 +552,29 @@ pub fn compact_one_shard_core(
             (true, [])
         },
         .None => (false, []),
+    }
+}
+
+/// Single-shard compaction that also upgrades a legacy mint shard using `acct_view`.
+pub fn IndexStore.compact_one_shard_with_accounts(
+    mut idx: IndexStore,
+    acct_view: accounts.AccountSnapshotView,
+    family: u8,
+    shard_id: u64,
+) -> bool needs { std.sys.Fs } fails { IndexError } {
+    if idx.dir.is_empty() || family >= INDEX_FAMILY_COUNT.to_u8() || shard_id >= INDEX_SHARDS { return false }
+    if idx.is_legacy_v1 {
+        materialize_mem_tables_to_v2_shards(mut idx)?
+        return true
+    }
+    let begun = idx.begin_fold(family, shard_id)?
+    match move begun {
+        .Some(fold) => {
+            let made = fold.write_with_accounts(acct_view)?
+            let retired = idx.finish_fold(move fold, move made)?
+            remove_paths_quiet(retired.view_of())
+            true
+        },
+        .None => false,
     }
 }

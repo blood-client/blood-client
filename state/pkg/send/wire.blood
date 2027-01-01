@@ -329,6 +329,55 @@ pub fn decode_tx_wire(encoded: str, explicit_encoding: Option<str>) -> Vec<u8> f
     }
 }
 
+/// Decodes a transaction payload for `simulateTransaction`: prefers whichever of base64/base58
+/// parses as a valid transaction when `explicit_encoding` is `.None`, and otherwise accepts any
+/// valid base64 or base58 byte sequence within wire length bounds so rubbish wire payloads
+/// reach Solana/SVM sanitization (`SanitizeFailure`) instead of failing `-32602`!
+pub fn decode_tx_wire_for_sim(encoded: str, explicit_encoding: Option<str>) -> Vec<u8> fails { SendError } {
+    let trimmed = encoded.trim()
+    if trimmed.is_empty() {
+        fail SendError { code: ERR_INVALID_PARAMS, message: "Transaction must be a non-empty encoded string", data: .None }
+    }
+    match explicit_encoding {
+        .Some(enc) => {
+            if enc == "base64" {
+                return decode_b64_wire(trimmed)?
+            }
+            if enc == "base58" {
+                return decode_b58_wire(trimmed)?
+            }
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Unsupported encoding: use \"base64\" or \"base58\"", data: .None }
+        },
+        .None => {
+            let b64_opt: Option<Vec<u8>> = match try decode_b64_wire(trimmed) {
+                .Ok(b64) => {
+                    if wire_parses_cleanly(b64.view_of()) {
+                        return move b64
+                    }
+                    .Some(move b64)
+                },
+                .Err(_) => .None,
+            }
+            let b58_opt: Option<Vec<u8>> = match try decode_b58_wire(trimmed) {
+                .Ok(b58) => {
+                    if wire_parses_cleanly(b58.view_of()) {
+                        return move b58
+                    }
+                    .Some(move b58)
+                },
+                .Err(_) => .None,
+            }
+            if b64_opt is .Some(b64) {
+                return move b64
+            }
+            if b58_opt is .Some(b58) {
+                return move b58
+            }
+            fail SendError { code: ERR_INVALID_PARAMS, message: "Unable to decode Solana transaction (base64 or base58)", data: .None }
+        },
+    }
+}
+
 /// Parses raw wire bytes into a `codec.ParsedTx`, mapping any `CodecError` to `-32602`.
 pub fn parse_tx_wire(raw: [u8]) -> codec.ParsedTx fails { SendError } {
     validate_wire_length(raw)?

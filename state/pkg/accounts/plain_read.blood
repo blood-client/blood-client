@@ -21,6 +21,7 @@ priv const PRINTS_MAX_FILE_BYTES: u64 = 200_000_000u64
 pub struct PlainReadResult {
     pub slot: u64
     pub accounts: Vec<Option<codec.StoredAccount>>
+    pub changed_slots: Vec<Option<u64>> = []
     pub absent_corrected: u64
     pub warnings: Vec<(codec.Key, u64)>
 }
@@ -113,6 +114,74 @@ priv fn look_again_inner(
     (corrected, move warnings)
 }
 
+/// Second, plain single-key read for every `.None` slot produced by a batched read with slots.
+priv fn verify_absent_with_plain_reads_and_slots(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    keys: [codec.Key],
+    mut found: Vec<Option<codec.StoredAccount>>,
+    mut found_slots: Vec<Option<u64>>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if found[i] is .None {
+            let (plain, sl) =
+                read_account_with_front_and_slot(dir, shards, log_index, layer_front, keys[i])?
+            if plain is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    found[i] = .Some(move acc)
+                    found_slots[i] = sl
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Runs the second, plain single-key read for every `.None` entry in `found`,
+/// updating `found_slots` alongside recovered rows and recording warnings ONLY when `row_slot < newest_slot`.
+priv fn look_again_with_slots_inner(
+    dir: str,
+    shards: [Option<BaseShardMeta>],
+    log_index: Map<codec.Key, LogLoc>,
+    layer_front: Option<LayerFront>,
+    base_slot: u64,
+    keys: [codec.Key],
+    mut found: Vec<Option<codec.StoredAccount>>,
+    mut found_slots: Vec<Option<u64>>,
+    newest_slot: u64,
+    prior_corrected: u64,
+) -> (u64, Vec<(codec.Key, u64)>) needs { std.sys.Fs } fails { AccountsError } {
+    let corrected: u64 = 0u64
+    let warnings: Vec<(codec.Key, u64)> = Vec.new<(codec.Key, u64)>()
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if found[i] is .None {
+            let (plain, sl) =
+                read_account_with_front_and_slot(dir, shards, log_index, layer_front, keys[i])?
+            if plain is .Some(acc) {
+                if acc.lamports > 0u64 {
+                    let row_slot: u64 = sl ?? resolve_row_slot_for_key(base_slot, log_index, layer_front, keys[i])
+                    if row_slot < newest_slot {
+                        corrected += 1u64
+                        if prior_corrected + corrected <= MAX_ABSENT_CORRECTED_LOGS {
+                            warnings.push((keys[i], row_slot))
+                        }
+                    }
+                    found[i] = .Some(move acc)
+                    found_slots[i] = sl
+                }
+            }
+        }
+        i += 1u64
+    }
+    (corrected, move warnings)
+}
+
 /// Batched multi-key read on an immutable `AccountSnapshotView` verified by a second, plain read
 /// For every absent entry. When `overlooked` is `.Some(k)`, simulates the
 /// batched read missing `k` before `look_again` runs so callers and tests can verify recovery.
@@ -123,18 +192,19 @@ pub fn AccountSnapshotView.get_many_verified(
     prior_corrected: u64,
     overlooked: Option<codec.Key>,
 ) -> PlainReadResult needs { std.sys.Fs } fails { AccountsError } {
-    let found: Vec<Option<codec.StoredAccount>> =
-        read_many_with_front(v.dir, v.shards.view_of(), v.log_index, v.layer_front, keys)?
+    let (found, found_slots) =
+        read_many_with_front_and_slots(v.dir, v.shards.view_of(), v.log_index, v.layer_front, keys)?
     if overlooked is .Some(ov_key) {
         let i: u64 = 0u64
         while i < keys.len() {
             if keys[i] == ov_key {
                 found[i] = .None
+                found_slots[i] = .None
             }
             i += 1u64
         }
     }
-    let (corrected, warnings) = look_again_inner(
+    let (corrected, warnings) = look_again_with_slots_inner(
         v.dir,
         v.shards.view_of(),
         v.log_index,
@@ -142,12 +212,14 @@ pub fn AccountSnapshotView.get_many_verified(
         v.base_slot,
         keys,
         mut found,
+        mut found_slots,
         newest_slot,
         prior_corrected,
     )?
     PlainReadResult {
         slot: v.slot,
         accounts: move found,
+        changed_slots: move found_slots,
         absent_corrected: corrected,
         warnings: move warnings,
     }
@@ -173,19 +245,18 @@ pub fn AccountStore.absent_corrected_warnings(s: AccountStore) -> Vec<(codec.Key
 }
 
 /// Batched multi-key read on `AccountStore` with second plain read verification,
-/// honoring any test fault armed via `overlook_for_tests` and updating `absent_corrected` only for
-/// rows strictly older than `newest_slot`.
-pub fn AccountStore.get_many_checked(
+/// honoring any test fault armed via `overlook_for_tests` and returning exact per-row `changedSlot`s.
+pub fn AccountStore.get_many_checked_with_slots(
     mut s: AccountStore,
     keys: [codec.Key],
     newest_slot: u64,
-) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { AccountsError } {
+) -> (u64, Vec<Option<codec.StoredAccount>>, Vec<Option<u64>>) needs { std.sys.Fs } fails { AccountsError } {
     let view_slot: u64 = match s.layer_front {
         .Some(lf) => lf.slot,
         .None => s.exact_slot,
     }
-    let found: Vec<Option<codec.StoredAccount>> =
-        read_many_with_front(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys)?
+    let (found, found_slots) =
+        read_many_with_front_and_slots(s.dir, s.shards.view_of(), s.log_index, s.layer_front, keys)?
     let ov: Option<codec.Key> = s.overlooked_key
     s.overlooked_key = .None
     if ov is .Some(ov_key) {
@@ -193,11 +264,12 @@ pub fn AccountStore.get_many_checked(
         while i < keys.len() {
             if keys[i] == ov_key {
                 found[i] = .None
+                found_slots[i] = .None
             }
             i += 1u64
         }
     }
-    let (corrected, warnings) = look_again_inner(
+    let (corrected, warnings) = look_again_with_slots_inner(
         s.dir,
         s.shards.view_of(),
         s.log_index,
@@ -205,6 +277,7 @@ pub fn AccountStore.get_many_checked(
         s.base_slot,
         keys,
         mut found,
+        mut found_slots,
         newest_slot,
         s.absent_corrected,
     )?
@@ -214,6 +287,18 @@ pub fn AccountStore.get_many_checked(
             s.absent_warnings.push(w)
         }
     }
+    (view_slot, move found, move found_slots)
+}
+
+/// Batched multi-key read on `AccountStore` with second plain read verification,
+/// honoring any test fault armed via `overlook_for_tests` and updating `absent_corrected` only for
+/// rows strictly older than `newest_slot`.
+pub fn AccountStore.get_many_checked(
+    mut s: AccountStore,
+    keys: [codec.Key],
+    newest_slot: u64,
+) -> (u64, Vec<Option<codec.StoredAccount>>) needs { std.sys.Fs } fails { AccountsError } {
+    let (view_slot, found, _slots) = s.get_many_checked_with_slots(keys, newest_slot)?
     (view_slot, move found)
 }
 

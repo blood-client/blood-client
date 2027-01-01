@@ -130,6 +130,7 @@ pub struct ExactState {
     priv chain_blocks: Map<u64, Vec<ChainBlock>>
     priv chain_children: Map<u64, Vec<ChainEdge>>
     priv chain_reached: Map<u64, bool>
+    priv chain_newest: u64
     priv runtime: Map<codec.Key, bool>
     priv account_owners: Map<codec.Key, codec.Key>
     priv account_slot: Map<codec.Key, u64>
@@ -153,4 +154,5 @@ pub struct ExactState {
     priv heal_untold_example: Option<str>
     priv unfinished_layers: Vec<Step>
     priv unfinished_keys: Map<codec.Key, u64>
+    priv last_step_delta: Option<ExactStepDelta> = .None
 }

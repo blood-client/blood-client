@@ -110,10 +110,13 @@ pub struct IndexSnapshotView {
     pub slot: u64
     pub total_supply: u64
     priv shards: Vec<Vec<Option<IndexShardMeta>>>
+    priv mint_owner_shards: Vec<Option<IndexShardMeta>>
+    priv mint_owner_incomplete: Vec<bool>
     priv delta_owner_tokens: Map<codec.Key, Map<u64, i64>>
     priv delta_delegate_tokens: Map<codec.Key, Map<u64, i64>>
     priv delta_program_accounts: Map<codec.Key, Map<u64, i64>>
     priv delta_mint_holders: Map<codec.Key, Map<MintHolderKey, i64>>
+    priv delta_mint_owners: Map<codec.Key, Map<MintOwnerKey, i64>>
     priv delta_fields: Map<codec.Key, Map<u64, i64>>
     priv overlay: Option<LayerOverlay>
     // In-memory fallback tables (empty for disk-backed v2 stores!).
@@ -121,7 +124,9 @@ pub struct IndexSnapshotView {
     priv base_delegate_tokens: Vec<PrefixBucket>
     priv base_program_accounts: Vec<PrefixBucket>
     priv base_mint_holders: Vec<MintBucket>
+    priv base_mint_owners: Vec<MintOwnerBucket>
     priv base_fields: Vec<PrefixBucket>
+    priv is_legacy_v1: bool = false
     /// How far the indexes had come when this view was made (`renewed_view.blood`).
     priv version: u64 = 0u64
 }
@@ -138,19 +143,36 @@ pub fn IndexStore.snapshot_view(idx: IndexStore) -> IndexSnapshotView {
         slot: idx.effective_slot(),
         total_supply: idx.total_supply,
         shards: clone_shards_table(idx.shards.view_of()),
+        mint_owner_shards: clone_mint_owner_shards(idx.mint_owner_shards.view_of()),
+        mint_owner_incomplete: clone_mint_owner_flags(idx.mint_owner_incomplete.view_of()),
         delta_owner_tokens: clone_delta_prefix_map(idx.delta_owner_tokens),
         delta_delegate_tokens: clone_delta_prefix_map(idx.delta_delegate_tokens),
         delta_program_accounts: clone_delta_prefix_map(idx.delta_program_accounts),
         delta_mint_holders: clone_delta_mint_map(idx.delta_mint_holders),
+        delta_mint_owners: clone_delta_mint_owner_map(idx.delta_mint_owners),
         delta_fields: clone_delta_prefix_map(idx.delta_fields),
         overlay: move ov_copy,
         base_owner_tokens: if keep_mem { clone_prefix_buckets(idx.base_owner_tokens.view_of()) } else { [] },
         base_delegate_tokens: if keep_mem { clone_prefix_buckets(idx.base_delegate_tokens.view_of()) } else { [] },
         base_program_accounts: if keep_mem { clone_prefix_buckets(idx.base_program_accounts.view_of()) } else { [] },
         base_mint_holders: if keep_mem { clone_mint_buckets(idx.base_mint_holders.view_of()) } else { [] },
+        base_mint_owners: if keep_mem { clone_mint_owner_buckets(idx.base_mint_owners.view_of()) } else { [] },
         base_fields: if keep_mem { clone_prefix_buckets(idx.base_fields.view_of()) } else { [] },
+        is_legacy_v1: idx.is_legacy_v1,
         version: idx.version,
     }
+}
+
+/// Returns true if mint shard `shard_id` in this snapshot view has 100% owner-complete coverage.
+pub fn IndexSnapshotView.has_mint_owners_for_shard(v: IndexSnapshotView, shard_id: u64) -> bool {
+    shard_mint_owners_complete(
+        v.dir,
+        v.is_legacy_v1,
+        v.shards[INDEX_FAMILY_MINT.to_u64()].view_of(),
+        v.mint_owner_shards.view_of(),
+        v.mint_owner_incomplete.view_of(),
+        shard_id,
+    )
 }
 
 /// Diagnostic: number of in-memory `base_*` buckets on `IndexSnapshotView` (MUST be 0 for disk-backed v2 stores!).
@@ -169,6 +191,7 @@ pub fn IndexSnapshotView.mem_base_buckets_len(v: IndexSnapshotView) -> u64 {
         + v.base_delegate_tokens.len()
         + v.base_program_accounts.len()
         + v.base_mint_holders.len()
+        + v.base_mint_owners.len()
         + v.base_fields.len()
 }
 
@@ -272,6 +295,65 @@ pub fn IndexSnapshotView.holders_by_mint(
     rows
 }
 
+/// Returns top-`limit` largest token accounts of `mint` in exact Solana order `(amount DESC, pubkey DESC)`,
+/// using owner-enriched mint shards when available and scanning tie bands in the mint index.
+pub fn IndexSnapshotView.largest_accounts_by_mint(
+    v: IndexSnapshotView,
+    acct_view: accounts.AccountSnapshotView,
+    mint: codec.Key,
+    limit: u64,
+) -> Vec<(codec.Key, u64, codec.StoredAccount)> needs { std.sys.Fs } fails { IndexError } {
+    let empty_pages: [IndexPageEntry; 0] = []
+    let sh: u64 = index_shard_of_key(mint)
+    let use_owner_index: bool = v.has_mint_owners_for_shard(sh)
+    let bsix_fname: str = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.file_name,
+        .None => "",
+    }
+    let bsix_pages: [IndexPageEntry] = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
+        .Some(m) => m.pages.view_of(),
+        .None => empty_pages,
+    }
+    let bsio_fname: str = if use_owner_index {
+        match v.mint_owner_shards[sh] {
+            .Some(m) => m.file_name,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let bsio_pages: [IndexPageEntry] = if use_owner_index {
+        match v.mint_owner_shards[sh] {
+            .Some(m) => m.pages.view_of(),
+            .None => empty_pages,
+        }
+    } else {
+        empty_pages
+    }
+    exec_largest_accounts_by_mint_streaming(
+        v.dir,
+        use_owner_index,
+        bsix_fname,
+        bsix_pages,
+        bsio_fname,
+        bsio_pages,
+        v.base_mint_holders.view_of(),
+        v.base_mint_owners.view_of(),
+        v.delta_mint_holders,
+        v.delta_mint_owners,
+        v.overlay,
+        mint,
+        limit,
+        { p8s =>
+            try {
+                accounts.AccountSnapshotView.get_many_by_prefix8(acct_view, p8s)?
+            } catch {
+                e => fail accounts_err_to_index_err(e),
+            }
+        },
+    )?
+}
+
 /// What the index by mint says about a coin, the largest amounts first.
 pub struct MintEntries {
     pub items: Vec<StreamMintItem>
@@ -281,6 +363,73 @@ pub struct MintEntries {
     pub is_cut: bool
     /// All empty ones, also those that are not among `items`. `.None` if nobody counted them to the end.
     pub empty: Option<u64>
+    /// True when every item carries a verified 32-byte token account `owner` straight from the mint index.
+    pub has_all_owners: bool = false
+}
+
+priv fn collect_mint_entries_from_next(
+    most: u64,
+    keep_empty: u64,
+    has_all_owners: bool,
+    next_batch: (u64, mut Vec<StreamMintItem>) -> () fails E,
+) -> MintEntries fails { IndexError, E } {
+    let items: Vec<StreamMintItem> = []
+    let batch: Vec<StreamMintItem> = Vec.with_capacity(MINT_ENTRIES_AT_ONCE)
+    let filled: u64 = 0u64
+    let empty: u64 = 0u64
+    while true {
+        next_batch(MINT_ENTRIES_AT_ONCE, mut batch)?
+        if batch.is_empty() {
+            break
+        }
+        for it in batch {
+            let cnt: u64 = if it.count == 0u32 { 1u64 } else { it.count.to_u64() }
+            if it.amount > 0u64 {
+                if filled >= most {
+                    return MintEntries { items: move items, filled, is_cut: true, empty: .None, has_all_owners }
+                }
+                if filled + cnt > most {
+                    let take = most - filled
+                    items.push(StreamMintItem {
+                        amount: it.amount,
+                        prefix8: it.prefix8,
+                        owner: it.owner,
+                        count: take.to_u32(),
+                        from_base_delta: it.from_base_delta,
+                        from_overlay: it.from_overlay,
+                    })
+                    return MintEntries { items: move items, filled: most, is_cut: true, empty: .None, has_all_owners }
+                }
+                filled += cnt
+                items.push(it)
+            } else {
+                if empty >= most {
+                    return MintEntries { items: move items, filled, is_cut: false, empty: .None, has_all_owners }
+                }
+                if empty + cnt > most {
+                    return MintEntries { items: move items, filled, is_cut: false, empty: .None, has_all_owners }
+                }
+                let prev_empty = empty
+                empty += cnt
+                if prev_empty < keep_empty {
+                    let keep_now = std.num.min(cnt, keep_empty - prev_empty)
+                    if keep_now == cnt {
+                        items.push(it)
+                    } else {
+                        items.push(StreamMintItem {
+                            amount: it.amount,
+                            prefix8: it.prefix8,
+                            owner: it.owner,
+                            count: keep_now.to_u32(),
+                            from_base_delta: it.from_base_delta,
+                            from_overlay: it.from_overlay,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    MintEntries { items: move items, filled, is_cut: false, empty: .Some(empty), has_all_owners }
 }
 
 /// Goes through the entries of a coin: at most `most` with something in them and as many empty ones, of which `keep_empty` are kept.
@@ -292,6 +441,27 @@ pub fn IndexSnapshotView.mint_entries(
 ) -> MintEntries needs { std.sys.Fs } fails { IndexError } {
     let empty_pages: [IndexPageEntry; 0] = []
     let sh: u64 = index_shard_of_key(mint)
+    let use_owners: bool = v.has_mint_owners_for_shard(sh) && v.overlay.is_none()
+    if use_owners {
+        let fname: str = match v.mint_owner_shards[sh] {
+            .Some(m) => m.file_name,
+            .None => "",
+        }
+        let pages: [IndexPageEntry] = match v.mint_owner_shards[sh] {
+            .Some(m) => m.pages.view_of(),
+            .None => empty_pages,
+        }
+        let cursor = MintOwnerStreamCursor.open(
+            v.dir, fname, pages, v.base_mint_owners.view_of(), v.delta_mint_owners, v.overlay, mint,
+        )?
+        defer cursor.close()
+        return collect_mint_entries_from_next(
+            most,
+            keep_empty,
+            true,
+            { want, mut dst => mint_owner_cursor_next_batch(mut cursor, pages, want, mut dst)? },
+        )?
+    }
     let fname: str = match v.shards[INDEX_FAMILY_MINT.to_u64()][sh] {
         .Some(m) => m.file_name,
         .None => "",
@@ -302,35 +472,12 @@ pub fn IndexSnapshotView.mint_entries(
     }
     let cursor = MintStreamCursor.open(v.dir, fname, pages, v.base_mint_holders.view_of(), v.delta_mint_holders, v.overlay, mint)?
     defer cursor.close()
-
-    let items: Vec<StreamMintItem> = []
-    let batch: Vec<StreamMintItem> = Vec.with_capacity(MINT_ENTRIES_AT_ONCE)
-    let filled: u64 = 0u64
-    let empty: u64 = 0u64
-    while true {
-        mint_cursor_next_batch(mut cursor, pages, MINT_ENTRIES_AT_ONCE, mut batch)?
-        if batch.is_empty() {
-            break
-        }
-        for it in batch {
-            if it.amount > 0u64 {
-                if filled == most {
-                    return MintEntries { items: move items, filled, is_cut: true, empty: .None }
-                }
-                filled += 1u64
-                items.push(it)
-            } else {
-                if empty == most {
-                    return MintEntries { items: move items, filled, is_cut: false, empty: .None }
-                }
-                empty += 1u64
-                if empty <= keep_empty {
-                    items.push(it)
-                }
-            }
-        }
-    }
-    MintEntries { items: move items, filled, is_cut: false, empty: .Some(empty) }
+    collect_mint_entries_from_next(
+        most,
+        keep_empty,
+        false,
+        { want, mut dst => mint_cursor_next_batch(mut cursor, pages, want, mut dst)? },
+    )?
 }
 
 /// The token accounts behind some entries of a coin. An entry that an older version of an account has left behind finds nothing.
@@ -380,18 +527,23 @@ pub fn IndexSnapshotView.program_accounts_within(
     let is_paginated = query.limit.is_some() || query.pagination_key.is_some()
     let page_limit = if is_paginated { effective_v2_limit(query.limit)? } else { MAX_LIST_ACCOUNTS }
 
-    let (rows, next_key, _, _) = exec_program_accounts_looking(
+    let (rows, next_key, _, _) = exec_program_accounts_looking_with_owners(
         v.dir,
+        v.is_legacy_v1,
         v.shards.view_of(),
+        v.mint_owner_shards.view_of(),
+        v.mint_owner_incomplete.view_of(),
         v.base_owner_tokens.view_of(),
         v.base_delegate_tokens.view_of(),
         v.base_program_accounts.view_of(),
         v.base_mint_holders.view_of(),
+        v.base_mint_owners.view_of(),
         v.base_fields.view_of(),
         v.delta_owner_tokens,
         v.delta_delegate_tokens,
         v.delta_program_accounts,
         v.delta_mint_holders,
+        v.delta_mint_owners,
         v.delta_fields,
         v.overlay,
         query.program,
@@ -449,18 +601,23 @@ pub fn IndexSnapshotView.program_accounts_v2_within(
         }
     }
 
-    let (rows, next_key, index_used, _) = exec_program_accounts_looking(
+    let (rows, next_key, index_used, _) = exec_program_accounts_looking_with_owners(
         v.dir,
+        v.is_legacy_v1,
         v.shards.view_of(),
+        v.mint_owner_shards.view_of(),
+        v.mint_owner_incomplete.view_of(),
         v.base_owner_tokens.view_of(),
         v.base_delegate_tokens.view_of(),
         v.base_program_accounts.view_of(),
         v.base_mint_holders.view_of(),
+        v.base_mint_owners.view_of(),
         v.base_fields.view_of(),
         v.delta_owner_tokens,
         v.delta_delegate_tokens,
         v.delta_program_accounts,
         v.delta_mint_holders,
+        v.delta_mint_owners,
         v.delta_fields,
         v.overlay,
         query.program,

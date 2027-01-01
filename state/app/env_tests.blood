@@ -65,6 +65,7 @@ test "env: all 26 server env vars valid active, RocksDB notices, shared-node not
         std.sys.Env.Test.set("TVU_PORT", "8002")
         std.sys.Env.Test.set("SEND_KEY", "prod-secret-key-do-not-ever-log-991188227733")
         std.sys.Env.Test.set("HISTORY_OLDER_URL", "http://127.0.0.1:8091///")
+        std.sys.Env.Test.set("SUMMARY_MOST_GB", "750")
 
         let cfg = ServerConfig.from_env()
         assert cfg.host == "127.0.0.1"
@@ -90,6 +91,7 @@ test "env: all 26 server env vars valid active, RocksDB notices, shared-node not
         assert cfg.gossip_port == 8001u16
         assert cfg.tvu_port == 8002u16
         assert cfg.history_older_url == "http://127.0.0.1:8091"
+        assert cfg.summary_most_gb == 750u64
 
         let rep = match try validate_and_describe_startup_env(cfg) {
             .Ok(r) => move r,
@@ -99,9 +101,9 @@ test "env: all 26 server env vars valid active, RocksDB notices, shared-node not
             },
         }
 
-        // All 26 env vars explicitly tracked
-        assert rep.entries.len() == 26u64
-        let names: [str; 26] = [
+        // All 27 env vars explicitly tracked
+        assert rep.entries.len() == 27u64
+        let names: [str; 27] = [
             "STATE_HOST",
             "STATE_PORT",
             "STATE_DIR",
@@ -128,8 +130,9 @@ test "env: all 26 server env vars valid active, RocksDB notices, shared-node not
             "TVU_PORT",
             "SEND_KEY",
             "HISTORY_OLDER_URL",
+            "SUMMARY_MOST_GB",
         ]
-        for i in 0u64..26u64 {
+        for i in 0u64..27u64 {
             let entry_opt = rep.find_entry(names[i])
             assert entry_opt is .Some(_)
             if entry_opt is .Some(e) {
@@ -479,7 +482,7 @@ test "env: non-root write path checks reject /etc, /usr, /root, traversal, and d
                 return
             },
         }
-        assert rep.entries.len() == 26u64
+        assert rep.entries.len() == 27u64
     }
 }
 
@@ -487,6 +490,7 @@ test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 se
     // 1. Completely empty environment uses safe defaults with zero spurious notices
     provide { std.sys.Env.Test } {
         let cfg = ServerConfig.from_env()
+        assert cfg.summary_most_gb == 600u64
         let rep = match try validate_and_describe_startup_env(cfg) {
             .Ok(r) => move r,
             .Err(_) => {
@@ -494,7 +498,7 @@ test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 se
                 return
             },
         }
-        assert rep.entries.len() == 26u64
+        assert rep.entries.len() == 27u64
         assert rep.notices.len() == 0u64
         assert rep.hot_cache_bytes == DEFAULT_STATE_HOT_CACHE_MB * 1_048_576u64
         let sk = rep.find_entry("SEND_KEY")
@@ -523,7 +527,7 @@ test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 se
                 return
             },
         }
-        assert rep.entries.len() == 26u64
+        assert rep.entries.len() == 27u64
     }
 
     // 3. Infinite rate limit refused cleanly
@@ -594,7 +598,7 @@ test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate ali
                 return
             },
         }
-        assert rep.entries.len() == 26u64
+        assert rep.entries.len() == 27u64
         let te = rep.find_entry("STATE_TAP_EARLY")
         assert te is .Some(e) && e.effective == "true"
         let cm = rep.find_entry("STATE_CACHE_MB")
@@ -649,7 +653,7 @@ test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate ali
                 return
             },
         }
-        assert rep.entries.len() == 26u64
+        assert rep.entries.len() == 27u64
         let de = rep.find_entry("STATE_DIR")
         assert de is .Some(e) && e.effective == "/tmp/blood-cli-override"
         let ue = rep.find_entry("STATE_UNIX_SOCKET")
@@ -669,5 +673,19 @@ test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate ali
         }
         assert test_str_contains(rep.format_summary(), "BLOOD_SVM_BIN=/opt/bloodclient/svm")
         assert test_str_contains(rep.format_summary(), "NODE_URL HTTP")
+    }
+
+    // 7. SUMMARY_MOST_GB invalid values refused cleanly at startup
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SUMMARY_MOST_GB", "not-a-number")
+        assert_startup_env_fails_with("SUMMARY_MOST_GB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SUMMARY_MOST_GB", "-10")
+        assert_startup_env_fails_with("SUMMARY_MOST_GB")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SUMMARY_MOST_GB", "2000000")
+        assert_startup_env_fails_with("SUMMARY_MOST_GB")
     }
 }

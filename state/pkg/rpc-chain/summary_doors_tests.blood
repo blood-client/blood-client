@@ -1,0 +1,359 @@
+/// TDD tests for RPC & REST doors backed by persistent compact summary rows (`BSUM` v1):
+/// - `GET /state/tx/<sig>`: identical while full block exists; returns `"summary"` after drop
+///   with exact Rule 3 unknown-stays-unknown semantics and exact `err` JSON.
+/// - `getSignatureStatuses`: answers from summary rows ONLY when `searchTransactionHistory: true`
+///   (`confirmationStatus: "finalized"`, `confirmations: null`, exact `status`/`err`, `-32016` on
+///   unverified unless `includeUnverified: true`).
+/// - `GET /state/signatures/<address>`: seamless continuation from full history into summary rows
+///   with `"older": true` on summary items, `"complete": false`, full `before`/`until`/`limit`
+///   support across the boundary, and zero duplicates while full volumes still exist.
+/// - `getTransaction` and `getSignaturesForAddress`: MUST STAY UNCHANGED (return `null` / `[]`
+///   once full volumes drop).
+namespace rpc_chain
+
+priv fn sdoor_at(v: codec.JsonValue, idx: u64) -> codec.JsonValue {
+    json_at_cloned(v, idx) ?? .Null
+}
+
+priv fn sdoor_confirm(
+    mut h: history.HistoryStore,
+    slot: u64,
+    bh: codec.Key,
+    sig: codec.Signature,
+    err_json: Option<str>,
+) {
+    let pfx: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { pfx[i] = sig.bytes[i] }
+    let e2: Option<str> = match err_json { .Some(s) => .Some(s.clone()), .None => .None }
+    h.record_peer_result("peer-1", slot, bh, pfx, err_json)
+    h.record_peer_result("peer-2", slot, bh, pfx, e2)
+}
+
+test "summary doors: /state/tx, getSignatureStatuses, /state/signatures across drop; getTransaction and getSignaturesForAddress unchanged" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("rpc-sum-doors-")?
+    defer tmp.close_quiet()
+
+    let acct_dir = std.path.join(tmp.path(), "accounts")
+    let hist_dir = std.path.join(tmp.path(), "history")
+    let store = accounts.AccountStore.open(acct_dir)?
+    let hist = history.HistoryStore.open_with_volume_slots(hist_dir, 0u64, 10u64)?
+    let bmanifest = bank.BankManifest.empty()
+    let sched = leaders.LeaderScheduleCache.empty()
+
+    let payer = test_key(10)
+    let dest = test_key(11)
+
+    // Volume 10 (slot 10): 3 txs:
+    //   rank 0: verified SOL transfer with effects (lamports = 500_000, fee = 5_000, err = null)
+    //   rank 1: verified failed tx with exact custom err JSON & effects
+    //   rank 2: verified tx WITHOUT effects (Rule 3: unknown balances -> null!)
+    //   rank 3: UNVERIFIED tx without peer quorum (Rule 3: unknown result -> fee null, err omitted!)
+    let bh10 = test_hash(10)
+    let sig10_ok = test_sig(10, 0)
+    let sig10_err = test_sig(10, 1)
+    let sig10_noeff = test_sig(10, 2)
+    let sig10_unver = test_sig(10, 3)
+
+    let raw10_ok = build_legacy_tx(sig10_ok, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(9), 2, [0, 1], system_transfer_data(500_000).view_of())
+    let raw10_err = build_legacy_tx(sig10_err, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(9), 2, [0, 1], system_transfer_data(750_000).view_of())
+    let raw10_noeff = build_legacy_tx(sig10_noeff, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(9), 2, [0, 1], system_transfer_data(100_000).view_of())
+    let raw10_unver = build_legacy_tx(sig10_unver, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, test_hash(9), 2, [0, 1], system_transfer_data(200_000).view_of())
+
+    let blk10 = history.StoredBlockRecord {
+        slot: 10,
+        parent_slot: 9,
+        blockhash: bh10,
+        parent_blockhash: test_hash(9),
+        block_time: .Some(1_798_632_010),
+        block_height: 10,
+        total_tx_count: 4,
+        generation: 1,
+        txs: [
+            history.StoredTxRecord { rank: 0, signature: sig10_ok, raw_tx: raw10_ok, has_memo: false },
+            history.StoredTxRecord { rank: 1, signature: sig10_err, raw_tx: raw10_err, has_memo: false },
+            history.StoredTxRecord { rank: 2, signature: sig10_noeff, raw_tx: raw10_noeff, has_memo: false },
+            history.StoredTxRecord { rank: 3, signature: sig10_unver, raw_tx: raw10_unver, has_memo: false },
+        ],
+    }
+    hist.put_block(blk10, [(payer, [0u32, 1u32, 2u32, 3u32]), (dest, [0u32, 1u32, 2u32, 3u32])])?
+
+    let custom_err = "{\"InstructionError\":[0,{\"Custom\":999}]}"
+    sdoor_confirm(mut hist, 10, bh10, sig10_ok, .None)
+    sdoor_confirm(mut hist, 10, bh10, sig10_err, .Some(custom_err.clone()))
+    sdoor_confirm(mut hist, 10, bh10, sig10_noeff, .None)
+    // sig10_unver intentionally NOT confirmed!
+
+    hist.put_effects(10, 0, history.TxEffect {
+        fee: 5_000,
+        err_json: .None,
+        pre_balances: [2_000_000, 100_000, 1],
+        post_balances: [1_495_000, 600_000, 1],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    })?
+    hist.put_effects(10, 1, history.TxEffect {
+        fee: 7_500,
+        err_json: .Some(custom_err.clone()),
+        pre_balances: [2_000_000, 100_000, 1],
+        post_balances: [1_992_500, 100_000, 1],
+        pre_token_balances_json: "[]",
+        post_token_balances_json: "[]",
+        log_messages: .None,
+        inner_instructions_json: .None,
+        compute_units: .None,
+        return_data_json: .None,
+        verified: true,
+    })?
+
+    // Volume 20 (slot 20): 2 verified txs (remains on disk after vol_10 drops!)
+    let bh20 = test_hash(20)
+    let sig20_0 = test_sig(20, 0)
+    let sig20_1 = test_sig(20, 1)
+    let raw20_0 = build_legacy_tx(sig20_0, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, bh10, 2, [0, 1], system_transfer_data(300_000).view_of())
+    let raw20_1 = build_legacy_tx(sig20_1, payer, [dest, codec.SYSTEM_PROGRAM_ID], 1, bh10, 2, [0, 1], system_transfer_data(400_000).view_of())
+    let blk20 = history.StoredBlockRecord {
+        slot: 20,
+        parent_slot: 10,
+        blockhash: bh20,
+        parent_blockhash: bh10,
+        block_time: .Some(1_798_632_020),
+        block_height: 20,
+        total_tx_count: 2,
+        generation: 1,
+        txs: [
+            history.StoredTxRecord { rank: 0, signature: sig20_0, raw_tx: raw20_0, has_memo: false },
+            history.StoredTxRecord { rank: 1, signature: sig20_1, raw_tx: raw20_1, has_memo: false },
+        ],
+    }
+    hist.put_block(blk20, [(payer, [0u32, 1u32]), (dest, [0u32, 1u32])])?
+    sdoor_confirm(mut hist, 20, bh20, sig20_0, .None)
+    sdoor_confirm(mut hist, 20, bh20, sig20_1, .None)
+
+    let exact = tap.ExactState.new(20, 20)
+
+    // ------------------------------------------------------------------------
+    // A. Before dropping vol_10: record `getTransaction` baseline & build summary
+    // ------------------------------------------------------------------------
+    let gt_ok_before = dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig10_ok))]), store, mut hist, exact, bmanifest, sched)?
+    let gt_err_before = dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig10_err))]), store, mut hist, exact, bmanifest, sched)?
+    let gt_ok_meta = json_field(gt_ok_before, "meta")
+    let gt_err_meta = json_field(gt_err_before, "meta")
+    assert json_field(gt_ok_meta, "err") == .Null
+    assert json_field(gt_ok_meta, "fee") == .Uint(5_000)
+    assert json_field(gt_err_meta, "fee") == .Uint(7_500)
+
+    // `/state/tx` while full block exists: returns `rawBase64`, NO `summary`!
+    let tx_before = format_rest_state_tx(codec.sig_to_base58(sig10_ok), mut hist)
+    assert tx_before.status == 200u16
+    assert json_get_cloned(tx_before.body, "rawBase64") is .Some(.Str(_))
+    assert json_get_cloned(tx_before.body, "summary") is .None
+
+    // Build summary for vol_10 WHILE full vol_10 is still on disk!
+    assert hist.build_summary_for_volume(10u64)?
+
+    // While BOTH full vol_10 and summary vol_10 exist, `/state/signatures/<payer>` MUST have ZERO duplicates!
+    let sigs_both = format_rest_state_signatures(codec.key_to_base58(payer), .None, .None, .Some(50u64), exact, mut hist)
+    assert sigs_both.status == 200u16
+    assert json_array_len(json_field(sigs_both.body, "signatures")) == .Some(6u64)
+
+    // ------------------------------------------------------------------------
+    // B. Drop vol_10 full block volume! Only vol_20 remains in full history.
+    // ------------------------------------------------------------------------
+    assert hist.drop_oldest_volume()? == .Some(20u64)
+
+    // 1. `getTransaction` and `getSignaturesForAddress` MUST STAY UNCHANGED!
+    let gt_after = dispatch_chain_method("getTransaction", .Array([.Str(codec.sig_to_base58(sig10_ok))]), store, mut hist, exact, bmanifest, sched)?
+    assert gt_after == .Null
+
+    let gsfa_after = dispatch_chain_method(
+        "getSignaturesForAddress",
+        .Array([.Str(codec.key_to_base58(payer)), .Object([("limit", .Uint(50))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )?
+    // Only the 2 vol_20 signatures appear in Solana's `getSignaturesForAddress`!
+    assert json_array_len(gsfa_after) == .Some(2u64)
+
+    // 2. `GET /state/tx/<sig>` answers with `"summary"` after drop!
+    let tx_ok_after = format_rest_state_tx(codec.sig_to_base58(sig10_ok), mut hist)
+    assert tx_ok_after.status == 200u16
+    assert json_field(tx_ok_after.body, "found") == .Bool(true)
+    assert json_field(tx_ok_after.body, "slot") == .Uint(10)
+    assert json_field(tx_ok_after.body, "execVerified") == .Bool(true)
+    assert json_field(tx_ok_after.body, "status") == .Str("ok")
+    assert json_field(tx_ok_after.body, "err") == .Null
+    let sum_ok = json_field(tx_ok_after.body, "summary")
+    assert json_field(sum_ok, "slot") == .Uint(10)
+    assert json_field(sum_ok, "place") == .Uint(0)
+    assert json_field(sum_ok, "blockTime") == .Int(1_798_632_010)
+    assert json_field(sum_ok, "payer") == .Str(codec.key_to_base58(payer))
+    assert json_field(sum_ok, "other") == .Str(codec.key_to_base58(dest))
+    assert json_field(sum_ok, "lamports") == .Uint(500_000)
+    assert json_field(sum_ok, "mint") == .Null
+    assert json_field(sum_ok, "amount") == .Null
+    assert json_field(sum_ok, "kind") == .Str("sol_transfer")
+    assert json_field(sum_ok, "fee") == .Uint(5_000)
+    assert json_field(sum_ok, "err") == .Null
+
+    // Failed tx: exact `err` JSON matches `getTransaction` before drop!
+    let tx_err_after = format_rest_state_tx(codec.sig_to_base58(sig10_err), mut hist)
+    assert tx_err_after.status == 200u16
+    assert json_field(tx_err_after.body, "status") == .Str("failed")
+    assert json_field(tx_err_after.body, "err") == json_field(gt_err_meta, "err")
+    let sum_err = json_field(tx_err_after.body, "summary")
+    assert json_field(sum_err, "place") == .Uint(1)
+    assert json_field(sum_err, "fee") == .Uint(7_500)
+    assert json_field(sum_err, "err") == json_field(gt_err_meta, "err")
+
+    // Rule 3: No balance effects -> other/lamports/mint/amount MUST be null (NEVER 0)!
+    let tx_noeff = format_rest_state_tx(codec.sig_to_base58(sig10_noeff), mut hist)
+    assert tx_noeff.status == 200u16
+    let sum_noeff = json_field(tx_noeff.body, "summary")
+    assert json_field(sum_noeff, "other") == .Null
+    assert json_field(sum_noeff, "lamports") == .Null
+    assert json_field(sum_noeff, "mint") == .Null
+    assert json_field(sum_noeff, "amount") == .Null
+
+    // Rule 3: Unverified tx -> fee is null, execVerified is false, and `err` is OMITTED (NEVER err: null)!
+    let tx_unver = format_rest_state_tx(codec.sig_to_base58(sig10_unver), mut hist)
+    assert tx_unver.status == 200u16
+    assert json_field(tx_unver.body, "execVerified") == .Bool(false)
+    assert json_field(tx_unver.body, "status") == .Str("unknown")
+    assert json_field(tx_unver.body, "fee") == .Null
+    assert json_get_cloned(tx_unver.body, "err") is .None
+    let sum_unver = json_field(tx_unver.body, "summary")
+    assert json_field(sum_unver, "fee") == .Null
+    assert json_get_cloned(sum_unver, "err") is .None
+
+    // 3. `getSignatureStatuses`:
+    //    - searchTransactionHistory: false -> returns null for dropped sigs!
+    let st_nosearch = dispatch_chain_method(
+        "getSignatureStatuses",
+        .Array([.Array([.Str(codec.sig_to_base58(sig10_ok)), .Str(codec.sig_to_base58(sig20_0))])]),
+        store, mut hist, exact, bmanifest, sched,
+    )?
+    let st_ns_val = json_field(st_nosearch, "value")
+    assert sdoor_at(st_ns_val, 0) == .Null
+    assert json_field(sdoor_at(st_ns_val, 1), "slot") == .Uint(20)
+
+    //    - searchTransactionHistory: true -> answers dropped sigs from summaries with exact err & finalized!
+    let st_search = dispatch_chain_method(
+        "getSignatureStatuses",
+        .Array([
+            .Array([.Str(codec.sig_to_base58(sig10_ok)), .Str(codec.sig_to_base58(sig10_err)), .Str(codec.sig_to_base58(sig20_1))]),
+            .Object([("searchTransactionHistory", .Bool(true))]),
+        ]),
+        store, mut hist, exact, bmanifest, sched,
+    )?
+    let st_s_val = json_field(st_search, "value")
+    let s0 = sdoor_at(st_s_val, 0)
+    assert json_field(s0, "slot") == .Uint(10)
+    assert json_field(s0, "confirmations") == .Null
+    assert json_field(s0, "confirmationStatus") == .Str("finalized")
+    assert json_field(s0, "err") == .Null
+    assert json_field(json_field(s0, "status"), "Ok") == .Null
+
+    let s1 = sdoor_at(st_s_val, 1)
+    assert json_field(s1, "slot") == .Uint(10)
+    assert json_field(s1, "confirmations") == .Null
+    assert json_field(s1, "confirmationStatus") == .Str("finalized")
+    assert json_field(s1, "err") == json_field(gt_err_meta, "err")
+    assert json_field(json_field(s1, "status"), "Err") == json_field(gt_err_meta, "err")
+
+    //    - Unverified summary row refused with -32016 unless includeUnverified: true!
+    let st_unver_refuse = try dispatch_chain_method(
+        "getSignatureStatuses",
+        .Array([
+            .Array([.Str(codec.sig_to_base58(sig10_unver))]),
+            .Object([("searchTransactionHistory", .Bool(true))]),
+        ]),
+        store, mut hist, exact, bmanifest, sched,
+    )
+    if st_unver_refuse is .Err(e) { assert e.code == ERR_MIN_CONTEXT_SLOT } else { assert false }
+
+    let st_unver_inc = dispatch_chain_method(
+        "getSignatureStatuses",
+        .Array([
+            .Array([.Str(codec.sig_to_base58(sig10_unver))]),
+            .Object([("searchTransactionHistory", .Bool(true)), ("includeUnverified", .Bool(true))]),
+        ]),
+        store, mut hist, exact, bmanifest, sched,
+    )?
+    let su0 = sdoor_at(json_field(st_unver_inc, "value"), 0)
+    assert json_field(su0, "slot") == .Uint(10)
+    assert json_field(su0, "execVerified") == .Bool(false)
+    assert json_get_cloned(su0, "err") is .None
+
+    // 4. `GET /state/signatures/<payer>`: seamless continuation into summaries!
+    let sigs_all = format_rest_state_signatures(codec.key_to_base58(payer), .None, .None, .Some(50u64), exact, mut hist)
+    assert sigs_all.status == 200u16
+    assert json_field(sigs_all.body, "complete") == .Bool(false)
+    let arr = json_field(sigs_all.body, "signatures")
+    assert json_array_len(arr) == .Some(6u64)
+    // Order: [sig20_1, sig20_0 (full: no `older`), sig10_unver, sig10_noeff, sig10_err, sig10_ok (summaries: `older: true`)]
+    assert json_field(sdoor_at(arr, 0), "signature") == .Str(codec.sig_to_base58(sig20_1))
+    assert json_get_cloned(sdoor_at(arr, 0), "older") is .None
+    assert json_field(sdoor_at(arr, 1), "signature") == .Str(codec.sig_to_base58(sig20_0))
+    assert json_get_cloned(sdoor_at(arr, 1), "older") is .None
+
+    assert json_field(sdoor_at(arr, 2), "signature") == .Str(codec.sig_to_base58(sig10_unver))
+    assert json_field(sdoor_at(arr, 2), "older") == .Bool(true)
+    assert json_field(sdoor_at(arr, 2), "execVerified") == .Bool(false)
+    assert json_get_cloned(sdoor_at(arr, 2), "err") is .None
+
+    assert json_field(sdoor_at(arr, 4), "signature") == .Str(codec.sig_to_base58(sig10_err))
+    assert json_field(sdoor_at(arr, 4), "older") == .Bool(true)
+    assert json_field(sdoor_at(arr, 4), "err") == json_field(gt_err_meta, "err")
+
+    assert json_field(sdoor_at(arr, 5), "signature") == .Str(codec.sig_to_base58(sig10_ok))
+    assert json_field(sdoor_at(arr, 5), "older") == .Bool(true)
+    assert json_field(sdoor_at(arr, 5), "err") == .Null
+
+    // Test `before` in full history + `until` in summary rows + `limit` across boundary!
+    let p_cross = format_rest_state_signatures(
+        codec.key_to_base58(payer),
+        .Some(codec.sig_to_base58(sig20_1)),
+        .Some(codec.sig_to_base58(sig10_ok)),
+        .Some(10u64),
+        exact,
+        mut hist,
+    )
+    assert p_cross.status == 200u16
+    let p_cross_arr = json_field(p_cross.body, "signatures")
+    // Strictly between sig20_1 and sig10_ok: [sig20_0, sig10_unver, sig10_noeff, sig10_err] (4 items)
+    assert json_array_len(p_cross_arr) == .Some(4u64)
+    assert json_field(sdoor_at(p_cross_arr, 0), "signature") == .Str(codec.sig_to_base58(sig20_0))
+    assert json_field(sdoor_at(p_cross_arr, 3), "signature") == .Str(codec.sig_to_base58(sig10_err))
+
+    // Test `before` inside summary rows!
+    let p_in_sum = format_rest_state_signatures(
+        codec.key_to_base58(payer),
+        .Some(codec.sig_to_base58(sig10_noeff)),
+        .None,
+        .Some(10u64),
+        exact,
+        mut hist,
+    )
+    assert p_in_sum.status == 200u16
+    let p_in_sum_arr = json_field(p_in_sum.body, "signatures")
+    assert json_array_len(p_in_sum_arr) == .Some(2u64)
+    assert json_field(sdoor_at(p_in_sum_arr, 0), "signature") == .Str(codec.sig_to_base58(sig10_err))
+    assert json_field(sdoor_at(p_in_sum_arr, 1), "signature") == .Str(codec.sig_to_base58(sig10_ok))
+
+    // Test unknown `before` returns 400!
+    let p_bad_before = format_rest_state_signatures(
+        codec.key_to_base58(payer),
+        .Some(codec.sig_to_base58(test_sig(999, 0))),
+        .None,
+        .Some(10u64),
+        exact,
+        mut hist,
+    )
+    assert p_bad_before.status == 400u16
+    }
+}

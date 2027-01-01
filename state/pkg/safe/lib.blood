@@ -762,6 +762,115 @@ pub fn append_and_sync(path: str, data: [u8]) -> u64 needs { std.sys.Fs } fails 
     new_end
 }
 
+/// Appends `data` to the end of `path` WITHOUT calling `fsync` or `sync_dir`, returning the new
+/// end offset in bytes. Callers MUST invoke `sync_path(path)` (and `sync_dir` if newly created)
+/// before committing any descriptor or log record referencing bytes at or above the returned offset.
+pub fn append_nosync(path: str, data: [u8]) -> u64 needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "append_nosync: empty path" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_to_safe_error("append_nosync open", e),
+    }
+    let new_end: u64 = 0u64
+    let op_err: Option<SafeError> = try {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail io_to_safe_error("append_nosync stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail SafeError.Io { msg: "append_nosync: not a regular file (${path})" }
+        }
+        let start_len: u64 = st.len
+        let data_len: u64 = data.len
+        if data_len > 0u64 {
+            if start_len > std.sys.MAX_FILE_LEN || data_len > std.sys.MAX_FILE_LEN - start_len {
+                fail SafeError.Io { msg: "append_nosync: file size overflow (${path})" }
+            }
+            let write_err: Option<SafeError> = try {
+                let _written: u64 = std.sys.Fs.write_at(fd, start_len, data)?
+                .None
+            } catch {
+                e => .Some(io_to_safe_error("append_nosync write", e)),
+            }
+            match write_err {
+                .Some(we) => {
+                    let _rolled_back: bool = try {
+                        std.sys.Fs.truncate(fd, start_len)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    fail we
+                },
+                .None => {},
+            }
+        }
+        new_end = start_len + data_len
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match op_err {
+        .Some(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_to_safe_error("append_nosync close", e),
+    }
+    new_end
+}
+
+/// Durably flushes an existing regular file at `path` via `fsync` (`SyncMode.Stable`).
+pub fn sync_path(path: str) needs { std.sys.Fs } fails { SafeError } {
+    if path.len() == 0u64 {
+        fail SafeError.Io { msg: "sync_path: empty path" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        e => fail io_to_safe_error("sync_path open", e),
+    }
+    let op_err: Option<SafeError> = try {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail io_to_safe_error("sync_path stat", e),
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail SafeError.Io { msg: "sync_path: not a regular file (${path})" }
+        }
+        try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch {
+            e => fail io_to_safe_error("sync_path sync", e),
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match op_err {
+        .Some(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => fail io_to_safe_error("sync_path close", e),
+    }
+}
+
 fn linux_dev_major(dev: u64) -> u64 {
     ((dev >> 8u64) & 0xfffu64) | ((dev >> 32u64) & 0xffff_ffff_ffff_f000u64)
 }

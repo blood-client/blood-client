@@ -955,36 +955,70 @@ pub fn simulate_transaction(
         .None => .None,
     }
 
-    let wire = decode_tx_wire(encoded, explicit_encoding)?
-    if sig_verify {
+    let wire = decode_tx_wire_for_sim(encoded, explicit_encoding)?
+    let parsed_ok = (try parse_tx_wire(wire.view_of())) is .Ok(_)
+    if sig_verify && parsed_ok {
         let _ = verify_tx_signatures(wire.view_of())?
-    } else {
-        let _ = parse_tx_wire(wire.view_of())?
-    }
-
-    let .Some(sim_url) = simulator_base_url(cfg) else {
-        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
-    }
-
-    let sim_path = match wanted {
-        .Some(w) => simulation_path("/market/rpc/simulate", want_inner, w.keys.view_of()),
-        .None => simulation_path("/market/rpc/simulate", want_inner, []),
-    }
-
-    // The engine pulls what it lacks by itself before it answers, and its word stands.
-    // Nothing is ever written into the engine for a simulation.
-    let .Some(sim) = post_node_json(sim_url, cfg.send_key, sim_path, "application/octet-stream", wire.view_of(), true) else {
-        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
-    }
-
-    if !simulation_ran(sim) {
-        fail SendError { code: ERR_SERVER_ERROR, message: simulation_refusal_message(sim), data: .None }
     }
 
     let fallback_slot = match local {
         .Some(lv) => if lv.tip_slot > exact.tip_slot { lv.tip_slot } else { exact.tip_slot },
         .None => exact.tip_slot,
     }
+
+    // Forward raw wire bytes to the SVM simulation engine so malformed/rubbish wire payloads
+    // return Solana's `SanitizeFailure` simulation result instead of `-32602` (`state/src/rpc.rs`).
+    // If no simulator URL is configured and the wire fails parsing with a known tip slot, return
+    // Solana's exact `SanitizeFailure` simulation result directly.
+    let sim: codec.JsonValue = match simulator_base_url(cfg) {
+        .Some(sim_url) => {
+            let sim_path = match wanted {
+                .Some(w) => simulation_path("/market/rpc/simulate", want_inner, w.keys.view_of()),
+                .None => simulation_path("/market/rpc/simulate", want_inner, []),
+            }
+            // The engine pulls what it lacks by itself before it answers, and its word stands.
+            // Nothing is ever written into the engine for a simulation.
+            match post_node_json(sim_url, cfg.send_key, sim_path, "application/octet-stream", wire.view_of(), true) {
+                .Some(s) => {
+                    if !simulation_ran(s) {
+                        fail SendError { code: ERR_SERVER_ERROR, message: simulation_refusal_message(s), data: .None }
+                    }
+                    move s
+                },
+                .None => {
+                    if !parsed_ok && fallback_slot > 0u64 {
+                        codec.JsonValue.Object([
+                            ("slot", codec.JsonValue.Uint(fallback_slot)),
+                            ("sure", codec.JsonValue.Bool(true)),
+                            ("err", codec.JsonValue.Str("SanitizeFailure")),
+                            ("logs", codec.JsonValue.Array([])),
+                            ("unitsConsumed", codec.JsonValue.Uint(0u64)),
+                            ("loadedAccountsDataSize", codec.JsonValue.Uint(0u64)),
+                            ("returnData", codec.JsonValue.Null),
+                        ])
+                    } else {
+                        fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+                    }
+                },
+            }
+        },
+        .None => {
+            if !parsed_ok && fallback_slot > 0u64 {
+                codec.JsonValue.Object([
+                    ("slot", codec.JsonValue.Uint(fallback_slot)),
+                    ("sure", codec.JsonValue.Bool(true)),
+                    ("err", codec.JsonValue.Str("SanitizeFailure")),
+                    ("logs", codec.JsonValue.Array([])),
+                    ("unitsConsumed", codec.JsonValue.Uint(0u64)),
+                    ("loadedAccountsDataSize", codec.JsonValue.Uint(0u64)),
+                    ("returnData", codec.JsonValue.Null),
+                ])
+            } else {
+                fail SendError { code: ERR_SERVER_ERROR, message: "Blood SVM simulation engine unavailable", data: .None }
+            }
+        },
+    }
+
     let slot = json_u64_field(sim, "slot") ?? fallback_slot
 
     if min_context_slot is .Some(min_slot) && slot < min_slot {

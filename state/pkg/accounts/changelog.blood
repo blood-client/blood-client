@@ -367,6 +367,53 @@ pub fn visit_log_records_in_segment(
     }
 }
 
+/// Reads and validates multiple raw `BSCL` v1 records within a single `segment`, opening the
+/// segment FD ONCE (`O(1)` open/close per segment instead of per key).
+/// Validates each record's header, length, and CRC32C via `check_log_record` without paying LZ4
+/// decompression cost, packing all validated raw records contiguously into one buffer.
+/// Returns `(raw_bytes, rel_offsets)` aligned 1:1 with `locs`.
+pub fn read_log_records_raw_in_segment(
+    dir: str,
+    segment: u64,
+    locs: [(u64, u32)],
+) -> (Vec<u8>, Vec<u64>) needs { std.sys.Fs } fails { AccountsError } {
+    let n: u64 = locs.len()
+    if n == 0u64 {
+        return (Vec.new<u8>(), Vec.new<u64>())
+    }
+    let total_cap: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < n {
+        total_cap = total_cap.saturating_add(locs[ci].1.to_u64())
+        ci += 1u64
+    }
+
+    let path: str = std.path.join(dir, log_segment_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open log segment for batch raw read", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let out = std.bytes.Bytes.with_capacity(total_cap)
+    let rel_offs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let (off, rec_len): (u64, u32) = locs[i]
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read_exact_at(fd, off, rec_len.to_u64())?
+        } catch {
+            e => fail io_to_accounts_error("pread batch raw log record", e),
+        }
+        let _head = check_log_record(raw.view_of())?
+        rel_offs.push(out.len())
+        out.push_bytes(raw.view_of())
+        i += 1u64
+    }
+    (std.bytes.Bytes.into_vec(move out), move rel_offs)
+}
+
 /// Reads the exact raw record bytes at `loc` (used by log-segment GC to re-append live rows verbatim).
 pub fn read_log_record_raw(
     dir: str,
@@ -386,7 +433,7 @@ pub fn read_log_record_raw(
         e => fail io_to_accounts_error("pread raw log record", e),
     }
     // Validate integrity before re-appending during GC.
-    let (_slot, _key, _acc): (u64, codec.Key, Option<codec.StoredAccount>) = decode_log_record(raw.view_of())?
+    let _head = check_log_record(raw.view_of())?
     raw
 }
 
@@ -609,4 +656,118 @@ pub fn replay_log_segment(
         pos += rec_len
     }
     segments.insert(segment, own)
+}
+
+/// Replays one sealed Change Log segment `[0 .. expected.len]` AND verifies exact file length,
+/// whole-file CRC32C, and whole-file BLAKE3 in a SINGLE sequential pass (half the boot disk I/O!).
+pub fn replay_and_verify_sealed_log_segment(
+    dir: str,
+    segment: u64,
+    expected: safe.FileChecksumEntry,
+    shards: [Option<BaseShardMeta>],
+    mut log_index: Map<codec.Key, LogLoc>,
+    mut segments: Map<u64, LogSegmentStats>,
+) needs { std.sys.Fs } fails { AccountsError } {
+    let path: str = std.path.join(dir, log_segment_filename(segment))
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_to_accounts_error("open sealed log segment", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_to_accounts_error("stat sealed log segment", e),
+    }
+    let valid_len: u64 = expected.len
+    if !(st.kind is std.sys.FileKind.File) || st.len != valid_len {
+        fail AccountsError.Corrupt { msg: "sealed log segment length mismatch (${expected.name})" }
+    }
+
+    let crc: u32 = 0u32
+    let b3 = hash.Blake3.new()
+    let hashed_end: u64 = 0u64
+
+    let own = LogSegmentStats {
+        segment,
+        total_bytes: valid_len,
+        live_bytes: 0u64,
+        total_entries: 0u64,
+        live_entries: 0u64,
+    }
+    let piece: Vec<u8> = []
+    let piece_at: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < valid_len {
+        if valid_len - pos < LOG_MIN_RECORD_LEN {
+            fail AccountsError.Corrupt { msg: "truncated record header during sealed log replay" }
+        }
+        if pos + LOG_HEADER_LEN > piece_at + piece.len() {
+            piece = read_log_piece(fd, pos, LOG_HEADER_LEN, valid_len)?
+            piece_at = pos
+            let piece_end: u64 = piece_at + piece.len()
+            if piece_end > hashed_end {
+                let fresh_start: u64 = hashed_end - piece_at
+                let fresh: [u8] = piece.view_of()[fresh_start..piece.len()]
+                crc = hash.crc32c_update(crc, fresh)
+                b3.update(fresh)
+                hashed_end = piece_end
+            }
+        }
+        let at: u64 = pos - piece_at
+        let stored_data_len: u64 = std.bytes.load_u32_le(piece.view_of(), at + 97u64).to_u64()
+        if stored_data_len > LOG_MAX_STORED_DATA_LEN {
+            fail AccountsError.Corrupt { msg: "log record data length exceeds bound during sealed replay" }
+        }
+        let rec_len: u64 = LOG_HEADER_LEN + stored_data_len + LOG_TRAILER_LEN
+        if rec_len > valid_len - pos {
+            fail AccountsError.Corrupt { msg: "truncated record payload during sealed replay" }
+        }
+        if pos + rec_len > piece_at + piece.len() {
+            piece = read_log_piece(fd, pos, rec_len, valid_len)?
+            piece_at = pos
+            let piece_end: u64 = piece_at + piece.len()
+            if piece_end > hashed_end {
+                let fresh_start: u64 = hashed_end - piece_at
+                let fresh: [u8] = piece.view_of()[fresh_start..piece.len()]
+                crc = hash.crc32c_update(crc, fresh)
+                b3.update(fresh)
+                hashed_end = piece_end
+            }
+        }
+        let begins: u64 = pos - piece_at
+        let head = check_log_record(piece.view_of()[begins..begins + rec_len])?
+        own.total_entries += 1u64
+
+        let already_compacted: bool = match shards[key_shard(head.key)] {
+            .Some(meta) => {
+                segment < meta.compacted_log_seg
+                    || (segment == meta.compacted_log_seg && pos < meta.compacted_log_off)
+            },
+            .None => false,
+        }
+        if !already_compacted {
+            own.live_bytes += rec_len
+            own.live_entries += 1u64
+            let loc = LogLoc { segment, offset: pos, len: rec_len.to_u32(), closed: head.lamports == 0u64, slot: head.slot }
+            if log_index.replace(head.key, loc) is .Some(prev) {
+                if prev.segment == segment {
+                    own = without_log_record(own, prev.len.to_u64())
+                } else if segments.get_cloned(prev.segment) is .Some(older) {
+                    segments.insert(prev.segment, without_log_record(older, prev.len.to_u64()))
+                }
+            }
+        }
+        pos += rec_len
+    }
+
+    let got_b3 = b3.finalize()
+    if hashed_end != valid_len || crc != expected.crc32c || !std.bytes.eq(got_b3, expected.blake3) {
+        fail AccountsError.Corrupt { msg: "sealed log segment checksum mismatch (${expected.name})" }
+    }
+    if valid_len > 0u64 {
+        segments.insert(segment, own)
+    }
 }

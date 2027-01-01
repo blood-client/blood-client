@@ -120,6 +120,36 @@ pub fn rpc_get_signature_statuses(
             e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history read error: ${e}"),
         }
         let .Some((tx_slot, bh, tx_rank)) = tx_opt else {
+            // When `searchTransactionHistory: true`, summary rows may answer because `slot` and `err` are exact!
+            if search_history {
+                let sum_opt = try { hist.get_tx_summary(sig)? } catch {
+                    e => fail ChainRpcError.new(ERR_INTERNAL_ERROR, "history summary read error: ${e}"),
+                }
+                if sum_opt is .Some(row) {
+                    if !row.result_known {
+                        open.add(sig, row.slot)
+                    }
+                    let fields: Vec<(str, codec.JsonValue)> = [
+                        ("slot", .Uint(row.slot)),
+                        ("confirmations", .Null),
+                        ("confirmationStatus", .Str("finalized")),
+                    ]
+                    if row.result_known {
+                        let err_val = err_option_to_json(row.err_json)
+                        let status_val: codec.JsonValue = if err_val is .Null {
+                            .Object([("Ok", .Null)])
+                        } else {
+                            .Object([("Err", json_clone(err_val))])
+                        }
+                        fields.push(("status", move status_val))
+                        fields.push(("err", move err_val))
+                    } else {
+                        fields.push(("execVerified", .Bool(false)))
+                    }
+                    statuses.push(.Object(move fields))
+                    continue
+                }
+            }
             statuses.push(.Null)
             may_change = may_change || !include
             continue
@@ -133,13 +163,16 @@ pub fn rpc_get_signature_statuses(
 
         // Before 2-peer confirmation, report engine's first word as `processed`;
         // otherwise if still within `settled` window return `null` so client keeps waiting.
+        // Before 2-peer confirmation, report engine's first word as `processed` while the slot
+        // is still newer than `settled`; once `settled` passes an unverified tx, NEVER mask it
+        // as `processed` — refuse with `-32016` and `data.unverifiedSignatures`.
         if !exec_verified && !include {
             may_change = true
-            if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
-                statuses.push(move proc_status)
-                continue
-            }
             if tx_slot > settled {
+                if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
+                    statuses.push(move proc_status)
+                    continue
+                }
                 statuses.push(.Null)
                 continue
             }
@@ -220,10 +253,12 @@ pub fn parse_get_signature_statuses_params(
 }
 
 /// Finishes `getSignatureStatuses` in pure RAM (`< 10 us`, ZERO disk I/O!) from pre-resolved
-/// `(slot, blockhash, rank)` tuples obtained off `hist_lock`.
-pub fn finish_get_signature_statuses_ram(
+/// `(slot, blockhash, rank)` tuples AND optional pre-resolved compact summary rows obtained
+/// completely off `hist_lock`.
+pub fn finish_get_signature_statuses_with_summaries_ram(
     sigs: [codec.Signature],
     resolved: [Option<(u64, codec.Key, u32)>],
+    summary_resolved: [Option<history.TxSummaryRow>],
     include: bool,
     hist: history.HistoryStore,
     exact: tap.ExactState,
@@ -242,6 +277,35 @@ pub fn finish_get_signature_statuses_ram(
         let sig = sigs[i]
         let tx_opt: Option<(u64, codec.Key, u32)> = if i < resolved.len() { resolved[i] } else { .None }
         let .Some((tx_slot, bh, tx_rank)) = tx_opt else {
+            if i < summary_resolved.len() {
+                if summary_resolved[i] is .Some(row) {
+                    if !row.result_known {
+                        open.add(sig, row.slot)
+                    }
+                    let fields: Vec<(str, codec.JsonValue)> = [
+                        ("slot", .Uint(row.slot)),
+                        ("confirmations", .Null),
+                        ("confirmationStatus", .Str("finalized")),
+                    ]
+                    if row.result_known {
+                        let err_val = err_option_to_json(match row.err_json {
+                            .Some(s) => .Some(s.clone()),
+                            .None => .None,
+                        })
+                        let status_val: codec.JsonValue = if err_val is .Null {
+                            .Object([("Ok", .Null)])
+                        } else {
+                            .Object([("Err", json_clone(err_val))])
+                        }
+                        fields.push(("status", move status_val))
+                        fields.push(("err", move err_val))
+                    } else {
+                        fields.push(("execVerified", .Bool(false)))
+                    }
+                    statuses.push(.Object(move fields))
+                    continue
+                }
+            }
             statuses.push(.Null)
             may_change = may_change || !include
             continue
@@ -253,13 +317,16 @@ pub fn finish_get_signature_statuses_ram(
             .Err { err_json } => (true, .Some(err_json)),
         }
 
+        // Before 2-peer confirmation, report engine's first word as `processed` while the slot
+        // is still newer than `settled`; once `settled` passes an unverified tx, NEVER mask it
+        // as `processed` — refuse with `-32016` and `data.unverifiedSignatures`.
         if !exec_verified && !include {
             may_change = true
-            if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
-                statuses.push(move proc_status)
-                continue
-            }
             if tx_slot > settled {
+                if lookup_first_word_status(ctx, tx_slot, bh, tx_rank) is .Some(proc_status) {
+                    statuses.push(move proc_status)
+                    continue
+                }
                 statuses.push(.Null)
                 continue
             }
@@ -297,11 +364,37 @@ pub fn finish_get_signature_statuses_ram(
     rpc_context_value_move(ctx_slot, .Array(move statuses))
 }
 
+/// Finishes `getSignatureStatuses` in pure RAM (`< 10 us`, ZERO disk I/O!) from pre-resolved
+/// `(slot, blockhash, rank)` tuples obtained off `hist_lock`.
+pub fn finish_get_signature_statuses_ram(
+    sigs: [codec.Signature],
+    resolved: [Option<(u64, codec.Key, u32)>],
+    include: bool,
+    hist: history.HistoryStore,
+    exact: tap.ExactState,
+    bank_state: bank.BankManifest,
+    ctx: ChainContext,
+) -> codec.JsonValue fails { ChainRpcError } {
+    let empty_sums: Vec<Option<history.TxSummaryRow>> = []
+    finish_get_signature_statuses_with_summaries_ram(
+        sigs,
+        resolved,
+        empty_sums.view_of(),
+        include,
+        hist,
+        exact,
+        bank_state,
+        ctx,
+    )?
+}
+
 /// Finds the lowest-rank stored transaction in the earliest canonical non-empty block strictly
 /// above `after_slot` so `HistoryStore` skips all transactions above `after_slot` before applying
 /// its page limit (preventing hot-account truncation when `at.slot < tip_slot`).
+/// Skips vote-only/empty blocks purely in RAM and reads only `heads.bin` + 64B of `names.bin`
+/// (zero `bodies.bin` reads / Zstd decompression!).
 priv fn find_cap_before_above(
-    mut hist: history.HistoryStore,
+    hist: history.HistoryStore,
     after_slot: u64,
 ) -> Option<codec.Signature> needs { std.sys.Fs } {
     let tip = hist.tip_slot()
@@ -315,19 +408,8 @@ priv fn find_cap_before_above(
             break
         }
         checked_blocks += 1
-        let blk_res = try hist.get_block(next_slot)
-        if blk_res is .Ok(.Some(blk)) {
-            if !blk.txs.is_empty() {
-                let min_idx: u64 = 0
-                let min_rank = blk.txs[0].rank
-                for i in 1u64..blk.txs.len() {
-                    if blk.txs[i].rank < min_rank {
-                        min_rank = blk.txs[i].rank
-                        min_idx = i
-                    }
-                }
-                return .Some(blk.txs[min_idx].signature)
-            }
+        if (try hist.first_tx_signature_at(next_slot)) is .Ok(.Some(first_sig)) {
+            return .Some(first_sig)
         }
         probe = next_slot
     }
@@ -419,7 +501,7 @@ pub fn rpc_get_signatures_for_address(
             .Some(bslot) => bslot > at.slot,
         }
         if need_cap {
-            if find_cap_before_above(mut hist, at.slot) is .Some(cap_sig) {
+            if find_cap_before_above(hist, at.slot) is .Some(cap_sig) {
                 eff_before = .Some(cap_sig)
             }
         }
@@ -629,6 +711,9 @@ pub fn format_get_signatures_for_address_offlock(
                 prep.at_slot
             }
             open.add(page.unverified_signatures[u], real_slot)
+        }
+        if page.unverified_total_count > open.count {
+            open.count = page.unverified_total_count
         }
     }
     let list: Vec<codec.JsonValue> = Vec.with_capacity(std.num.min(prep.limit, fetched_len))

@@ -1,0 +1,283 @@
+/// TDD tests for `StreamingFullSnapshotPicker` (`pkg/snapshot/stream_pick.blood`):
+/// - Picks newest version of wanted accounts across multi-AppendVec files (arbitrary order)
+/// - Handles large multi-chunk accounts, 0-lamport tombstones, absent keys closed ONLY after full verify
+/// - Discards non-wanted accounts immediately while accumulating 128-bit lamports sum
+/// - Survives tiny fragmented pushes (7-byte / 131-byte chunks) across zstd, tar, and AppendVec boundaries
+/// - Dynamically shrinks wanted set mid-stream via `retain_wanted` / `remove_wanted_keys`
+/// - Fails closed on: truncated zstd, missing tar EOF (0 or 1 zero block), wrong manifest slot,
+///   missing manifest, capitalization mismatch, corrupt zstd bytes, truncated/corrupt AppendVec
+namespace snapshot
+
+priv fn sp_key(n: u8) -> codec.Key {
+    let b: [u8; 32] = [n; 32]
+    codec.Key { bytes: b }
+}
+
+priv fn sp_av_file(rows: [(u64, codec.Key, u64, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        out.push_bytes(encode_appendvec_record(
+            r.0,
+            r.1,
+            r.2,
+            0u64,
+            codec.SYSTEM_PROGRAM_ID,
+            false,
+            [0u8; 32],
+            r.3,
+        ).view_of())
+    }
+    out.into_vec()
+}
+
+priv fn sp_find_change(changes: [accounts.AccountChange], key: codec.Key) -> Option<Option<(u64, Vec<u8>)>> {
+    for i in 0u64..changes.len() {
+        if changes[i].key == key {
+            return match changes[i].account {
+                .Some(a) => .Some(.Some((a.lamports, a.data.view_of().to_vec()))),
+                .None => .Some(.None),
+            }
+        }
+    }
+    .None
+}
+
+test "StreamingFullSnapshotPicker: picks newest version, large accounts, tombstones, absent closed, fragmented chunks" {
+    let slot: u64 = 500u64
+    let large: Vec<u8> = Vec.filled<u8>(400_005u64, 0x2au8)
+    let small: Vec<u8> = Vec.filled<u8>(100u64, 0x11u8)
+
+    let av1 = sp_av_file([
+        (1u64, sp_key(1u8), 47u64, b"old"),
+        (2u64, sp_key(2u8), 200u64, large.view_of()),
+    ])
+    let av2 = sp_av_file([
+        (1u64, sp_key(1u8), 49u64, b"new"),
+        (2u64, sp_key(3u8), 0u64, []),
+    ])
+    let av3 = sp_av_file([
+        (1u64, sp_key(1u8), 48u64, b"between"),
+        (2u64, sp_key(9u8), 999u64, b"not wanted"),
+    ])
+    let many_buf = std.bytes.Bytes.with_capacity(32_768u64)
+    let many_cap: u64 = 0u64
+    for n in 100u64..200u64 {
+        many_cap += n
+        many_buf.push_bytes(encode_appendvec_record(
+            1u64,
+            sp_key(n.to_u8()),
+            n,
+            0u64,
+            codec.SYSTEM_PROGRAM_ID,
+            false,
+            [0u8; 32],
+            small.view_of(),
+        ).view_of())
+    }
+    let av4 = many_buf.into_vec()
+
+    let total_cap: u64 = 49u64 + 200u64 + 999u64 + many_cap
+    let man = make_manifest_bytes(slot, total_cap, .None, false)
+    let tar = build_snapshot_tar(slot, man.view_of(), .None, [
+        ("accounts/470.1", move av1),
+        ("accounts/490.2", move av2),
+        ("accounts/480.3", move av3),
+        ("accounts/480.4", move av4),
+    ])
+    let zst = pack.zstd_compress(tar.view_of(), 1)?
+
+    let wanted: Vec<codec.Key> = [
+        sp_key(1u8),
+        sp_key(2u8),
+        sp_key(3u8),
+        sp_key(4u8),
+        sp_key(150u8),
+        sp_key(199u8),
+    ]
+
+    // Feed through StreamingFullSnapshotPicker in tiny fragmented 131-byte chunks!
+    let picker = StreamingFullSnapshotPicker.new(slot, wanted.view_of())
+    let pos: u64 = 0u64
+    while pos < zst.len() {
+        let end = if zst.len() - pos > 131u64 { pos + 131u64 } else { zst.len() }
+        picker.push_compressed(zst.view_of()[pos..end])?
+        pos = end
+    }
+    let res = picker.finish()?
+    assert res.slot == slot
+    assert res.changes.len() == 6u64
+    assert res.compressed_bytes == zst.len()
+    assert res.uncompressed_bytes == tar.len()
+
+    let c1 = sp_find_change(res.changes.view_of(), sp_key(1u8))
+    assert c1 is .Some(.Some((49u64, d))) && std.bytes.eq(d.view_of(), b"new")
+    let c2 = sp_find_change(res.changes.view_of(), sp_key(2u8))
+    assert c2 is .Some(.Some((200u64, d))) && std.bytes.eq(d.view_of(), large.view_of())
+    // Closed explicitly by 0-lamport tombstone AND absent key both resolve to `.None`!
+    assert sp_find_change(res.changes.view_of(), sp_key(3u8)) is .Some(.None)
+    assert sp_find_change(res.changes.view_of(), sp_key(4u8)) is .Some(.None)
+    let c150 = sp_find_change(res.changes.view_of(), sp_key(150u8))
+    assert c150 is .Some(.Some((150u64, d))) && std.bytes.eq(d.view_of(), small.view_of())
+    let c199 = sp_find_change(res.changes.view_of(), sp_key(199u8))
+    assert c199 is .Some(.Some((199u64, d))) && std.bytes.eq(d.view_of(), small.view_of())
+    // Non-wanted key 9 MUST NOT appear in picked changes!
+    assert sp_find_change(res.changes.view_of(), sp_key(9u8)) is .None
+}
+
+test "StreamingFullSnapshotPicker: live retain_wanted shrinks wanted set mid-stream and purges picked entries" {
+    let slot: u64 = 600u64
+    let av = sp_av_file([
+        (1u64, sp_key(1u8), 100u64, b"one"),
+        (1u64, sp_key(2u8), 200u64, b"two"),
+        (1u64, sp_key(3u8), 300u64, b"three"),
+    ])
+    let man = make_manifest_bytes(slot, 600u64, .None, false)
+    let tar = build_snapshot_tar(slot, man.view_of(), .None, [("accounts/590.1", move av)])
+    let zst = pack.zstd_compress(tar.view_of(), 1)?
+
+    let picker = StreamingFullSnapshotPicker.new(slot, [sp_key(1u8), sp_key(2u8), sp_key(4u8)])
+    let mid = zst.len() / 2u64
+    picker.push_compressed(zst.view_of()[0u64..mid])?
+    // Simulate a concurrent live layer settling key(1) mid-stream!
+    let left = picker.remove_wanted_keys([sp_key(1u8)])
+    assert left == 2u64
+    picker.push_compressed(zst.view_of()[mid..zst.len()])?
+    let res = picker.finish()?
+    assert res.changes.len() == 2u64
+    assert sp_find_change(res.changes.view_of(), sp_key(1u8)) is .None
+    assert sp_find_change(res.changes.view_of(), sp_key(2u8)) is .Some(.Some((200u64, _)))
+    assert sp_find_change(res.changes.view_of(), sp_key(4u8)) is .Some(.None)
+}
+
+test "StreamingFullSnapshotPicker: fails closed on truncation, missing tar EOF, wrong slot, cap mismatch, corrupt zstd, bad appendvec" {
+    let slot: u64 = 700u64
+    let pad_data: Vec<u8> = Vec.filled<u8>(5_000u64, 7u8)
+    let av = sp_av_file([(1u64, sp_key(1u8), 40u64, pad_data.view_of()), (1u64, sp_key(2u8), 60u64, b"ok")])
+    let man = make_manifest_bytes(slot, 100u64, .None, false)
+    let tar = build_snapshot_tar(slot, man.view_of(), .None, [("accounts/690.1", av.view_of().to_vec())])
+    let zst = pack.zstd_compress(tar.view_of(), 1)?
+
+    // Baseline succeeds!
+    let ok = stream_pick_from_bytes(zst.view_of(), slot, [sp_key(1u8), sp_key(3u8)])?
+    assert ok.changes.len() == 2u64
+
+    // 1. Truncated zstd stream (missing last 9 bytes) -> fails closed!
+    assert (try stream_pick_from_bytes(zst.view_of()[0u64..(zst.len() - 9u64)], slot, [sp_key(1u8)])).is_err()
+
+    // 2. Missing tar EOF (0 zero blocks and 1 zero block instead of 2) -> fails closed!
+    let tar_no_eof = pack.zstd_compress(tar.view_of()[0u64..(tar.len() - 1024u64)], 1)?
+    assert (try stream_pick_from_bytes(tar_no_eof.view_of(), slot, [sp_key(1u8)])).is_err()
+    let tar_one_zero = pack.zstd_compress(tar.view_of()[0u64..(tar.len() - 512u64)], 1)?
+    assert (try stream_pick_from_bytes(tar_one_zero.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    // 3. Wrong manifest slot -> fails closed!
+    let wrong_slot_man = make_manifest_bytes(slot + 1u64, 100u64, .None, false)
+    let wrong_slot_zst = pack.zstd_compress(build_snapshot_tar(slot + 1u64, wrong_slot_man.view_of(), .None, [("accounts/690.1", av.view_of().to_vec())]).view_of(), 1)?
+    assert (try stream_pick_from_bytes(wrong_slot_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    // 4. Capitalization mismatch (bank counts 101, accounts sum to 100) -> fails closed!
+    let bad_cap_man = make_manifest_bytes(slot, 101u64, .None, false)
+    let bad_cap_zst = pack.zstd_compress(build_snapshot_tar(slot, bad_cap_man.view_of(), .None, [("accounts/690.1", av.view_of().to_vec())]).view_of(), 1)?
+    assert (try stream_pick_from_bytes(bad_cap_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    // 5. Corrupt zstd frame bytes -> fails closed!
+    let corrupt_zst = zst.view_of().to_vec()
+    let flip_at = corrupt_zst.len() / 2u64
+    corrupt_zst[flip_at] = corrupt_zst[flip_at] ^ 0xffu8
+    assert (try stream_pick_from_bytes(corrupt_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    // 6. Truncated AppendVec record & non-zero garbage behind AppendVec -> both fail closed!
+    let trunc_av = av.view_of()[0u64..4_000u64].to_vec()
+    let trunc_av_zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, [("accounts/690.1", move trunc_av)]).view_of(), 1)?
+    assert (try stream_pick_from_bytes(trunc_av_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    let bad_tail_av = av.view_of().to_vec()
+    for _ in 0u64..200u64 { bad_tail_av.push(0xffu8) }
+    let bad_tail_zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, [("accounts/690.1", move bad_tail_av)]).view_of(), 1)?
+    assert (try stream_pick_from_bytes(bad_tail_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+
+    // 7. Trailing zero-padded unused AppendVec capacity -> accepted cleanly!
+    let padded_av = av.view_of().to_vec()
+    for _ in 0u64..4_096u64 { padded_av.push(0u8) }
+    let padded_zst = pack.zstd_compress(build_snapshot_tar(slot, man.view_of(), .None, [("accounts/690.1", move padded_av)]).view_of(), 1)?
+    let ok_pad = stream_pick_from_bytes(padded_zst.view_of(), slot, [sp_key(1u8)])?
+    assert ok_pad.changes.len() == 1u64
+
+    // 8. Missing manifest -> fails closed!
+    let no_man_tar = std.bytes.Bytes.with_capacity(8_192u64)
+    pack.tar_write_entry(mut no_man_tar, "accounts/690.1", av.view_of())
+    pack.tar_finish(mut no_man_tar)
+    let no_man_zst = pack.zstd_compress(no_man_tar.view_of(), 1)?
+    assert (try stream_pick_from_bytes(no_man_zst.view_of(), slot, [sp_key(1u8)])).is_err()
+}
+
+test "StreamingFullSnapshotPicker: raw tar and multi-version write_version/file_seq/offset tie-breaks + 128-bit lamports sum" {
+    let slot: u64 = 800u64
+    // Same label 790 across two files & records:
+    // - k1: file 0 wv=5 (old), file 0 wv=5 later offset (wins over earlier offset), file 1 wv=5 (wins by file_seq), file 0 wv=9 (wins by wv!)
+    let av_a = sp_av_file([
+        (5u64, sp_key(1u8), 10u64, b"a-wv5-first"),
+        (5u64, sp_key(1u8), 20u64, b"a-wv5-second"),
+        (9u64, sp_key(1u8), 90u64, b"a-wv9-winner"),
+        // Huge lamports near u64::MAX / 2 to prove 128-bit sum does not overflow!
+        (1u64, sp_key(20u8), 10_000_000_000_000_000_000u64, b"big1"),
+    ])
+    let av_b = sp_av_file([
+        (5u64, sp_key(1u8), 30u64, b"b-wv5-seq1"),
+        (1u64, sp_key(21u8), 10_000_000_000_000_000_000u64, b"big2"),
+    ])
+    let man = make_manifest_bytes(slot, 18_000_000_000_000_000_000u64, .None, false)
+    let raw_tar = build_snapshot_tar(slot, man.view_of(), .None, [
+        ("accounts/790.1", move av_a),
+        ("accounts/790.2", move av_b),
+    ])
+
+    // Feed raw uncompressed tar in 513-byte chunks!
+    let picker = StreamingFullSnapshotPicker.new(slot, [sp_key(1u8), sp_key(2u8)])
+    let pos: u64 = 0u64
+    while pos < raw_tar.len() {
+        let end = if raw_tar.len() - pos > 513u64 { pos + 513u64 } else { raw_tar.len() }
+        picker.push_compressed(raw_tar.view_of()[pos..end])?
+        pos = end
+    }
+    let res = picker.finish()?
+    assert res.total_lamports_hi >= 1u64
+    let c1 = sp_find_change(res.changes.view_of(), sp_key(1u8))
+    assert c1 is .Some(.Some((90u64, d))) && std.bytes.eq(d.view_of(), b"a-wv9-winner")
+    assert sp_find_change(res.changes.view_of(), sp_key(2u8)) is .Some(.None)
+}
+
+test "StreamingFullSnapshotPicker: rejects RLE zip-bomb expansion ratio and honors mid-chunk cancellation" {
+    // 1. Zip bomb: 80 MiB of zeros compresses to ~4 KiB (> 10,000x ratio, exceeds 64 MiB + 128x wire cap).
+    let enc = pack.ZstdStreamEncoder.new(1)
+    let bomb: Vec<u8> = []
+    let zero_block: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+    for _ in 0u64..80u64 {
+        enc.push(zero_block.view_of(), mut bomb)
+    }
+    enc.finish(mut bomb)?
+    assert bomb.len() < 32_768u64
+
+    let p_bomb = StreamingFullSnapshotPicker.new(900u64, [sp_key(1u8)])
+    let r_bomb = try p_bomb.push_compressed(bomb.view_of())
+    assert r_bomb is .Err(SnapshotError.CorruptArchive { .. })
+    // Must abort near the 64 MiB baseline + 128x wire cap, well before expanding all 80 MiB!
+    assert p_bomb.uncompressed_bytes_decoded() < 75_000_000u64
+
+    // 2. Mid-chunk cancellation: flip cancelled flag immediately inside a single 4 MiB compressed chunk.
+    let enc2 = pack.ZstdStreamEncoder.new(1)
+    let mid_zst: Vec<u8> = []
+    for _ in 0u64..4u64 {
+        enc2.push(zero_block.view_of(), mut mid_zst)
+    }
+    enc2.finish(mut mid_zst)?
+    let p_cancel = StreamingFullSnapshotPicker.new(900u64, [sp_key(1u8)])
+    let checks: u64 = 0u64
+    let done = p_cancel.push_compressed_interruptible(mid_zst.view_of(), { =>
+        checks += 1u64
+        checks > 3u64
+    })?
+    assert !done
+    assert p_cancel.uncompressed_bytes_decoded() < 2_000_000u64
+}

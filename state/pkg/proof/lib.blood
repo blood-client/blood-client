@@ -76,16 +76,18 @@ pub enum ProofError {
     NotFound { msg: str }
     IncompleteShreds { slot: u64 }
     AccountUnknown { pubkey: codec.Key }
+    SignerUnavailable
     VerificationFailed { msg: str }
 }
 
 /// Maps a `ProofError` to its HTTP status code (`docs/rpc.md` Section 10: 404 for missing/incomplete
-/// block/tx proofs, 503 for unknown account state).
+/// block/tx proofs, 503 for unknown account state or unconfigured Tier-2 proof signer).
 pub fn proof_error_http_status(err: ProofError) -> u16 {
     match err {
         .NotFound { .. } => 404,
         .IncompleteShreds { .. } => 404,
         .AccountUnknown { .. } => 503,
+        .SignerUnavailable => 503,
         .VerificationFailed { .. } => 422,
         .NotYet { .. } => 501,
     }
@@ -98,6 +100,7 @@ pub fn proof_error_rpc_code(err: ProofError) -> i64 {
         .NotFound { .. } => -32004,
         .IncompleteShreds { .. } => -32004,
         .AccountUnknown { .. } => -32016,
+        .SignerUnavailable => -32004,
         .VerificationFailed { .. } => -32602,
         .NotYet { .. } => -32601,
     }
