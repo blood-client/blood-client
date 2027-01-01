@@ -1,4 +1,4 @@
-/// Tests: exhaustive validation of all 25 server startup environment variables,
+/// Tests: exhaustive validation of all 26 server startup environment variables,
 /// invalid startup refusal with clear single-line errors, RocksDB & shared-node notices, strict
 /// `SEND_KEY` redaction, `HISTORY_OLDER_URL` validation, `STATE_HOT_CACHE_MB` / `STATE_SHREDSTREAM_MAX_SUBS`
 /// wiring, 64 GiB memory ceiling enforcement, and non-root write-path isolation.
@@ -37,7 +37,7 @@ priv fn assert_startup_env_fails_with(expected_var: str) needs { std.sys.Env } {
     }
 }
 
-test "env: all 25 server env vars valid active, RocksDB notices, shared-node notices & hot cache wiring" {
+test "env: all 26 server env vars valid active, RocksDB notices, shared-node notices & hot cache wiring" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("STATE_HOST", "127.0.0.1")
         std.sys.Env.Test.set("STATE_PORT", "8090")
@@ -54,6 +54,7 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
         std.sys.Env.Test.set("STATE_SHREDSTREAM_MAX_SUBS", "128")
         std.sys.Env.Test.set("BTAP_SHM_PATH", "/dev/shm/bloodclient/btap-v3.shm")
         std.sys.Env.Test.set("NODE_URL", "http://127.0.0.1:8080/")
+        std.sys.Env.Test.set("REPLAY_URL", "http://127.0.0.1:18470")
         std.sys.Env.Test.set("SNAPSHOT_AUTO", "1")
         std.sys.Env.Test.set("SNAPSHOT_PEERS", "http://10.0.0.1:8899, 10.0.0.2:8899, [::1]:8899")
         std.sys.Env.Test.set("VERIFY_WORKERS", "6")
@@ -98,9 +99,9 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
             },
         }
 
-        // All 25 env vars explicitly tracked
-        assert rep.entries.len() == 25u64
-        let names: [str; 25] = [
+        // All 26 env vars explicitly tracked
+        assert rep.entries.len() == 26u64
+        let names: [str; 26] = [
             "STATE_HOST",
             "STATE_PORT",
             "STATE_DIR",
@@ -116,6 +117,7 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
             "STATE_SHREDSTREAM_MAX_SUBS",
             "BTAP_SHM_PATH",
             "NODE_URL",
+            "REPLAY_URL",
             "SNAPSHOT_AUTO",
             "SNAPSHOT_PEERS",
             "VERIFY_WORKERS",
@@ -127,7 +129,7 @@ test "env: all 25 server env vars valid active, RocksDB notices, shared-node not
             "SEND_KEY",
             "HISTORY_OLDER_URL",
         ]
-        for i in 0u64..25u64 {
+        for i in 0u64..26u64 {
             let entry_opt = rep.find_entry(names[i])
             assert entry_opt is .Some(_)
             if entry_opt is .Some(e) {
@@ -477,7 +479,7 @@ test "env: non-root write path checks reject /etc, /usr, /root, traversal, and d
                 return
             },
         }
-        assert rep.entries.len() == 25u64
+        assert rep.entries.len() == 26u64
     }
 }
 
@@ -492,7 +494,7 @@ test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 se
                 return
             },
         }
-        assert rep.entries.len() == 25u64
+        assert rep.entries.len() == 26u64
         assert rep.notices.len() == 0u64
         assert rep.hot_cache_bytes == DEFAULT_STATE_HOT_CACHE_MB * 1_048_576u64
         let sk = rep.find_entry("SEND_KEY")
@@ -521,7 +523,7 @@ test "env: clean empty defaults, float RPS, zero node ports, IPv6 host & IPv6 se
                 return
             },
         }
-        assert rep.entries.len() == 25u64
+        assert rep.entries.len() == 26u64
     }
 
     // 3. Infinite rate limit refused cleanly
@@ -592,7 +594,7 @@ test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate ali
                 return
             },
         }
-        assert rep.entries.len() == 25u64
+        assert rep.entries.len() == 26u64
         let te = rep.find_entry("STATE_TAP_EARLY")
         assert te is .Some(e) && e.effective == "true"
         let cm = rep.find_entry("STATE_CACHE_MB")
@@ -647,7 +649,7 @@ test "env: double-slash paths, bare peers, localhost, cache=0, on-bool, rate ali
                 return
             },
         }
-        assert rep.entries.len() == 25u64
+        assert rep.entries.len() == 26u64
         let de = rep.find_entry("STATE_DIR")
         assert de is .Some(e) && e.effective == "/tmp/blood-cli-override"
         let ue = rep.find_entry("STATE_UNIX_SOCKET")

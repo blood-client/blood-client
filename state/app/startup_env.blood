@@ -559,7 +559,7 @@ priv fn is_self_server_url(url: str, host: str, port: u16) -> bool {
     low == self_http || low == self_https
 }
 
-/// Strictly validates ALL 25 server startup environment variables and produces a structured
+/// Strictly validates ALL 26 server startup environment variables and produces a structured
 /// `StartupEnvReport` containing every variable's classification, effective setting, and clear
 /// one-line startup notices for RocksDB legacy flags, shared node variables, memory caps, and
 /// redacted `SEND_KEY` status.
@@ -846,6 +846,20 @@ pub fn validate_and_describe_startup_env(
         kind: .Active,
         is_set: raw_node_url is .Some(_),
         effective: move eff_node_url,
+        notice: "",
+    })
+
+    // 15b. REPLAY_URL (Active — strict HTTP/HTTPS URL validation)
+    let raw_replay_url = raw_env_opt("REPLAY_URL")
+    let eff_replay_url = match raw_replay_url {
+        .Some(rr) => validate_http_url("REPLAY_URL", rr)?,
+        .None => if cfg.replay_url.is_empty() { "(unset)" } else { validate_http_url("REPLAY_URL", cfg.replay_url)? },
+    }
+    entries.push(StartupEnvEntry {
+        name: "REPLAY_URL",
+        kind: .Active,
+        is_set: raw_replay_url is .Some(_),
+        effective: move eff_replay_url,
         notice: "",
     })
 

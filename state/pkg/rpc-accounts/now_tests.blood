@@ -1983,3 +1983,192 @@ test "the_now: dispatch_*_with_finalized honors votor cap across all 5 methods a
         assert at_clamped.finalized_cap == .Some(THE_X)
     }
 }
+
+// ============================================================================
+// The full replay is asked first
+// ============================================================================
+
+/// A second pretend engine that plays the full replay: the bank hash of its block is always the chain's.
+priv linear struct MockReplay {
+    url: str
+    port: u16
+    state: std.sync.Shared<std.sync.Mutex<MockEngineState>>
+    srv_thread: std.sys.Thread<u64>
+}
+
+priv fn MockReplay.start(h: NowTestHarness) -> MockReplay needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { http.HttpError } {
+    let server = http.HttpServer.bind_tcp("127.0.0.1", 0u16, http.DEFAULT_MAX_BODY_BYTES)?
+    let port = server.port
+    let state = std.sync.Shared.new_mutex(MockEngineState.new())
+    state.with_mutex { mut m => m.bank_hash_verified = true }
+    let srv_thread = match std.sys.Thread.spawn(
+        MockEngineServerArg { server: move server, state: state.share(), world: h.world.share() },
+        std.sys.Thread.Options { name: .Some("now-mock-replay"), stack_bytes: .None },
+        mock_engine_server_entry,
+    ) {
+        .Ok(t) => move t,
+        .Err(std.sys.Thread.SpawnError { arg: ret, .. }) => {
+            let MockEngineServerArg { server: s2, state: st2, world: w2 } = move ret
+            http.HttpServer.close(move s2)
+            std.sync.Shared.release_mutex(move st2)
+            std.sync.Shared.release_mutex(move w2)
+            std.sync.Shared.release_mutex(move state)
+            fail http.HttpError.Io { msg: "failed to spawn mock replay thread" }
+        },
+    }
+    MockReplay { url: "http://127.0.0.1:${port}", port, state: move state, srv_thread: move srv_thread }
+}
+
+priv fn MockReplay.close(move r: MockReplay) needs { std.sys.Net } {
+    let MockReplay { url: _, port, state, srv_thread } = move r
+    let _ = try http.http_client_post("127.0.0.1", port, "/__stop", b"", [])
+    let _ = std.sys.Thread.join(move srv_thread)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Slot, lamports and rent mark of each of `keys`, as `getMultipleAccounts` tells them. 0 and 0 for an account that is not there.
+priv fn told_by(
+    h: NowTestHarness,
+    now: EngineNowClient,
+    keys: [codec.Key],
+    commitment: str,
+) -> (u64, Vec<(u64, u64)>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let names: Vec<codec.JsonValue> = Vec.with_capacity(keys.len())
+    for k in keys { names.push(codec.JsonValue.Str(codec.key_to_base58(k))) }
+    let params = codec.JsonValue.Array([
+        codec.JsonValue.Array(move names),
+        codec.JsonValue.Object([("commitment", codec.JsonValue.Str(commitment.clone()))]),
+    ])
+    let .Ok(out) = (try dispatch_now_account_method_live("getMultipleAccounts", params, false, now, { => read_live_world(h.world) })) else {
+        assert false
+        return (0u64, [])
+    }
+    let .Some(slot) = result_slot(out.response.result) else { assert false; return (0u64, []) }
+    let .Some(.Array(rows)) = out.response.result.get_field_view("value") else { assert false; return (0u64, []) }
+    let said: Vec<(u64, u64)> = Vec.with_capacity(rows.len())
+    for row in rows { said.push((json_u64(row, "lamports") ?? 0u64, json_u64(row, "rentEpoch") ?? 0u64)) }
+    (slot, move said)
+}
+
+test "the_now: the full replay tells what the runtime writes, what no mark is known of, and what the engine is not asked for" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_replay-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "the key")?
+        defer h.close()
+        let r = MockReplay.start(h)?
+        defer r.close()
+        let wrong = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move wrong)
+        let now = EngineNowClient.start_with_flags(h.url, "the key", wrong.share(), std.sync.Shared.new_atomic(0u64), r.url)
+        defer now.close()
+
+        let never_marked = codec.StoredAccount { lamports: 9u64, owner: codec.SYSTEM_PROGRAM_ID, executable: false, rent_epoch: 361u64, data: [] }
+        let clock = codec.StoredAccount { lamports: 1u64, owner: codec.SYSVAR_OWNER_ID, executable: false, rent_epoch: 0u64, data: [1u8; 40].to_vec() }
+        let vote_acct = codec.Key { bytes: [0x71u8; 32] }
+        let node_id = codec.Key { bytes: [0x72u8; 32] }
+        let vote_data = std.bytes.Bytes.with_capacity(40)
+        vote_data.push_u32_le(2u32)
+        vote_data.push_bytes(node_id.bytes[0..32])
+        vote_data.push_u32_le(0u32)
+        let vote_bytes = vote_data.into_vec()
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [
+                (THE_ALICE, the_wallet(5u64)),
+                (THE_BOB, clone_stored_account(never_marked)),
+                (COIN, the_wallet(6u64)),
+                (codec.SYSVAR_CLOCK_ID, clone_stored_account(clock)),
+                (vote_acct, the_acct(codec.VOTE_PROGRAM_ID, 11u64, vote_bytes.view_of().to_vec())),
+                (node_id, the_wallet(12u64)),
+            ])?
+            w.exact.register_vote_account(vote_acct, vote_bytes.view_of())
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE, THE_BOB])
+        }
+        r.state.with_mutex { mut m =>
+            m.execute(THE_X + 1u64, [
+                (THE_ALICE, .Some(the_wallet(4u64))),
+                (THE_BOB, .Some(the_wallet(8u64))),
+                (codec.SYSVAR_CLOCK_ID, .Some(the_acct(codec.SYSVAR_OWNER_ID, 2u64, [2u8; 40].to_vec()))),
+                (vote_acct, .Some(the_acct(codec.VOTE_PROGRAM_ID, 21u64, vote_bytes.view_of().to_vec()))),
+                (node_id, .Some(the_wallet(22u64))),
+            ])
+        }
+
+        // All at once, as of one block: the clock keeps its mark, a transaction sets Bob's. Coin has not been touched, nobody is asked for it.
+        let all: [codec.Key] = [THE_ALICE, THE_BOB, COIN, codec.SYSVAR_CLOCK_ID, vote_acct, node_id]
+        let (slot, said) = told_by(h, now, all, "confirmed")
+        assert slot == THE_X + 1u64
+        assert said == [(4u64, std.u64.MAX), (8u64, std.u64.MAX), (6u64, std.u64.MAX), (2u64, 0u64), (21u64, std.u64.MAX), (22u64, std.u64.MAX)]
+        assert r.state.with_mutex { mut m => m.take_questions() } == [5u64]
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        // The key to the node is the node's alone.
+        assert r.state.with_mutex { mut m => m.take_send_keys() } == [.None]
+
+        // What it has said of its newest block is not asked again. Finalized stays at what the snapshot proves.
+        assert told_by(h, now, [vote_acct], "confirmed").0 == THE_X + 1u64
+        assert r.state.with_mutex { mut m => m.take_questions() }.is_empty()
+        let (slot_fin, said_fin) = told_by(h, now, [vote_acct], "finalized")
+        assert slot_fin == THE_X && said_fin[0].0 == 11u64
+
+        // A transaction may have written Bob without a change, then nobody knows his mark.
+        r.state.with_mutex { mut m => m.execute(THE_X + 2u64, [(THE_BOB, .Some(the_wallet(9u64))), (vote_acct, .Some(the_acct(codec.VOTE_PROGRAM_ID, 31u64, vote_bytes.view_of().to_vec())))]) }
+        h.world.with_mutex { mut w => w.block(THE_X + 2u64, THE_X + 1u64, [THE_BOB]) }
+        assert told_by(h, now, [THE_BOB], "confirmed") == (THE_X, [(9u64, 361u64)])
+        assert told_by(h, now, [vote_acct], "confirmed") == (THE_X + 2u64, [(31u64, std.u64.MAX)])
+
+        // An engine that was found wrong does not keep the replay from answering.
+        let _ = wrong.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        h.world.with_mutex { mut w => w.block(THE_X + 3u64, THE_X + 2u64, [THE_ALICE]) }
+        r.state.with_mutex { mut m => m.execute(THE_X + 3u64, [(THE_ALICE, .Some(the_wallet(3u64)))]) }
+        assert told_by(h, now, [THE_ALICE], "confirmed") == (THE_X + 3u64, [(3u64, std.u64.MAX)])
+        assert h.state.with_mutex { mut m => m.take_questions() }.is_empty()
+    }
+}
+
+test "the_now: what the full replay does not have the engine tells, and both may be silent" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("now_replay_out-")?
+        defer tmp.close_quiet()
+        let h = NowTestHarness.start(tmp.path(), "")?
+        defer h.close()
+        let r = MockReplay.start(h)?
+        defer r.close()
+        let now = EngineNowClient.start_with_flags(h.url, "", std.sync.Shared.new_atomic(0u64), std.sync.Shared.new_atomic(0u64), r.url)
+        defer now.close()
+
+        h.world.with_mutex { mut w =>
+            w.snapshot(THE_X, [(THE_ALICE, the_wallet(5u64)), (THE_BOB, the_wallet(7u64)), (codec.SYSVAR_CLOCK_ID, the_acct(codec.SYSVAR_OWNER_ID, 1u64, [1u8; 40].to_vec()))])?
+            w.block(THE_X + 1u64, THE_X, [THE_ALICE, THE_BOB])
+        }
+        h.state.with_mutex { mut m => m.execute(THE_X + 1u64, [(THE_ALICE, .Some(the_wallet(4u64))), (THE_BOB, .Some(the_wallet(8u64))), (codec.SYSVAR_CLOCK_ID, .Some(the_wallet(2u64)))]) }
+        r.state.with_mutex { mut m => m.execute(THE_X + 1u64, [(THE_BOB, .Some(the_wallet(9u64)))]) }
+
+        // Bob from the replay, Alice from the engine.
+        assert told_by(h, now, [THE_ALICE, THE_BOB], "confirmed") == (THE_X + 1u64, [(4u64, std.u64.MAX), (9u64, std.u64.MAX)])
+        assert r.state.with_mutex { mut m => m.take_questions() } == [2u64]
+        assert h.state.with_mutex { mut m => m.take_questions() } == [1u64]
+        // For the clock the engine's word does not count.
+        assert told_by(h, now, [codec.SYSVAR_CLOCK_ID], "confirmed").0 == THE_X
+
+        // A replay that does not hold its bank hash against the chain's is none, and it is left alone for a second. The engine goes on.
+        r.state.with_mutex { mut m => m.bank_hash_verified = false; let _ = m.take_questions() }
+        h.world.with_mutex { mut w => w.block(THE_X + 2u64, THE_X + 1u64, [THE_ALICE]) }
+        h.state.with_mutex { mut m => m.execute(THE_X + 2u64, [(THE_ALICE, .Some(the_wallet(3u64)))]) }
+        r.state.with_mutex { mut m => m.execute(THE_X + 2u64, [(THE_ALICE, .Some(the_wallet(77u64)))]) }
+        assert told_by(h, now, [THE_ALICE], "confirmed") == (THE_X + 2u64, [(3u64, std.u64.MAX)])
+        h.world.with_mutex { mut w => w.block(THE_X + 3u64, THE_X + 2u64, [THE_ALICE]) }
+        h.state.with_mutex { mut m => m.execute(THE_X + 3u64, [(THE_ALICE, .Some(the_wallet(2u64)))]) }
+        assert told_by(h, now, [THE_ALICE], "confirmed") == (THE_X + 3u64, [(2u64, std.u64.MAX)])
+        assert r.state.with_mutex { mut m => m.take_questions() }.len() == 1u64
+
+        // Nobody answers: the database's own word, as of the block that it has proven.
+        h.state.with_mutex { mut m => m.fail_http_500 = true }
+        h.world.with_mutex { mut w => w.block(THE_X + 4u64, THE_X + 3u64, [THE_ALICE]) }
+        assert told_by(h, now, [THE_ALICE], "confirmed") == (THE_X, [(5u64, std.u64.MAX)])
+
+        // The replay alone: it is back after a second, and what it has is told.
+        r.state.with_mutex { mut m => m.bank_hash_verified = true; m.execute(THE_X + 4u64, [(THE_ALICE, .Some(the_wallet(1u64)))]) }
+        std.sys.Clock.sleep(std.time.millis((NOW_AGAIN_MS + 50u64).to_i64()))
+        assert told_by(h, now, [THE_ALICE], "confirmed") == (THE_X + 4u64, [(1u64, std.u64.MAX)])
+    }
+}

@@ -32,7 +32,9 @@ pub const LRES_RPC_BATCH_RESPONSE_MAX: u64 = 12_000_000
 /// Sentinel used by `svm live` (`svm/results.blood`) for an unknown account balance.
 pub const LRES_NO_SUM: u64 = 0xffff_ffff_ffff_ffff
 
-priv const LRES_MARK: [u8; 5] = [0x42, 0x52, 0x45, 0x53, 1]
+/// Version 2 is laid out as version 1 of `svm/results.blood`, but the accounts of a transaction stand in Solana's order: its own, then all writable ones out of
+/// its tables, then all others out of them. Version 1 has them table after table.
+priv const LRES_MARK: [u8; 5] = [0x42, 0x52, 0x45, 0x53, 2]
 priv const LRES_HEADER_LEN: u64 = 65
 priv const LRES_PREFIX_LEN: u64 = 16
 priv const LRES_MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024
@@ -852,7 +854,7 @@ pub fn lres_decode_bres_page(page: [u8]) -> Result<LresDecodedBlock, str> {
     let .Some(checked_slot) = r.u64_le() else { return .Err("truncated checked_slot") }
     let .Some(wrong_from) = r.u64_le() else { return .Err("truncated wrong_from") }
     let .Some(mark) = r.take(5) else { return .Err("truncated BRES header mark") }
-    if !std.bytes.eq(mark, LRES_MARK) {
+    if !std.bytes.eq(mark[0..4], LRES_MARK[0..4]) || (mark[4] != 1 && mark[4] != 2) {
         return .Err("bad BRES magic or version")
     }
     let .Some(slot) = r.u64_le() else { return .Err("truncated slot") }

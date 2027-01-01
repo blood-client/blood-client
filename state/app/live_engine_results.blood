@@ -154,6 +154,24 @@ pub struct EngineEndpoint {
     pub base_path: str
 }
 
+/// So long the full replay tells the results after the engine did not answer. An engine that has just been started does not know every balance yet.
+pub const STAND_IN_AFTER_ERROR_MS: u64 = 180_000u64
+/// So long if the engine is only behind.
+pub const STAND_IN_AFTER_LAG_MS: u64 = 30_000u64
+/// The engine is behind if it has been asked so often for the next block, and that many slots are here already.
+pub const STAND_IN_LAG_ASKED: u64 = 3u64
+pub const STAND_IN_LAG_SLOTS: u64 = 5u64
+/// The replay keeps its results only while somebody asks for them: it is asked this often when nobody needs it.
+pub const STAND_IN_WARM_MS: u64 = 60_000u64
+/// A replay that does not answer either is left alone for so long.
+pub const STAND_IN_AGAIN_MS: u64 = 10_000u64
+
+/// The version byte of an answer with results. The replay's has to be 2, for its accounts stand in Solana's order.
+priv fn eng_bres_version(raw: [u8]) -> u8 {
+    if raw.len() < ENG_BRES_MIN_FRAME_BYTES { return 0u8 }
+    raw[ENG_BRES_AHEAD_LEN + 4u64]
+}
+
 /// Returns the exact request target `<base_path>/market/results/<slot>`.
 pub fn EngineEndpoint.results_path(ep: EngineEndpoint, slot: u64) -> str {
     if ep.base_path.is_empty() {
@@ -4522,6 +4540,7 @@ priv fn release_engine_judge_arg(move arg: EngineJudgeArg) {
 
 priv linear struct EngineListenerArg {
     ep: EngineEndpoint
+    replay_ep: Option<EngineEndpoint>
     send_key: str
     timing: EngineListenerTiming
     eng_slot_rx: Option<std.sync.Receiver<u64>>
@@ -4542,6 +4561,7 @@ priv linear struct EngineListenerArg {
 priv fn release_engine_listener_arg(move arg: EngineListenerArg) {
     let EngineListenerArg {
         ep: _,
+        replay_ep: _,
         send_key: _,
         timing: _,
         eng_slot_rx,
@@ -5133,6 +5153,7 @@ priv fn engine_listener_entry(
 ) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     let EngineListenerArg {
         ep,
+        replay_ep,
         send_key,
         timing,
         eng_slot_rx,
@@ -5226,6 +5247,11 @@ priv fn engine_listener_entry(
     let pending_trig_slot: Option<u64> = .None
     let pending_unrecorded: Map<u64, (codec.Key, Vec<u8>)> = Map.new()
     let payee_cache = EngCachedPayeeState.new()
+    // Until when the full replay is asked in place of the engine, and from when on it may be.
+    let stand_in_until_ns: u64 = 0u64
+    let stand_in_from_ns: u64 = 0u64
+    let warmed_ns: u64 = 0u64
+    let was_stand_in = false
 
     while !stop_flag.is_stopped() {
         // 1. Drain any newly recorded block triggers from `tap-writer` (merged with any woke slot).
@@ -5340,10 +5366,25 @@ priv fn engine_listener_entry(
         }
         let _ = stats.max_batch_width.update_max(width)
 
+        let asked_ns = std.sys.Clock.now()
+        let has_replay = replay_ep is .Some(_) && asked_ns >= stand_in_from_ns
+        let is_stand_in = has_replay && asked_ns < stand_in_until_ns
+        if is_stand_in != was_stand_in {
+            let who = if is_stand_in { "the full replay" } else { "our engine" }
+            std.sys.Stdio.eprintln("engine-listener: ${who} tells the results after slot ${newest}")
+            was_stand_in = is_stand_in
+        }
+        if has_replay && !is_stand_in && asked_ns.saturating_sub(warmed_ns) >= STAND_IN_WARM_MS * 1_000_000u64 {
+            warmed_ns = asked_ns
+            if replay_ep is .Some(rep) {
+                let _ = fetch_engine_results_one_nonblocking(rep, newest.saturating_add(1_000_000u64), "", timing, stop_flag)
+            }
+        }
+        let asked_ep = if is_stand_in { replay_ep ?? ep } else { ep }
         let answers = fetch_engine_results_batch_parallel(
-            ep,
+            asked_ep,
             ask_slots.view_of(),
-            send_key,
+            if is_stand_in { "" } else { send_key },
             timing,
             stop_flag,
         )
@@ -5357,6 +5398,10 @@ priv fn engine_listener_entry(
             if stop_flag.is_stopped() { break }
             match move ans {
                 .Found { block } => {
+                    if is_stand_in && eng_bres_version(block.raw.view_of()) != 2u8 {
+                        stand_in_from_ns = std.sys.Clock.now().saturating_add(STAND_IN_AFTER_ERROR_MS * 1_000_000u64)
+                        break
+                    }
                     total_fetched += 1u64
                     let _ = stats.blocks_fetched.inc()
                     consec_404_count = 0u64
@@ -5456,6 +5501,20 @@ priv fn engine_listener_entry(
                         consec_404_count = 1u64
                     }
                     consec_404_tip = tip_slot
+                    if consec_404_count >= STAND_IN_LAG_ASKED && tip_slot >= newest.saturating_add(STAND_IN_LAG_SLOTS) {
+                        // Whoever is asked is behind: the other one is next.
+                        let now_ns = std.sys.Clock.now()
+                        if is_stand_in {
+                            stand_in_from_ns = now_ns.saturating_add(STAND_IN_AGAIN_MS * 1_000_000u64)
+                            consec_404_count = 0u64
+                            break
+                        }
+                        if has_replay {
+                            stand_in_until_ns = now_ns.saturating_add(STAND_IN_AFTER_LAG_MS * 1_000_000u64)
+                            consec_404_count = 0u64
+                            break
+                        }
+                    }
                     pause_ms = if consec_404_count >= max_404 {
                         .Some(no_answer_ms)
                     } else {
@@ -5465,6 +5524,13 @@ priv fn engine_listener_entry(
                 },
                 .Error { .. } => {
                     let _ = stats.http_errors.inc()
+                    let now_ns = std.sys.Clock.now()
+                    if is_stand_in {
+                        stand_in_from_ns = now_ns.saturating_add(STAND_IN_AGAIN_MS * 1_000_000u64)
+                    } else if has_replay {
+                        stand_in_until_ns = now_ns.saturating_add(STAND_IN_AFTER_ERROR_MS * 1_000_000u64)
+                        break
+                    }
                     pause_ms = .Some(no_answer_ms)
                     break
                 },
@@ -5542,8 +5608,13 @@ pub fn start_live_engine_results_listener_with_votor(
             return .None
         },
     }
+    let replay_ep: Option<EngineEndpoint> = match parse_engine_node_url(cfg.replay_url) {
+        .Ok(e) => .Some(move e),
+        .Err(_) => .None,
+    }
     let arg = EngineListenerArg {
         ep: move ep,
+        replay_ep: move replay_ep,
         send_key: cfg.send_key.clone(),
         timing,
         eng_slot_rx: move eng_slot_rx,

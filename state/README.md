@@ -8,7 +8,7 @@ It answers our RPC, https://node.bloodclient.app/state/rpc, and the site, the sc
 
 1. **Everything, once.** `blood-state fastload` reads a full snapshot, the archive with all accounts that validators hand out to each other, and writes 1.25 billion accounts into 1,024 files, sorted by address.
 2. **What has changed, about once a minute.** The newest incremental snapshot of a validator goes on top. Solana keeps one sum over all of its accounts, and every snapshot names it. The database keeps the same sum by itself and compares the two. If they are equal, every single account is right, not just those that came with the update. If they are not, the update is refused.
-3. **Which accounts are still the same.** A block brings transactions and not what they did. So the database notes which accounts each block could have written. All others still have the value of the last update. For the noted ones it asks the [engine](../svm), which runs the block, and tells its word only if the engine is sure.
+3. **Which accounts are still the same.** A block brings transactions and not what they did. So the database notes which accounts each block could have written. All others still have the value of the last update. For the noted ones it asks the [full replay](../svm), which has run every transaction of the block and come to the chain's own bank hash, and the engine for what the replay does not have. It tells their word only if they are sure.
 4. **How a transaction ended.** The engine says it a fraction of a second after the block: that is `processed`. It is `confirmed` as soon as a validator has told the same, or two validators where the engine has no word.
 
 An account that is not known for sure is refused with the error `-32016`. It is never told as a guess, and never as `null`: that would say that it does not exist.
@@ -67,6 +67,7 @@ Three tests ask the system how much an ordinary user may still write, and fail w
 | `STATE_HOST`, `STATE_PORT`, `STATE_UNIX_SOCKET` | Where RPC and WebSocket answer. `127.0.0.1:8090` unless set |
 | `STATE_GRPC_ADDR`, `STATE_GRPC_UNIX_SOCKET`, `SHREDSTREAM_BIND` | The same for gRPC and ShredStream |
 | `NODE_URL`, `BTAP_SHM_PATH` | The node, and the memory that it shares its blocks through |
+| `REPLAY_URL` | The door of the full replay beside it (`svm full-replay-live`), if one runs. Accounts that the last blocks have written come from there, proven by the bank hash of the block, and the results of transactions while the engine is away |
 | `SNAPSHOT_AUTO`, `SNAPSHOT_PEERS`, `SNAPSHOT_LAYER_DIR` | Whether it fetches updates by itself, from which validators, and into which folder |
 | `HISTORY_FREE_GB` | So much of the disk stays free. When there is less, the oldest volume goes. 200 unless set |
 | `HISTORY_OLDER_URL` | A second server of this kind, which is asked for blocks from before this one began |

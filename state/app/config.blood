@@ -50,6 +50,8 @@ pub struct ServerConfig {
     pub grpc_x_token: str
     pub send_key: str
     pub node_url: str
+    /// The door of the full replay (`svm full-replay-live`): accounts as the chain's own bank hash proves them, block by block. Blank: none.
+    pub replay_url: str = ""
     pub history_older_url: str
     pub history_free_gb: u64
     pub worker_threads: u64
@@ -338,6 +340,7 @@ pub fn ServerConfig.default_with_dir(state_dir: str) -> ServerConfig {
         grpc_x_token: "",
         send_key: "",
         node_url: "",
+        replay_url: "",
         history_older_url: "",
         history_free_gb: DEFAULT_HISTORY_FREE_GB,
         worker_threads: 0u64,
@@ -407,6 +410,7 @@ pub fn ServerConfig.duplicate(c: ServerConfig) -> ServerConfig {
         grpc_x_token: c.grpc_x_token.clone(),
         send_key: c.send_key.clone(),
         node_url: c.node_url.clone(),
+        replay_url: c.replay_url.clone(),
         history_older_url: c.history_older_url.clone(),
         history_free_gb: c.history_free_gb,
         worker_threads: c.worker_threads,
@@ -510,6 +514,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
     let grpc_x_token = env_str_or("GRPC_X_TOKEN", "")
     let send_key = env_str_or("SEND_KEY", "")
     let node_url = env_str_or("NODE_URL", DEFAULT_NODE_URL)
+    let replay_url = env_str_or("REPLAY_URL", "")
     let history_older_url = match env_trimmed("HISTORY_OLDER_URL") {
         .Some(u) => trim_trailing_slash_str(u),
         .None => "",
@@ -620,6 +625,7 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
         grpc_x_token: move grpc_x_token,
         send_key: move send_key,
         node_url: move node_url,
+        replay_url: move replay_url,
         history_older_url: move history_older_url,
         history_free_gb,
         worker_threads,

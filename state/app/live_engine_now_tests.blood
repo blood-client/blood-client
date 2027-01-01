@@ -2305,3 +2305,74 @@ test "live_engine_now: stop_flag cancels queued EngineNowClient drainer batches 
         assert standin.state.with_mutex { m => m.req_count() } <= 2u64
     }
 }
+
+test "live_engine_now: the full replay tells those who watch what the chain writes by itself, and what the engine does not know" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("f8_ws_replay-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let engine = F8MockStandIn.start()?
+        defer engine.close()
+        let replay = F8MockStandIn.start()?
+        defer replay.close()
+
+        let clock = codec.StoredAccount { lamports: 1u64, owner: codec.SYSVAR_OWNER_ID, executable: false, rent_epoch: 0u64, data: [0u8; 40].to_vec() }
+        let (store, idx, exact) = f8_seed_world(tmp.path(), F8_X, [
+            (F8_ALICE, f8_wallet(500u64)),
+            (F8_BOB, f8_wallet(700u64)),
+            (codec.SYSVAR_CLOCK_ID, move clock),
+        ])?
+        exact.record_block(F8_X + 1u64, F8_X, f8_key_n(0x51u8, 1u64), [F8_ALICE, F8_BOB], true)
+        engine.state.with_mutex { mut m =>
+            m.bank_hash_verified = false
+            m.execute(F8_X + 1u64, [(F8_ALICE, .Some(f8_wallet(400u64)))])
+        }
+        replay.state.with_mutex { mut m =>
+            m.bank_hash_verified = true
+            m.execute(F8_X + 1u64, [
+                (F8_ALICE, .Some(f8_wallet(400u64))),
+                (F8_BOB, .Some(f8_wallet(600u64))),
+                (codec.SYSVAR_CLOCK_ID, .Some(f8_acct(codec.SYSVAR_OWNER_ID, 2u64, [1u8; 40].to_vec()))),
+            ])
+        }
+
+        let stop_flag = evloop.StopFlag.new()
+        defer stop_flag.release()
+        let wrong_flag = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move wrong_flag)
+        let stores_cell = evloop.PublishedCell.new(StoreViews { acct_view: store.view(), idx_view: idx.snapshot_view(), lthash_hex: "" })
+        defer stores_cell.release()
+        let meta_cell = evloop.PublishedCell.new(f8_make_meta_view(exact))
+        defer meta_cell.release()
+        let watched = streams.Watched.new()
+        for k in [F8_ALICE, F8_BOB, codec.SYSVAR_CLOCK_ID] { watched.accounts.insert(k, true) }
+
+        // Alice as soon as the engine has run the block. The two others when the replay has.
+        let (pushes, _) = fetch_watched_changes_from_engine_view(
+            engine.url, "a key", wrong_flag, stores_cell, meta_cell, watched, F8_X + 1u64, [F8_ALICE, F8_BOB], [0u64], 400_000_000u64, stop_flag, replay.url,
+        )
+        assert pushes.len() == 2u64
+        assert !pushes[0].is_checked && pushes[0].changes.len() == 1u64
+        assert pushes[0].changes[0].pubkey == F8_ALICE && pushes[0].changes[0].lamports == 400u64
+        assert pushes[1].is_checked && pushes[1].changes.len() == 2u64
+        for ch in pushes[1].changes {
+            assert ch.slot == F8_X + 1u64
+            if ch.pubkey == codec.SYSVAR_CLOCK_ID {
+                // The runtime leaves the mark as it is.
+                assert ch.lamports == 2u64 && ch.rent_epoch == 0u64
+            } else {
+                assert ch.pubkey == F8_BOB && ch.lamports == 600u64 && ch.rent_epoch == std.u64.MAX
+            }
+        }
+        // The key to the node is not for the replay.
+        assert replay.state.with_mutex { m => m.req_send_keys[0].is_none() }
+
+        // An engine that was found wrong is not asked, and everything comes from the replay.
+        let _ = wrong_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
+        engine.state.with_mutex { mut m => m.clear_reqs() }
+        let (from_replay, _) = fetch_watched_changes_from_engine_view(
+            engine.url, "a key", wrong_flag, stores_cell, meta_cell, watched, F8_X + 1u64, [F8_ALICE, F8_BOB], [0u64], 400_000_000u64, stop_flag, replay.url,
+        )
+        assert from_replay.len() == 1u64 && from_replay[0].is_checked && from_replay[0].changes.len() == 3u64
+        assert engine.state.with_mutex { m => m.req_count() } == 0u64
+    }
+}

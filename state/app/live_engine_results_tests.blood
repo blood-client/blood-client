@@ -3896,3 +3896,104 @@ test "live_engine_results_partial_multi_volume_effects_and_meta_sync" {
         assert got_after_reopen is .Some(e) && e.verified && e.post_balances == [985_000u64, 10_000u64, 1u64]
     }
 }
+
+// ============================================================================
+// The full replay tells the results when the engine does not
+// ============================================================================
+
+priv struct StandInCase {
+    /// How many of the blocks the engine has. None: nobody listens where it should be.
+    of_engine: Option<u64>
+    version_of_replay: u8
+}
+
+/// How many of the 12 blocks the database has heard, and how often the engine and the replay were asked.
+priv fn er_heard_with_stand_in(
+    name: str,
+    c: StandInCase,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
+    let dir = er_test_temp_dir(name)
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let (exact_slot, count) = (700u64, 12u64)
+    let (payer, recip) = (er_test_key(5u8, 1u64), er_test_key(6u8, 2u64))
+    let (_store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+        er_build_test_env(dir, exact_slot, [(payer, 5_000_000u64), (recip, 0u64)])?
+    defer stores_cell.release()
+    defer meta_cell.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move chain_lock)
+
+    let of_engine = MockEngineRule.new()
+    let of_replay = MockEngineRule.new()
+    hist_lock.with_mutex { mut hist =>
+        er_record_block(mut hist, exact_slot, exact_slot - 1u64, er_test_key(0x20u8, exact_slot), [])
+        let (cur_payer, cur_recip) = (5_000_000u64, 0u64)
+        for k in 1u64..(count + 1u64) {
+            let sl = exact_slot + k
+            let bh = er_test_key(0x20u8, sl)
+            let sig = er_test_sig(sl, 0u32)
+            let raw = er_make_transfer_tx(sig, payer, recip, er_test_key(0x20u8, sl - 1u64), 1_000u64)
+            er_record_block(mut hist, sl, sl - 1u64, bh, [(0u32, sig, raw)])
+            let (next_payer, next_recip) = (cur_payer - 6_000u64, cur_recip + 1_000u64)
+            let eff = er_make_bres_effect(0u32, cur_payer, cur_recip, next_payer, next_recip, 5_000u64, .None, .Some([b"Program log: ok".to_vec()]))
+            of_replay.add_frame(sl, tap.encode_bres_frame(c.version_of_replay, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, tap.clone_bres_effect(eff))]))
+            if c.of_engine is .Some(n) && k <= n {
+                of_engine.add_frame(sl, tap.encode_bres_frame(1u8, exact_slot, 0u64, sl, sl - 1u64, bh, [(sig, eff)]))
+            }
+            cur_payer = next_payer
+            cur_recip = next_recip
+        }
+    }
+    let engine_lock = std.sync.Shared.new_mutex(move of_engine)
+    defer std.sync.Shared.release_mutex(move engine_lock)
+    let replay_lock = std.sync.Shared.new_mutex(move of_replay)
+    defer std.sync.Shared.release_mutex(move replay_lock)
+    let mock_stop = evloop.StopFlag.new()
+    defer mock_stop.release()
+    let (engine_port, engine_th) = er_start_mock_engine(engine_lock, mock_stop)
+    let (replay_port, replay_th) = er_start_mock_engine(replay_lock, mock_stop)
+
+    let cfg = ServerConfig.default_with_dir(dir)
+    // Nobody listens at port 1.
+    cfg.node_url = if c.of_engine is .Some(_) { "http://127.0.0.1:${engine_port}" } else { "http://127.0.0.1:1" }
+    cfg.replay_url = "http://127.0.0.1:${replay_port}"
+    cfg.state_effects = true
+
+    let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+    defer std.sync.Shared.release_mutex(move first_words_lock)
+    let engine_wrong = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move engine_wrong)
+    let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+    defer std.sync.Shared.release_mutex(move waiting_lock)
+    let stats = EngineListenerStats.new()
+    defer stats.release()
+    let eng_stop = evloop.StopFlag.new()
+    defer eng_stop.release()
+    let timing = EngineListenerTiming.production()
+    timing.next_block_ms = 20u64
+    timing.no_answer_ms = 60u64
+    let th_opt = start_live_engine_results_listener_with_timing(
+        cfg, timing, .None, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock,
+        first_words_lock, engine_wrong, waiting_lock, .None, stats, eng_stop,
+    )
+    let deadline = std.sys.Clock.now().saturating_add(if c.version_of_replay == 2u8 { 4_000_000_000u64 } else { 700_000_000u64 })
+    while std.sys.Clock.now() < deadline && stats.snapshot().blocks_heard < count {
+        er_sleep_ms(20u64)
+    }
+    let heard = stats.snapshot().blocks_heard
+    eng_stop.trigger()
+    mock_stop.trigger()
+    er_join_opt_thread(move th_opt)
+    er_join_opt_thread(move engine_th)
+    er_join_opt_thread(move replay_th)
+    heard
+}
+
+test "live_engine_results: the full replay tells the results when the engine is gone or behind, and only in Solana's order" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        assert er_heard_with_stand_in("stand_in_gone", StandInCase { of_engine: .None, version_of_replay: 2u8 })? == 12u64
+        assert er_heard_with_stand_in("stand_in_behind", StandInCase { of_engine: .Some(3u64), version_of_replay: 2u8 })? == 12u64
+        assert er_heard_with_stand_in("stand_in_order", StandInCase { of_engine: .Some(3u64), version_of_replay: 1u8 })? == 3u64
+    }
+}

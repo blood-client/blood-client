@@ -5263,6 +5263,7 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
     let applied: u64 = 0u64
     let failed_paths: Map<str, u64> = Map.new()
     let engine = rpc_chain.HistoryOlderClient.with_timeout_ms(now.node_url, BESIDE_TIMEOUT_MS)
+    let replay = rpc_chain.HistoryOlderClient.with_timeout_ms(now.replay_url, BESIDE_TIMEOUT_MS)
     let words = EngineWords {}
     let asked_ahead: u64 = 0u64
 
@@ -5277,8 +5278,10 @@ priv fn layer_worker_entry(move arg: LayerWorkerArg) -> u64 needs { std.sys.Fs, 
             let exact = take_exact(chain_lock)
             let written = exact.written_between(exact_now, full)
             give_exact_back(chain_lock, move exact)
+            let _ = words.learn(replay, written.view_of(), full)
+            let of_replay = words.rows.len()
             let _ = words.learn(engine, written.view_of(), full)
-            std.sys.Stdio.eprintln("the validators may make a full snapshot at slot ${full}. Our engine knows ${words.rows.len()} of the ${written.len()} accounts that may have been written since ${exact_now}")
+            std.sys.Stdio.eprintln("the validators may make a full snapshot at slot ${full}. The full replay (${of_replay}) and our engine know ${words.rows.len()} of the ${written.len()} accounts that may have been written since ${exact_now}")
         }
         match rx.recv_timeout(MT_LAYER_WATCH_NS) {
             .Ok(trig) => {

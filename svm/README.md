@@ -47,7 +47,7 @@ svm full-replay-live DIR RING DOOR PORT
 | `DOOR` | The address of the state server ([`state/`](../state)). It has to run on the same computer |
 | `PORT` | Where the replay answers, on 127.0.0.1 only |
 
-It begins with the newest snapshot from which on it has every block, catches up with the chain and goes on with every block that the node has checked. If a hash is another one than the chain's, it prints both and waits for the next snapshot. The accounts that are not the same there go to `DIR/differs-<slot>.txt`, and it begins again from a new snapshot. It also begins again if a block is missing, or if the state server cannot say for sure what an account holds.
+It begins with the newest snapshot from which on it has every block, catches up with the chain and goes on with every block that the node has checked. If a hash is another one than the chain's, it prints both and waits for the next snapshot. The accounts that are not the same there go to `DIR/differs-<slot>.txt`, and it begins again from a new snapshot. What the block itself had changed, before and after, is in `DIR/dirty-<slot>.txt`. It also begins again if a block is missing, or if the state server cannot say for sure what an account holds.
 
 | Question | Answer |
 | --- | --- |
@@ -55,7 +55,7 @@ It begins with the newest snapshot from which on it has every block, catches up 
 | `GET /replay/blocks/<slot>` | The accounts that a block has changed, and its rewards |
 | `POST /replay/accounts` | Accounts as they are after the newest block that it has run |
 | `POST /replay/rewards/<epoch>` | What an epoch has paid |
-| `GET /market/results/<slot>`, `POST /market/rpc/accounts` | Results and accounts in the form that the engine behind the prices has for them, so that one can be held against the other |
+| `GET /market/results/<slot>`, `POST /market/rpc/accounts` | Results and accounts in the form that the engine behind the prices has for them, so that one can stand in for the other. The results are version 2: the accounts of a transaction stand in Solana's order |
 
 | Setting | Default | |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ It begins with the newest snapshot from which on it has every block, catches up 
 - It does not vote.
 - It does not check the signatures of transactions. The node has done that before it hands a block on.
 - It does not hold every account. One that it has not met yet it reads from the state server, and that has it from the validators' snapshots.
-- Prices and RPC answers do not come from it yet.
+- Prices do not come from it yet. The state server asks it for accounts that the last blocks have written, and for the results of transactions while the engine is away (`REPLAY_URL`).
 
 ### Where to begin reading
 

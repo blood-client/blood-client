@@ -50,6 +50,9 @@ pub const ENGINE_NOW_STOP_SLICE_NS: u64 = 50_000_000
 /// guaranteeing worst-case mid-request shutdown strictly under `<= 1 s`.
 pub const ENGINE_NOW_WS_HTTP_TIMEOUT_NS: u64 = 400_000_000
 
+/// So long it waits before each look whether the full replay has come to a block.
+pub const REPLAY_WATCH_WAITS_MS: [u64; 7] = [0u64, 20u64, 20u64, 40u64, 40u64, 80u64, 100u64]
+
 /// How long to wait before each question for a block, in milliseconds. The engine has a block 100 to 200 ms after it is recorded, and
 /// it answers as of its newest block: who asks late gets the value of a later one.
 pub const ENGINE_NOW_WS_WAIT_SCHEDULE_MS: [u64; 9] = [0u64, 90u64, 40u64, 40u64, 40u64, 90u64, 200u64, 300u64, 600u64]
@@ -183,6 +186,7 @@ pub fn start_live_engine_now_with_wrong_flag(
         cfg.send_key.clone(),
         engine_wrong.share(),
         std.sync.Shared.new_atomic(0u64),
+        normalize_engine_now_url(cfg.replay_url) ?? "",
     )
     let .Some(drainer_state) = move drainer_state_opt else {
         rpc_accounts.EngineNowClient.close(move client0)
@@ -1885,6 +1889,7 @@ pub fn engine_change_from_view(
     pubkey: codec.Key,
     slot: u64,
     row: Option<codec.StoredAccount>,
+    is_of_runtime: bool = false,
 ) -> Option<streams.LiveAccountChange> needs { std.sys.Fs } {
     let change = streams.LiveAccountChange.at(pubkey, slot, row)
     if change.lamports == 0u64 {
@@ -1899,6 +1904,13 @@ pub fn engine_change_from_view(
         _ => return .None,
     }
     let prev_live = engine_now_filter_live_account(prev)
+    if is_of_runtime {
+        // The runtime leaves the mark as it is.
+        if prev_live is .Some(acc) {
+            change.rent_epoch = acc.rent_epoch
+            return .Some(move change)
+        }
+    }
     let is_exempt = match prev_live {
         .Some(acc) => acc.rent_epoch == std.u64.MAX,
         .None => !exact.is_in_doubt(pubkey),
@@ -1908,6 +1920,47 @@ pub fn engine_change_from_view(
     }
     change.rent_epoch = std.u64.MAX
     .Some(move change)
+}
+
+/// What the full replay says of `keys` once it has run `block_slot`, each proven by that block's bank hash. `.None` if it does not get there.
+priv fn query_replay_watched_batch(
+    replay_url: str,
+    block_slot: u64,
+    keys: [codec.Key],
+    stop_flag: evloop.StopFlag,
+) -> Option<Vec<streams.WatchedEngineValue>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if replay_url.is_empty() || keys.is_empty() {
+        return .None
+    }
+    for wait_ms in REPLAY_WATCH_WAITS_MS {
+        if wait_ms > 0u64 {
+            engine_now_sleep_ms_interruptible(wait_ms, stop_flag)
+        }
+        if stop_flag.is_stopped() {
+            return .None
+        }
+        let .Some(answer) = rpc_accounts.post_engine_accounts_within_ns(replay_url, "", keys, rpc_accounts.NOW_REPLAY_WAIT_NS) else {
+            return .None
+        }
+        let .Some((known, is_checked)) = rpc_accounts.sure_accounts_of_engine(answer, keys.len()) else { return .None }
+        if !is_checked {
+            return .None
+        }
+        let out: Vec<streams.WatchedEngineValue> = Vec.with_capacity(keys.len())
+        let is_behind = false
+        for i in 0u64..keys.len() {
+            let .Some(ea) = known[i] else { continue }
+            if ea.slot < block_slot {
+                is_behind = true
+                break
+            }
+            out.push(streams.WatchedEngineValue { key: keys[i], slot: ea.slot, account: engine_now_clone_opt_stored_account(ea.account) })
+        }
+        if !is_behind {
+            return .Some(move out)
+        }
+    }
+    .None
 }
 
 priv fn query_engine_watched_batch_interruptible(
@@ -2006,6 +2059,7 @@ priv fn build_engine_changes_from_cells(
                     item.key,
                     item.slot,
                     engine_now_clone_opt_stored_account(item.account),
+                    is_checked && mv.exact.is_of_runtime(item.key, .None),
                 ) is .Some(ch) {
                     out.push(move ch)
                 }
@@ -2135,6 +2189,43 @@ priv fn resolve_engine_push_units_from_cells(
     (move units, move mint_overlay)
 }
 
+/// The watched accounts that the runtime writes by itself: the sysvars of every block, the vote accounts, and who leads.
+priv fn watched_of_runtime(meta_cell: evloop.PublishedCell<LiveMetaView>, watched: streams.Watched) -> Vec<codec.Key> {
+    let mv_ref = meta_cell.load()
+    let out: Vec<codec.Key> = mv_ref.with { mv =>
+        let own: Vec<codec.Key> = []
+        for k in watched.accounts.keys_view() {
+            if own.len() < streams.WATCHED_MAX && mv.exact.is_of_runtime(k, .None) { own.push(k) }
+        }
+        move own
+    }
+    std.sync.Shared.release(move mv_ref)
+    out
+}
+
+priv fn push_known_changes(
+    mut pushes: Vec<EngineAccountPush>,
+    node_url: str,
+    send_key: str,
+    engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    known: [streams.WatchedEngineValue],
+    is_checked: bool,
+    block_slot: u64,
+    http_timeout_ns: u64,
+    stop_flag: evloop.StopFlag,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let changes = build_engine_changes_from_cells(stores_cell, meta_cell, known, is_checked)
+    if changes.is_empty() {
+        return
+    }
+    let (units, mint_overlay) = resolve_engine_push_units_from_cells(
+        node_url, send_key, engine_wrong, stores_cell, known, changes.view_of(), http_timeout_ns, stop_flag,
+    )
+    pushes.push(EngineAccountPush { block_slot, is_checked, changes: move changes, units: move units, mint_overlay: move mint_overlay })
+}
+
 /// Fetches live engine updates for watched keys written in `block_slot` strictly off the main loop.
 /// Returns `[]` with zero HTTP requests when `node_url` is blank, `is_engine_wrong == true`,
 /// `stop_flag` is set, or no written key is watched.
@@ -2150,6 +2241,7 @@ pub fn fetch_watched_changes_from_engine_view(
     wait_schedule_ms: [u64],
     http_timeout_ns: u64,
     stop_flag: evloop.StopFlag,
+    replay_url: str = "",
 ) -> (Vec<EngineAccountPush>, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let .Some(norm_url) = normalize_engine_now_url(node_url) else {
         return ([], 0u64)
@@ -2157,7 +2249,7 @@ pub fn fetch_watched_changes_from_engine_view(
     if stop_flag.is_stopped() || written.is_empty() {
         return ([], 0u64)
     }
-    if is_engine_wrong_flag(engine_wrong) {
+    if is_engine_wrong_flag(engine_wrong) && replay_url.is_empty() {
         return ([], 0u64)
     }
     if watched.accounts.is_empty() && watched.programs.is_empty() {
@@ -2167,57 +2259,60 @@ pub fn fetch_watched_changes_from_engine_view(
     let sv_ref = stores_cell.load()
     let watched_keys = sv_ref.with { sv => watched_among_view(sv.acct_view, watched, written) }
     std.sync.Shared.release(move sv_ref)
-    if watched_keys.is_empty() {
+    // What only the replay can tell: what the runtime writes stands in no transaction, and then what the engine is not sure of.
+    let for_replay: Vec<codec.Key> = if replay_url.is_empty() { [] } else { watched_of_runtime(meta_cell, watched) }
+    if watched_keys.is_empty() && for_replay.is_empty() {
         return ([], 0u64)
     }
 
     let pushes: Vec<EngineAccountPush> = []
     let batches: u64 = 0u64
     let pos: u64 = 0u64
-    while pos < watched_keys.len() {
-        if stop_flag.is_stopped() {
-            break
-        }
-        if is_engine_wrong_flag(engine_wrong) {
-            break
-        }
+    while pos < watched_keys.len() && !stop_flag.is_stopped() {
         let end = std.num.min(pos + streams.SVM_ACCOUNTS_BATCH_MAX, watched_keys.len())
         let part: Vec<codec.Key> = Vec.with_capacity(end - pos)
         for i in pos..end {
             part.push(watched_keys[i])
         }
-        let (known, is_checked) = query_engine_watched_batch_interruptible(
-            norm_url,
-            send_key,
-            engine_wrong,
-            block_slot,
-            part.view_of(),
-            wait_schedule_ms,
-            http_timeout_ns,
-            stop_flag,
-        )
-        batches += 1u64
-        let changes = build_engine_changes_from_cells(stores_cell, meta_cell, known.view_of(), is_checked)
-        if !changes.is_empty() {
-            let (units, mint_overlay) = resolve_engine_push_units_from_cells(
+        let sure: Set<codec.Key> = Set.new()
+        if !is_engine_wrong_flag(engine_wrong) {
+            let (known, is_checked) = query_engine_watched_batch_interruptible(
                 norm_url,
                 send_key,
                 engine_wrong,
-                stores_cell,
-                known.view_of(),
-                changes.view_of(),
+                block_slot,
+                part.view_of(),
+                wait_schedule_ms,
                 http_timeout_ns,
                 stop_flag,
             )
-            pushes.push(EngineAccountPush {
-                block_slot,
-                is_checked,
-                changes: move changes,
-                units: move units,
-                mint_overlay: move mint_overlay,
-            })
+            batches += 1u64
+            for item in known { let _ = sure.insert(item.key) }
+            push_known_changes(
+                mut pushes, norm_url, send_key, engine_wrong, stores_cell, meta_cell, known.view_of(), is_checked, block_slot, http_timeout_ns, stop_flag,
+            )
+        } else if replay_url.is_empty() {
+            break
+        }
+        if !replay_url.is_empty() {
+            for k in part { if !sure.contains(k) { for_replay.push(k) } }
         }
         pos = end
+    }
+
+    let rpos: u64 = 0u64
+    while rpos < for_replay.len() && !stop_flag.is_stopped() {
+        let end = std.num.min(rpos + streams.SVM_ACCOUNTS_BATCH_MAX, for_replay.len())
+        let part: Vec<codec.Key> = Vec.with_capacity(end - rpos)
+        for i in rpos..end {
+            part.push(for_replay[i])
+        }
+        let .Some(known) = query_replay_watched_batch(replay_url, block_slot, part.view_of(), stop_flag) else { break }
+        batches += 1u64
+        push_known_changes(
+            mut pushes, norm_url, send_key, engine_wrong, stores_cell, meta_cell, known.view_of(), true, block_slot, http_timeout_ns, stop_flag,
+        )
+        rpos = end
     }
     (move pushes, batches)
 }
@@ -2249,6 +2344,7 @@ pub fn poll_and_push_watched_from_engine(
 
 priv linear struct EngineWsPusherArg {
     node_url: str
+    replay_url: str
     send_key: str
     engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
     stores_cell: evloop.PublishedCell<StoreViews>
@@ -2265,6 +2361,7 @@ priv linear struct EngineWsPusherArg {
 priv fn release_engine_ws_pusher_arg(move arg: EngineWsPusherArg) {
     let EngineWsPusherArg {
         node_url: _,
+        replay_url: _,
         send_key: _,
         engine_wrong,
         stores_cell,
@@ -2292,6 +2389,7 @@ priv fn engine_ws_pusher_entry(
 ) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let EngineWsPusherArg {
         node_url,
+        replay_url,
         send_key,
         engine_wrong,
         stores_cell,
@@ -2324,7 +2422,7 @@ priv fn engine_ws_pusher_entry(
                 if stop_flag.is_stopped() {
                     break
                 }
-                if is_engine_wrong_flag(engine_wrong) {
+                if is_engine_wrong_flag(engine_wrong) && replay_url.is_empty() {
                     let _ = stats.jobs_skipped_wrong.inc()
                     continue
                 }
@@ -2348,6 +2446,7 @@ priv fn engine_ws_pusher_entry(
                         wait_schedule_ms.view_of(),
                         http_timeout_ns,
                         stop_flag,
+                        replay_url,
                     )
                 }
                 std.sync.Shared.release(move w_ref)
@@ -2424,6 +2523,7 @@ pub fn start_live_engine_ws_pusher_with_opts(
     let eff_timeout = if http_timeout_ns == 0u64 { ENGINE_NOW_WS_HTTP_TIMEOUT_NS } else { http_timeout_ns }
     let arg = EngineWsPusherArg {
         node_url: move norm_url,
+        replay_url: normalize_engine_now_url(cfg.replay_url) ?? "",
         send_key: cfg.send_key.clone(),
         engine_wrong: engine_wrong.share(),
         stores_cell: stores_cell.share(),

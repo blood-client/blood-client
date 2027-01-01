@@ -121,9 +121,9 @@ priv fn lrp_extract_bres_page_slot(page: [u8]) -> Result<u64, str> {
         || page[17] != 0x52u8
         || page[18] != 0x45u8
         || page[19] != 0x53u8
-        || page[20] != 1u8
+        || (page[20] != 1u8 && page[20] != 2u8)
     {
-        return .Err("invalid BRES v1 header magic in results.bin record")
+        return .Err("invalid BRES header magic in results.bin record")
     }
     .Ok(std.bytes.load_u64_le(page, 21))
 }

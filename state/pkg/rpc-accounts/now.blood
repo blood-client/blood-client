@@ -5,6 +5,10 @@
 /// - Only asks the engine (`POST <NODE_URL>/market/rpc/accounts`) for accounts written by a
 ///   transaction strictly after `X`, never runtime-written accounts (5 every-slot sysvars,
 ///   vote/identity/collector, epoch-start owners across epoch start, or `INCINERATOR_ID`).
+/// - With `REPLAY_URL` the full replay is asked first. It has run every transaction of the block it
+///   stands at, and its bank hash for that block is the chain's. So its word holds for every account,
+///   also for those the runtime writes and for those in doubt here. The engine is asked for what it
+///   does not have, or when it does not answer.
 /// - Never trusts accounts the engine is not sure of (`known && sure && !stale && !truncated`).
 /// - Never asks or trusts the engine while `is_engine_wrong == true`, even for
 ///   previously cached answers.
@@ -28,6 +32,8 @@ pub const NOW_REST_MS: u64 = 4
 /// So long nobody asks again for an unsure account or after the engine fails to answer.
 pub const NOW_AGAIN_MS: u64 = 1_000
 pub const NOW_AGAIN_NS: u64 = 1_000_000_000
+/// So long the replay may take (it needs about a millisecond). After that the engine is asked.
+pub const NOW_REPLAY_WAIT_NS: u64 = 120_000_000
 /// Cache caps: if more than either limit is kept, the cache resets cleanly.
 pub const NOW_MOST_ACCOUNTS: u64 = 50_000
 pub const NOW_MOST_BYTES: u64 = 134_217_728 // 128 MiB
@@ -592,6 +598,8 @@ priv struct Said {
     /// `.Some(.Some(acct))`: engine is sure of the live account.
     row: Option<Option<codec.StoredAccount>>
     at_ns: u64
+    /// The full replay has said it: the bank hash of `slot` proves it.
+    proven: bool
 }
 
 priv fn said_data_bytes(s: Said) -> u64 {
@@ -607,7 +615,7 @@ priv fn clone_said(s: Said) -> Said {
         .Some(.None) => .Some(.None),
         .Some(.Some(a)) => .Some(.Some(clone_stored_account(a))),
     }
-    Said { slot: s.slot, row: move row_copy, at_ns: s.at_ns }
+    Said { slot: s.slot, row: move row_copy, at_ns: s.at_ns, proven: s.proven }
 }
 
 priv struct Kept {
@@ -668,11 +676,16 @@ priv linear struct QueuedQuestion {
 /// (such as `evloop.StopFlag`) can drive the drainer loop directly on one `"rpc-now-drainer"` thread.
 pub linear struct NowDrainerState {
     priv node_url: str
+    priv replay_url: str
     priv send_key: str
     priv rx: std.sync.Receiver<QueuedQuestion>
     priv kept: std.sync.Shared<std.sync.Mutex<Kept>>
     priv not_before_ns: std.sync.Shared<std.sync.Atomic<u64>>
+    priv engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
     priv stop_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Neither is asked again before its time if it has not answered.
+    priv replay_not_before_ns: u64
+    priv engine_not_before_ns: u64
     priv overflow: Vec<QueuedQuestion>
     priv questions_sent: u64
 }
@@ -692,11 +705,15 @@ pub fn NowDrainerState.cancel_all(mut arg: NowDrainerState) {
 pub fn NowDrainerState.release(move arg: NowDrainerState) {
     let NowDrainerState {
         node_url: _,
+        replay_url: _,
         send_key: _,
         rx,
         kept,
         not_before_ns,
+        engine_wrong,
         stop_flag,
+        replay_not_before_ns: _,
+        engine_not_before_ns: _,
         overflow,
         questions_sent: _,
     } = move arg
@@ -718,6 +735,7 @@ pub fn NowDrainerState.release(move arg: NowDrainerState) {
     rx.release()
     std.sync.Shared.release_mutex(move kept)
     std.sync.Shared.release_atomic(move not_before_ns)
+    std.sync.Shared.release_atomic(move engine_wrong)
     std.sync.Shared.release_atomic(move stop_flag)
 }
 
@@ -743,42 +761,15 @@ priv fn cancel_pending_questions(
     }
 }
 
-priv fn execute_engine_question(
-    node_url: str,
-    send_key: str,
-    keys: [codec.Key],
-    kept: std.sync.Shared<std.sync.Mutex<Kept>>,
-    timeout_ns: u64,
-    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let .Some(answer) = post_engine_accounts_inner(
-        node_url,
-        send_key,
-        keys,
-        timeout_ns,
-        http.DEFAULT_MAX_BODY_BYTES,
-        stop_flag,
-    ) else {
-        return false
-    }
-    let .Some(items_val) = answer.get_field_view("accounts") else {
-        return false
-    }
-    let .Array(items) = items_val else {
-        return false
-    }
-    if items.len() != keys.len() {
-        return false
-    }
-    let .Some(slot) = now_json_u64_any(answer, ["slot"]) else {
-        return false
-    }
-    let at_ns = std.sys.Clock.now()
-
-    let entries: Vec<(codec.Key, Said)> = Vec.with_capacity(keys.len())
+/// What an answer says of each of `keys`. Only what it is sure of, as of the block that it stands at.
+priv fn said_of_answer(answer: codec.JsonValue, keys: [codec.Key], proven: bool, at_ns: u64) -> Option<Vec<(codec.Key, Said)>> {
+    let .Some(items_val) = answer.get_field_view("accounts") else { return .None }
+    let .Array(items) = items_val else { return .None }
+    if items.len() != keys.len() { return .None }
+    let .Some(slot) = now_json_u64_any(answer, ["slot"]) else { return .None }
+    let out: Vec<(codec.Key, Said)> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() {
-        let sure_opt = sure_account_of_engine(items[i], slot)
-        let row: Option<Option<codec.StoredAccount>> = match sure_opt {
+        let row: Option<Option<codec.StoredAccount>> = match sure_account_of_engine(items[i], slot) {
             .Some(ea) => {
                 if ea.slot != slot {
                     .None
@@ -803,15 +794,72 @@ priv fn execute_engine_question(
             },
             .None => .None,
         }
-        entries.push((keys[i], Said { slot, row: move row, at_ns }))
+        out.push((keys[i], Said { slot, row: move row, at_ns, proven }))
+    }
+    .Some(move out)
+}
+
+/// Asks the full replay for `keys`, then the engine for those that it does not have, and keeps what they say. `false` if neither has answered.
+priv fn execute_question(mut arg: NowDrainerState, keys: [codec.Key]) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let began_ns = std.sys.Clock.now()
+    let left: Vec<codec.Key> = []
+    let is_answered = false
+    if !arg.replay_url.is_empty() && began_ns >= arg.replay_not_before_ns {
+        let said: Option<Vec<(codec.Key, Said)>> = match post_engine_accounts_inner(
+            arg.replay_url, "", keys, NOW_REPLAY_WAIT_NS, http.DEFAULT_MAX_BODY_BYTES, arg.stop_flag,
+        ) {
+            .Some(answer) => if svm_bank_hash_verified(answer) { said_of_answer(answer, keys, true, std.sys.Clock.now()) } else { .None },
+            .None => .None,
+        }
+        if said is .Some(all) {
+            is_answered = true
+            arg.kept.with_mutex { mut k =>
+                for pair in all {
+                    if pair.1.row is .Some(_) { k.keep(pair.0, clone_said(pair.1)) }
+                }
+            }
+            for pair in all {
+                if pair.1.row is .None { left.push(pair.0) }
+            }
+        } else {
+            arg.replay_not_before_ns = std.sys.Clock.now().saturating_add(NOW_AGAIN_NS)
+            for k in keys { left.push(k) }
+        }
+    } else {
+        for k in keys { left.push(k) }
+    }
+    if left.is_empty() {
+        return true
     }
 
-    kept.with_mutex { mut k =>
-        for pair in entries {
-            k.keep(pair.0, clone_said(pair.1))
+    let now_ns = std.sys.Clock.now()
+    let is_wrong = atomic_flag_is_set(arg.engine_wrong)
+    let said: Option<Vec<(codec.Key, Said)>> = if is_wrong || now_ns < arg.engine_not_before_ns {
+        .None
+    } else {
+        let wait_ns = NOW_WAIT_NS.saturating_sub(now_ns.saturating_sub(began_ns))
+        match post_engine_accounts_inner(arg.node_url, arg.send_key, left.view_of(), wait_ns, http.DEFAULT_MAX_BODY_BYTES, arg.stop_flag) {
+            .Some(answer) => said_of_answer(answer, left.view_of(), false, std.sys.Clock.now()),
+            .None => .None,
         }
     }
-    true
+    if said is .Some(all) {
+        arg.kept.with_mutex { mut k =>
+            for pair in all { k.keep(pair.0, clone_said(pair.1)) }
+        }
+        return true
+    }
+    if !is_wrong && now_ns >= arg.engine_not_before_ns {
+        arg.engine_not_before_ns = std.sys.Clock.now().saturating_add(NOW_AGAIN_NS)
+    }
+    if is_answered {
+        // Nobody is sure of these for now.
+        let at_ns = std.sys.Clock.now()
+        arg.kept.with_mutex { mut k =>
+            for key in left { k.keep(key, Said { slot: 0u64, row: .None, at_ns, proven: false }) }
+        }
+    }
+    is_answered
 }
 
 /// Runs ONE iteration of the coalescing drainer loop, returning `false` when the channel has
@@ -899,14 +947,7 @@ pub fn NowDrainerState.step_once(
         return false
     }
 
-    let ok = execute_engine_question(
-        arg.node_url,
-        arg.send_key,
-        batch_keys.view_of(),
-        arg.kept,
-        NOW_WAIT_NS,
-        arg.stop_flag,
-    )
+    let ok = execute_question(mut arg, batch_keys.view_of())
     arg.questions_sent += 1u64
 
     if atomic_flag_is_set(arg.stop_flag) {
@@ -964,6 +1005,8 @@ priv enum NowNext {
 /// after `exact_slot`. Share across worker threads via `share()` and clean up via `close()`.
 pub linear struct EngineNowClient {
     pub node_url: str
+    /// The door of the full replay. Blank: there is none, and the engine is the only one to ask.
+    pub replay_url: str
     priv send_key: str
     priv kept: std.sync.Shared<std.sync.Mutex<Kept>>
     priv engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>
@@ -978,6 +1021,7 @@ pub linear struct EngineNowClient {
 pub fn EngineNowClient.disabled() -> EngineNowClient {
     EngineNowClient {
         node_url: "",
+        replay_url: "",
         send_key: "",
         kept: std.sync.Shared.new_mutex(Kept.new()),
         engine_wrong: std.sync.Shared.new_atomic(0u64),
@@ -996,8 +1040,10 @@ pub fn EngineNowClient.prepare_with_flags(
     send_key: str,
     move engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
     move stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    replay_url: str = "",
 ) -> (EngineNowClient, Option<NowDrainerState>) {
     let norm_url = trim_trailing_slashes(node_url.trim())
+    let norm_replay = trim_trailing_slashes(replay_url.trim())
     let kept = std.sync.Shared.new_mutex(Kept.new())
     let not_before_ns = std.sync.Shared.new_atomic(0u64)
 
@@ -1005,6 +1051,7 @@ pub fn EngineNowClient.prepare_with_flags(
         return (
             EngineNowClient {
                 node_url: "",
+                replay_url: "",
                 send_key: "",
                 kept: move kept,
                 engine_wrong: move engine_wrong,
@@ -1024,11 +1071,15 @@ pub fn EngineNowClient.prepare_with_flags(
 
     let arg = NowDrainerState {
         node_url: norm_url.clone(),
+        replay_url: norm_replay.clone(),
         send_key: send_key.clone(),
         rx: move rx,
         kept: kept.share(),
         not_before_ns: not_before_ns.share(),
+        engine_wrong: engine_wrong.share(),
         stop_flag: stop_flag.share(),
+        replay_not_before_ns: 0u64,
+        engine_not_before_ns: 0u64,
         overflow: Vec.new_linear(),
         questions_sent: 0u64,
     }
@@ -1036,6 +1087,7 @@ pub fn EngineNowClient.prepare_with_flags(
     (
         EngineNowClient {
             node_url: move norm_url,
+            replay_url: move norm_replay,
             send_key: send_key.clone(),
             kept: move kept,
             engine_wrong: move engine_wrong,
@@ -1056,6 +1108,7 @@ pub fn EngineNowClient.attach_drainer(
 ) -> EngineNowClient {
     let EngineNowClient {
         node_url,
+        replay_url,
         send_key,
         kept,
         engine_wrong,
@@ -1070,6 +1123,7 @@ pub fn EngineNowClient.attach_drainer(
     }
     EngineNowClient {
         node_url: move node_url,
+        replay_url: move replay_url,
         send_key: move send_key,
         kept: move kept,
         engine_wrong: move engine_wrong,
@@ -1112,12 +1166,14 @@ pub fn EngineNowClient.start_with_flags(
     send_key: str,
     move engine_wrong: std.sync.Shared<std.sync.Atomic<u64>>,
     move stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    replay_url: str = "",
 ) -> EngineNowClient needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Threads } {
     let (client, state_opt) = EngineNowClient.prepare_with_flags(
         node_url,
         send_key,
         move engine_wrong,
         move stop_flag,
+        replay_url,
     )
     let .Some(arg) = move state_opt else {
         return client
@@ -1143,6 +1199,7 @@ pub fn EngineNowClient.share(c: EngineNowClient) -> EngineNowClient {
     }
     EngineNowClient {
         node_url: c.node_url.clone(),
+        replay_url: c.replay_url.clone(),
         send_key: c.send_key.clone(),
         kept: c.kept.share(),
         engine_wrong: c.engine_wrong.share(),
@@ -1166,7 +1223,7 @@ pub fn EngineNowClient.is_stopped(c: EngineNowClient) -> bool {
 
 /// Cleanly stops the drainer (if owner) and releases all shared resources.
 pub fn EngineNowClient.close(move c: EngineNowClient) {
-    let EngineNowClient { node_url: _, send_key: _, kept, engine_wrong, not_before_ns, stop_flag, ask_sink, ask_ch, drainer } = move c
+    let EngineNowClient { node_url: _, replay_url: _, send_key: _, kept, engine_wrong, not_before_ns, stop_flag, ask_sink, ask_ch, drainer } = move c
     match move drainer {
         .Some(t) => {
             stop_flag.with { a => a.store(1u64, std.sync.Ordering.Release) }
@@ -1203,6 +1260,11 @@ pub fn EngineNowClient.is_engine_wrong(c: EngineNowClient) -> bool {
     c.engine_wrong.with { a => a.load(std.sync.Ordering.Acquire) } != 0u64
 }
 
+/// Whether there is anybody left whose word counts.
+priv fn EngineNowClient.can_ask(c: EngineNowClient) -> bool {
+    !c.node_url.is_empty() && !c.is_stopped() && (!c.is_engine_wrong() || !c.replay_url.is_empty())
+}
+
 pub fn EngineNowClient.set_engine_wrong(c: EngineNowClient, wrong: bool) {
     let v = if wrong { 1u64 } else { 0u64 }
     c.engine_wrong.with { a => a.store(v, std.sync.Ordering.Release) }
@@ -1220,6 +1282,32 @@ pub fn EngineNowClient.cache_bytes(c: EngineNowClient) -> u64 {
     c.kept.with_mutex { k => k.bytes }
 }
 
+/// The replay's account with its rent mark, which is in no hash and which the replay does not tell. The runtime leaves the mark as it is, and a
+/// transaction sets it for good. `.None` if a transaction may have written the account without changing anything else.
+priv fn with_rent_mark(said: Option<codec.StoredAccount>, here: NowReadAccount) -> Option<Option<codec.StoredAccount>> {
+    let .Some(now) = said else { return .Some(.None) }
+    let mark = match here.row {
+        .Some(row) => {
+            if row.rent_epoch == std.u64.MAX || here.written.is_none() {
+                row.rent_epoch
+            } else {
+                let is_same = row.lamports == now.lamports && row.owner == now.owner && row.executable == now.executable
+                    && std.bytes.eq(row.data.view_of(), now.data.view_of())
+                if is_same { return .None }
+                std.u64.MAX
+            }
+        },
+        .None => std.u64.MAX,
+    }
+    .Some(.Some(codec.StoredAccount {
+        lamports: now.lamports,
+        owner: now.owner,
+        executable: now.executable,
+        rent_epoch: mark,
+        data: now.data.view_of().to_vec(),
+    }))
+}
+
 priv fn EngineNowClient.next_step(
     c: EngineNowClient,
     keys: [codec.Key],
@@ -1228,6 +1316,8 @@ priv fn EngineNowClient.next_step(
     began_ns: u64,
     now_ns: u64,
 ) -> NowNext {
+    let has_replay = !c.replay_url.is_empty()
+    let is_wrong = c.is_engine_wrong()
     c.kept.with_mutex { mut k =>
         k.forget(read.exact_slot)
         let finalized: u64 = match at.finalized_cap {
@@ -1245,10 +1335,7 @@ priv fn EngineNowClient.next_step(
         for i in 0u64..keys.len() {
             let key = keys[i]
             let account = read.accounts[i]
-            if !account.touched {
-                if !account.exact {
-                    return NowNext.Never
-                }
+            if !account.touched && account.exact {
                 to_slot = std.num.min(to_slot, read.contiguous_slot)
                 rows.push(clone_opt_stored_account(account.row))
                 continue
@@ -1259,30 +1346,45 @@ priv fn EngineNowClient.next_step(
                 .Some(r) => r.rent_epoch == std.u64.MAX,
                 .None => account.known,
             }
-            let .Some(written) = account.written else {
-                return NowNext.Never
-            }
-            if !is_exempt || written > finalized {
-                return NowNext.Never
+            // The block that has written it last is known of transactions only. Of everything else the
+            // replay's word counts, and that for the very block it stands at.
+            let by_tx: Option<u64> = if account.touched && is_exempt { account.written } else { .None }
+            let since = match by_tx {
+                .Some(written) => {
+                    if written > finalized {
+                        return NowNext.Never
+                    }
+                    written
+                },
+                .None => {
+                    if !has_replay || at.finalized_cap.is_some() {
+                        return NowNext.Never
+                    }
+                    read.contiguous_slot
+                },
             }
             is_newer = true
 
-            // What the engine said before `written` counts only if it was asked during this call.
+            // What was said before `since` counts only if it was asked during this call.
             let said_opt: Option<Said> = match k.said.lookup(key) {
-                .Some(s) => if s.slot >= written || s.at_ns >= began_ns { .Some(clone_said(s)) } else { .None },
+                .Some(s) => if s.slot >= since || s.at_ns >= began_ns { .Some(clone_said(s)) } else { .None },
                 .None => .None,
             }
             match said_opt {
                 .None => open.push(key),
                 .Some(s) => match s.row {
-                    .None => {
-                        if s.at_ns < began_ns && now_ns.saturating_sub(s.at_ns) >= NOW_AGAIN_NS {
-                            open.push(key)
-                        } else {
-                            return NowNext.Never
+                    .Some(opt_row) if s.proven || (by_tx.is_some() && !is_wrong) => {
+                        let .Some(written) = by_tx else {
+                            let .Some(marked) = with_rent_mark(opt_row, account) else {
+                                return NowNext.Never
+                            }
+                            if s.slot > read.contiguous_slot { is_ahead = true }
+                            from_slot = std.num.max(from_slot, s.slot)
+                            to_slot = std.num.min(to_slot, s.slot)
+                            old.push(key)
+                            rows.push(move marked)
+                            continue
                         }
-                    },
-                    .Some(opt_row) => {
                         if s.slot > read.contiguous_slot {
                             // Blocks up to `s.slot` could still touch other keys; right at `s.slot` only.
                             is_ahead = true
@@ -1297,6 +1399,13 @@ priv fn EngineNowClient.next_step(
                             to_slot = std.num.min(to_slot, s.slot)
                         }
                         rows.push(clone_opt_stored_account(opt_row))
+                    },
+                    _ => {
+                        if s.at_ns < began_ns && now_ns.saturating_sub(s.at_ns) >= NOW_AGAIN_NS {
+                            open.push(key)
+                        } else {
+                            return NowNext.Never
+                        }
                     },
                 },
             }
@@ -1367,14 +1476,14 @@ pub fn EngineNowClient.accounts_live(
     at: ReadAt,
     read_batch: () -> Result<NowReadBatch, RpcError>,
 ) -> Option<NowAccounts> needs { std.sys.Fs, std.sys.Clock } fails { RpcError } {
-    if c.node_url.is_empty() || c.is_engine_wrong() || c.is_stopped() || keys.is_empty() {
+    if !c.can_ask() || keys.is_empty() {
         return .None
     }
     let began_ns = std.sys.Clock.now()
     let end_ns = began_ns.saturating_add(NOW_WAIT_NS)
     let questions: u64 = 0u64
     loop {
-        if c.is_engine_wrong() || c.is_stopped() {
+        if !c.can_ask() {
             return .None
         }
         let batch = match read_batch() {
@@ -1452,7 +1561,17 @@ pub fn EngineNowClient.read_accounts_from_engine(
     keys: [codec.Key],
     at: ReadAt,
 ) -> Option<NowAccounts> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    if c.node_url.is_empty() || c.is_engine_wrong() || c.is_stopped() || keys.is_empty() || keys.len() > NOW_MAX_ACCOUNTS_BATCH {
+    if !c.can_ask() || keys.is_empty() || keys.len() > NOW_MAX_ACCOUNTS_BATCH {
+        return .None
+    }
+    if !c.replay_url.is_empty() {
+        if post_engine_accounts_inner(c.replay_url, "", keys, NOW_REPLAY_WAIT_NS, http.DEFAULT_MAX_BODY_BYTES, c.stop_flag) is .Some(raw) {
+            if checked_accounts_at(raw, keys, at) is .Some(found) {
+                return .Some(move found)
+            }
+        }
+    }
+    if c.is_engine_wrong() {
         return .None
     }
     let .Some(raw) = post_engine_accounts_inner(
@@ -1465,6 +1584,11 @@ pub fn EngineNowClient.read_accounts_from_engine(
     ) else {
         return .None
     }
+    checked_accounts_at(raw, keys, at)
+}
+
+/// The accounts of an answer whose bank hash is the chain's, if it knows all of them as of one block that `at` allows.
+priv fn checked_accounts_at(raw: codec.JsonValue, keys: [codec.Key], at: ReadAt) -> Option<NowAccounts> {
     let .Some(known) = accounts_of_engine(raw, keys.len()) else {
         return .None
     }
@@ -2388,7 +2512,7 @@ pub fn EngineNowClient.insert_test_entry(c: EngineNowClient, key: codec.Key, slo
         data: move payload,
     }
     c.kept.with_mutex { mut k =>
-        k.keep(key, Said { slot, row: .Some(.Some(move acct)), at_ns: 1u64 })
+        k.keep(key, Said { slot, row: .Some(.Some(move acct)), at_ns: 1u64, proven: false })
     }
 }
 

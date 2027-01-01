@@ -253,8 +253,10 @@ test "live_results BRES encoder matches Results.before/after/end byte-for-byte o
     let our_bres = lres_assemble_block_bres(slot, parent, block_hash.bytes, made_ms, our_tx_entries)
     let our_page = lres_wrap_bres_page(slot, 0u64, our_bres)
 
-    // 100% BYTE-FOR-BYTE IDENTICAL to `svm/results.blood`!
-    assert std.bytes.eq(our_page, engine_page)
+    // Byte for byte as `svm/results.blood`, but for the version: here no account comes out of a table, so the order is the same.
+    assert our_page[20] == 2u8 && engine_page[20] == 1u8
+    assert std.bytes.eq(our_page.view_of()[0..20], engine_page.view_of()[0..20])
+    assert std.bytes.eq(our_page.view_of()[21..our_page.len()], engine_page.view_of()[21..engine_page.len()])
 
     // Also verify `lres_decode_bres_page` + `lres_compare_bres_blocks` report zero diffs.
     let diff = lres_compare_bres_blocks(our_page, engine_page)
@@ -391,7 +393,7 @@ test "live_results ring idle gate, eviction cap, and page_after prefix" {
     let .Some(page) = ring.page_after(103, 105) else { assert false; return }
     assert std.bytes.load_u64_le(page, 0) == 105u64
     assert std.bytes.load_u64_le(page, 8) == 0u64
-    assert std.bytes.eq(page.view_of()[16..21], b"BRES\x01")
+    assert std.bytes.eq(page.view_of()[16..21], b"BRES\x02")
     assert std.bytes.load_u64_le(page, 21) == 104u64
 
     // Path parser checks.

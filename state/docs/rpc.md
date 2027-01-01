@@ -20,13 +20,15 @@ Two laws stand above everything else.
 X is usually 100 to 400 slots behind T, settled about the same.
 
 - `getSlot` with `processed` and `confirmed` is T, with `finalized` it is the finalized slot.
-- **One or more accounts:** C if no block after X wrote any of them. As soon as one was written, the engine is asked for the value after the newest block, and if it is not sure, the answer is that of X. The slot of an answer with several accounts is the lowest one of its accounts.
+- **One or more accounts:** C if no block after X wrote any of them. As soon as one was written, the full replay is asked for the value after the newest block (`REPLAY_URL`), and the engine for what the replay does not have. If nobody is sure, the answer is that of X. The slot of an answer with several accounts is the lowest one of its accounts.
 - **Lists** (program, owner, mint, delegate, largest holders, supply) are always those of X. A block after X may have made an account that no index has yet.
-- An account that is in doubt is told at its older slot, alone. It is never put together with accounts at X.
+- **What the chain writes by itself,** without a transaction that names it: the sysvars of every block, the accounts of the validators, in the first blocks of an epoch also those that hang on stakes. Which block wrote them last nobody can tell, so an answer with one of them stands at exactly the block that the full replay stands at. Without a replay they are those of X.
+- An account that is in doubt is told by the full replay if it has it, and otherwise at its older slot, alone. It is never put together with accounts at X.
+- The replay's word counts because the bank hash that it came to is the one that the chain has for that block. `rentEpoch` is in no hash: it stays as it is stored, and is 2^64 - 1 once a transaction has changed the account. If a transaction may have written an account without changing it, and the mark was another one, the answer is that of X.
 - If T is more than 1,500 slots ahead of X, accounts are refused with `-32016`.
 - With `finalized` an answer must not be newer than the finalized slot.
 - `minContextSlot` above the slot of the answer is refused with `-32016`, and `data.contextSlot` names the slot that there is. Every method that takes it has to look at it, apart from the ones that send.
-- What the engine says about an account is told only if the engine is sure of it, and with `finalized` only if that block is final. Nothing of it is ever written into the store.
+- What the engine says about an account is told only if the engine is sure of it, and with `finalized` only if that block is final. Nothing of what the replay or the engine say is ever written into the store.
 
 ## 2. `processed`, `confirmed`, `finalized` for the result of a transaction
 
@@ -44,6 +46,8 @@ The engine's word at once counts only if all of this holds, otherwise the transa
 - a failed one changes nothing but its payer's lamports, by exactly the fee;
 - it names no validator (vote account, identity, fee collector): the chain pays those without a transaction, so the engine is wrong about what they have. The sysvars that change in every slot are no reason;
 - the engine has not taken the block back afterwards.
+
+If the engine does not answer, or is five slots behind, the full replay tells the results in its place (the same answers under `/market/results/<slot>`, as version 2: the accounts of a transaction stand in Solana's order). After a start of the engine it does so for three minutes, for the engine does not know every balance yet.
 
 If the chain leaves a block, everything said about it is void, and the status goes back to `null`.
 
@@ -108,7 +112,7 @@ This is where people lose money: a client that believes that its transaction has
 
 - All methods work over the socket too. 128 subscriptions, 16 calls at a time, 64 KiB for a message, 200 sockets for one address.
 - The answer with the subscription id goes out before its first notification.
-- `accountSubscribe` and `programSubscribe` push only what a new layer has changed, at slot X, or a value of the engine with a checked bank hash. The same value twice is not pushed, and an older one never after a newer one.
+- `accountSubscribe` and `programSubscribe` push only what a new layer has changed, at slot X, or a value of the engine or the full replay. Who watches a sysvar or an account of a validator gets it with every block that changes it, from the replay. The same value twice is not pushed, and an older one never after a newer one.
 - `signatureSubscribe` tells once and ends by itself. If the result is known already, it tells at once.
 - `logsSubscribe`: `processed` right after the block has run, the others when the result is certain, in the order of the chain. Every transaction once. If its logs are not certain: `"logs": []` with `"blood": {"logsUnknown": true}`. If its result is not known, it is left out.
 - `mentions` also has to match keys that come out of lookup tables.
