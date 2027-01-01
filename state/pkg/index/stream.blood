@@ -660,7 +660,8 @@ pub fn merge_resolved_prefix_batch(
     if overlay is .Some(ov) {
         for it in items {
             if it.from_overlay {
-                if ov.prefix_keys.get_view(it.prefix8) is .Some(ks) {
+                let ks = ov.prefix_keys.keys_of(it.prefix8)
+                if !ks.is_empty() {
                     for k in ks.view_of() {
                         if ov.accounts.get_view(k) is .Some(acc_v) {
                             if acc_v.to_owned() is .Some(acc) {
@@ -906,7 +907,8 @@ priv fn absorb_resolved_mint_batch(
         }
         if it.from_overlay {
             if overlay is .Some(ov) {
-                if ov.prefix_keys.get_view(it.prefix8) is .Some(ks) {
+                let ks = ov.prefix_keys.keys_of(it.prefix8)
+                if !ks.is_empty() {
                     for k in ks.view_of() {
                         if ov.accounts.get_view(k) is .Some(acc_v) {
                             if acc_v.to_owned() is .Some(acc) {

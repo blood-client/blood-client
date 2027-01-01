@@ -27,6 +27,9 @@ pub struct AccountFoldPolicy {
     pub sparse_gc_max_live_pct: u64
     /// Minimum dirty keys to materialize an empty/unwritten shard in normal mode (default 1).
     pub min_dirty_keys_new_shard: u64
+    /// With more keys than this in the log a shard is folded although little of it has changed. Every view holds a copy of the log's index, and
+    /// half a dozen views are read at the same time: five million keys are 0.7 GB in each of them.
+    pub max_healthy_log_keys: u64 = 5_000_000u64
 }
 
 pub fn AccountFoldPolicy.default() -> AccountFoldPolicy {
@@ -467,6 +470,7 @@ pub fn AccountStore.pick_fold_action(s: AccountStore, policy: AccountFoldPolicy)
     }
 
     // Normal mode: pick highest dirty-to-shard-size yield among shards meeting the minimum dirty threshold.
+    let too_many_keys = s.log_index.len() > policy.max_healthy_log_keys
     let best_sh: Option<u64> = .None
     let best_score: u64 = 0u64
     let best_dirty: u64 = 0u64
@@ -479,7 +483,9 @@ pub fn AccountStore.pick_fold_action(s: AccountStore, policy: AccountFoldPolicy)
         let dbytes = s.shard_dirty_bytes(sh)
         let base_b = s.shard_base_bytes(sh)
 
-        let eligible: bool = if base_b == 0u64 {
+        let eligible: bool = if too_many_keys {
+            true
+        } else if base_b == 0u64 {
             dkeys >= policy.min_dirty_keys_new_shard || dbytes >= policy.small_shard_floor_bytes
         } else {
             let ratio_need = base_b.saturating_mul(policy.min_dirty_bps) / 10_000u64
@@ -489,7 +495,7 @@ pub fn AccountStore.pick_fold_action(s: AccountStore, policy: AccountFoldPolicy)
         }
         if !eligible { continue }
 
-        let score = acct_yield_score(dbytes, base_b)
+        let score = acct_yield_score(if too_many_keys { dkeys.saturating_mul(1_024u64) } else { dbytes }, base_b)
         let better: bool = match best_sh {
             .None => true,
             .Some(prev_sh) => {

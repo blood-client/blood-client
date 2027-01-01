@@ -1,0 +1,64 @@
+namespace codec
+
+priv fn key_of(beginning: u8, end: u8) -> Key {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = beginning
+    b[7] = 7u8
+    b[31] = end
+    Key { bytes: b }
+}
+
+test "the prefix index: one key, several that begin alike, and none any more" {
+    let x = PrefixIndex.new()
+    let p = key_beginning(key_of(1u8, 0u8))
+    assert p == 0x0100000000000007u64
+    x.add(key_of(1u8, 3u8))
+    x.add(key_of(1u8, 3u8))
+    assert x.len() == 1u64
+    assert x.keys_of(p).len() == 1u64
+    x.add(key_of(1u8, 1u8))
+    x.add(key_of(1u8, 2u8))
+    x.add(key_of(1u8, 2u8))
+    x.add(key_of(2u8, 9u8))
+    assert x.len() == 2u64
+    let all = x.keys_of(p)
+    assert all.len() == 3u64
+    for i in 0u64..3u64 { assert all[i] == key_of(1u8, (i + 1u64).to_u8()) }
+
+    // The one in the table goes, one of the others takes its place.
+    x.remove(key_of(1u8, 3u8))
+    let two = x.keys_of(p)
+    assert two.len() == 2u64 && two[0] == key_of(1u8, 1u8) && two[1] == key_of(1u8, 2u8)
+    // One that was never there changes nothing.
+    x.remove(key_of(1u8, 200u8))
+    x.remove(key_of(3u8, 1u8))
+    assert x.keys_of(p).len() == 2u64 && x.len() == 2u64
+    x.remove(key_of(1u8, 1u8))
+    let one = x.keys_of(p)
+    assert one.len() == 1u64 && one[0] == key_of(1u8, 2u8)
+    x.remove(key_of(1u8, 2u8))
+    assert x.keys_of(p).is_empty() && x.len() == 1u64
+    x.clear()
+    assert x.len() == 0u64
+}
+
+test "the prefix index: a copy brought up to date beginning by beginning says the same as the original" {
+    let x = PrefixIndex.new()
+    let seed = 7u64
+    for _ in 0u64..400u64 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        x.add(key_of(((seed >> 40u64) % 30u64).to_u8(), ((seed >> 50u64) % 5u64).to_u8()))
+    }
+    let y = x.duplicate()
+    assert x.same_as(y)
+    for _ in 0u64..2_000u64 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let k = key_of(((seed >> 40u64) % 30u64).to_u8(), ((seed >> 50u64) % 5u64).to_u8())
+        if (seed >> 60u64) & 1u64 == 0u64 { x.add(k) } else { x.remove(k) }
+        y.take_over(key_beginning(k), x)
+        assert x.keys_of(key_beginning(k)).len() == y.keys_of(key_beginning(k)).len()
+    }
+    assert x.same_as(y)
+    x.add(key_of(99u8, 1u8))
+    assert !x.same_as(y)
+}

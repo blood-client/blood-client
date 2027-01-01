@@ -272,6 +272,22 @@ test "less-written index: size-weighted selection protects huge shard (Token Pro
         idx.set_log_segment_cap(1u64)
         idx.flush_deltas()?
         assert idx.pick_shard_to_fold(policy).reason == IndexFoldReason.Idle
+        // With more waiting entries than the views should copy a quarter is enough: 20 are not for the giant one, for a shard that needs 60 they are.
+        let few_entries = IndexFoldPolicy {
+            min_dirty_entries_small: 10u64,
+            bytes_per_required_entry: 100u64,
+            max_required_entries: 10_000u64,
+            giant_shard_bytes: giant_bytes,
+            max_healthy_sealed_bytes: 1_000_000u64,
+            max_healthy_sealed_segments: 10u64,
+            max_healthy_entries: 0u64,
+        }
+        assert idx.pick_shard_to_fold(few_entries).reason == IndexFoldReason.Idle
+        few_entries.max_required_entries = 60u64
+        let quarter = idx.pick_shard_to_fold(few_entries)
+        assert quarter.reason == IndexFoldReason.MostChanged && quarter.shard == 7u64
+        few_entries.max_healthy_entries = 1_000u64
+        assert idx.pick_shard_to_fold(few_entries).reason == IndexFoldReason.Idle
 
         // Also dirty small shard 12 with 15 ops -> Normal mode MUST pick small shard 12, NOT giant shard 7!
         let small_ops: Vec<(codec.Key, Option<codec.StoredAccount>)> = []

@@ -116,7 +116,7 @@ pub struct LayerOverlay {
     pub mint_holders: Map<codec.Key, Vec<MintHolderEntry>>
     pub mint_owners: Map<codec.Key, Vec<MintOwnerEntry>> = Map.new()
     pub fields: Map<codec.Key, Vec<u64>>
-    pub prefix_keys: Map<u64, Vec<codec.Key>>
+    pub prefix_keys: codec.PrefixIndex
 }
 
 pub struct IndexStore {
@@ -387,10 +387,6 @@ pub fn clone_layer_overlay(ov: LayerOverlay) -> LayerOverlay {
     ov.fields.for_each { k, v =>
         field_t.insert(k, v.view_of().to_vec())
     }
-    let pkeys: Map<u64, Vec<codec.Key>> = Map.with_capacity(ov.prefix_keys.len())
-    ov.prefix_keys.for_each { p8, ks =>
-        pkeys.insert(p8, ks.view_of().to_vec())
-    }
     LayerOverlay {
         slot: ov.slot,
         changed: move changed,
@@ -401,7 +397,7 @@ pub fn clone_layer_overlay(ov: LayerOverlay) -> LayerOverlay {
         mint_holders: move mint_t,
         mint_owners: move mint_ow_t,
         fields: move field_t,
-        prefix_keys: move pkeys,
+        prefix_keys: ov.prefix_keys.duplicate(),
     }
 }
 
@@ -680,7 +676,7 @@ pub fn LayerOverlay.from_changes(
     let mint_holders: Map<codec.Key, Vec<MintHolderEntry>> = Map.new()
     let mint_owners: Map<codec.Key, Vec<MintOwnerEntry>> = Map.new()
     let fields: Map<codec.Key, Vec<u64>> = Map.new()
-    let prefix_keys: Map<u64, Vec<codec.Key>> = Map.new()
+    let prefix_keys = codec.PrefixIndex.new()
 
     accounts.for_each { key, opt_acct =>
         if opt_acct is .Some(acct) {
@@ -705,7 +701,7 @@ pub fn LayerOverlay.from_changes(
                     indexed = true
                 }
                 if indexed {
-                    prefix_keys.push_entry(p8, key)
+                    prefix_keys.add(key)
                 }
             }
         }
@@ -728,9 +724,6 @@ pub fn LayerOverlay.from_changes(
     }
     mint_owners.for_each_mut { _, mut v =>
         v.sort_by { a, b => compare_mint_owner_entry(a, b) }
-    }
-    prefix_keys.for_each_mut { _, mut v =>
-        sort_and_dedup_keys_in_place(mut v)
     }
 
     LayerOverlay {
@@ -1691,11 +1684,7 @@ priv fn merged_prefix_candidates(
         if ov_table is .Some(tbl) {
             if tbl.get_view(list_key) is .Some(p8s) {
                 for p8 in p8s.view_of() {
-                    if ov.prefix_keys.get_view(p8) is .Some(ks) {
-                        for k in ks.view_of() {
-                            out.push(k)
-                        }
-                    }
+                    for k in ov.prefix_keys.keys_of(p8) { out.push(k) }
                 }
             }
         }
@@ -1753,11 +1742,7 @@ priv fn merged_mint_candidates(idx: IndexStore, mint: codec.Key) -> Vec<(u64, co
     if idx.overlay is .Some(ov) {
         if ov.mint_holders.get_view(mint) is .Some(ov_entries) {
             for e in ov_entries.view_of() {
-                if ov.prefix_keys.get_view(e.prefix8) is .Some(ks) {
-                    for k in ks.view_of() {
-                        out.push((e.amount, k))
-                    }
-                }
+                for k in ov.prefix_keys.keys_of(e.prefix8) { out.push((e.amount, k)) }
             }
         }
     }
@@ -1821,11 +1806,7 @@ priv fn mint_key_candidates_filtered(
                     if !mint_item_may_match_filters(mint, it, filters) {
                         continue
                     }
-                    if ov.prefix_keys.get_view(e.prefix8) is .Some(ks) {
-                        for k in ks.view_of() {
-                            out.push(k)
-                        }
-                    }
+                    for k in ov.prefix_keys.keys_of(e.prefix8) { out.push(k) }
                 }
             }
         }

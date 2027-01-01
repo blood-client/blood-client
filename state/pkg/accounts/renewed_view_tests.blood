@@ -1,31 +1,14 @@
 // A renewed view says the same as a new one, however old it was and whatever happened in between.
 namespace accounts
 
-priv fn holds_key(list: [codec.Key], k: codec.Key) -> bool {
-    for i in 0u64..list.len() {
-        if list[i] == k { return true }
-    }
-    false
-}
-
 priv fn same_views(a: AccountSnapshotView, b: AccountSnapshotView) -> bool {
     if a.slot != b.slot || a.base_slot != b.base_slot || a.lthash != b.lthash || a.version != b.version { return false }
-    if a.log_index.len() != b.log_index.len() || a.log_prefix_index.len() != b.log_prefix_index.len() { return false }
+    if a.log_index.len() != b.log_index.len() || !a.log_prefix_index.same_as(b.log_prefix_index) { return false }
     let ks = a.log_index.keys_view()
     let vs = a.log_index.values_view()
     for i in 0u64..ks.len() {
         if b.log_index.get_cloned(ks[i]) is .Some(loc) {
             if loc != vs[i] { return false }
-        } else { return false }
-    }
-    let ps = a.log_prefix_index.keys_view()
-    let ls = a.log_prefix_index.values_view()
-    for i in 0u64..ps.len() {
-        if b.log_prefix_index.get_view(ps[i]) is .Some(list) {
-            if list.len() != ls[i].len() { return false }
-            for j in 0u64..list.len() {
-                if !holds_key(ls[i].view_of(), list[j]) { return false }
-            }
         } else { return false }
     }
     if a.shards.len() != b.shards.len() { return false }
@@ -41,7 +24,7 @@ priv fn same_views(a: AccountSnapshotView, b: AccountSnapshotView) -> bool {
     }
     let fronts = match a.layer_front {
         .Some(f) => match b.layer_front {
-            .Some(g) => f.slot == g.slot && f.overlay.len() == g.overlay.len() && f.front_prefix_index.len() == g.front_prefix_index.len(),
+            .Some(g) => f.slot == g.slot && f.overlay.len() == g.overlay.len() && f.front_prefix_index.same_as(g.front_prefix_index),
             .None => false,
         },
         .None => b.layer_front.is_none(),

@@ -68,7 +68,8 @@ priv const ENG_BRES_PURSE_BYTES: u64 = 83u64               // acct[1]+flags[1]+d
 priv const ENG_ALT_HEADER_LEN: u64 = 56u64
 priv const ENG_PENDING_RETRY_CAP: u64 = 64u64
 priv const ENG_PENDING_MAX_AGE_SLOTS: u64 = 128u64
-priv const ENG_MAX_PINNED_PICTURES: u64 = 4u64
+/// Each of them keeps a view of everything alive, more than four gigabytes on mainnet. When a picture too many comes in, two stretches become one.
+priv const ENG_MAX_PINNED_PICTURES: u64 = 3u64
 priv const ENG_PERSIST_BATCH_EFFECTS: u64 = 2_048u64
 priv const ENG_MAX_CHUNK_HEADER_BYTES: u64 = 128u64
 priv const ENG_MAX_CHUNK_TRAILER_BYTES: u64 = 8_192u64
@@ -5097,7 +5098,7 @@ priv fn eng_ring_prune_invalidated(mut ring: Vec<EngPinnedPicture>, cur_full_slo
 }
 
 /// Appends `pic` to `pinned_ring`, keeping the ring strictly bounded to `<= ENG_MAX_PINNED_PICTURES`
-/// (`4`) snapshots while preserving the oldest unsettled anchor whenever frames still exist for it.
+/// snapshots while preserving the oldest unsettled anchor whenever frames still exist for it.
 priv fn eng_ring_push_bounded(mut ring: Vec<EngPinnedPicture>, move pic: EngPinnedPicture) {
     let new_slot = pic.slot
     while ring.len() >= ENG_MAX_PINNED_PICTURES {
@@ -5114,7 +5115,7 @@ priv fn eng_ring_push_bounded(mut ring: Vec<EngPinnedPicture>, move pic: EngPinn
 }
 
 /// One step of the dedicated `"engine-judge"` worker:
-/// - Tracks a bounded ring of up to 4 pinned `EngPinnedPicture` snapshots.
+/// - Tracks a bounded ring of pinned `EngPinnedPicture` snapshots.
 /// - Invalidates older snapshots cleanly if a full-snapshot reload advances `full_slot`.
 /// - Preserves `prev` (`ring[0]`) across `judge_patience_ms` timeouts when unsettled
 ///   blocks remain (`rep.no_result > 0`) AND across transient `rep.hole.is_some()` errors, so as

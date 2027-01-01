@@ -80,6 +80,21 @@ test "less-written accounts: most-changed-first picks hottest shard and skips ba
         })?
         assert_acct_dirty_invariants(store)
         assert store.pick_fold_action(policy) is AccountFoldAction.Idle
+        // With more keys in the log than the views should copy, the same little change is enough.
+        let few_keys = AccountFoldPolicy {
+            min_dirty_bytes: 16_384u64,
+            min_dirty_bps: 1_500u64,
+            small_shard_floor_bytes: 2_048u64,
+            max_healthy_sealed_segments: 8u64,
+            max_healthy_log_bytes: 10_000_000u64,
+            sparse_gc_max_live_pct: 15u64,
+            min_dirty_keys_new_shard: 1u64,
+            max_healthy_log_keys: 0u64,
+        }
+        match store.pick_fold_action(few_keys) {
+            AccountFoldAction.FoldShard { shard, .. } => { assert shard == 0u64 },
+            _ => { assert false },
+        }
 
         // Layer 2: heavy changes to shard 5 (~12 KB) and moderate changes to shard 9 (~4 KB).
         // Shard 9 has higher dirty/base yield (~40%) than shard 5 (~30%), while shard 0 still has < 1%!

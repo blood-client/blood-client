@@ -73,11 +73,7 @@ priv fn bring_up_to_date(s: AccountStore, mut v: AccountSnapshotView) -> bool {
             .Some(loc) => { v.log_index.insert(k, loc) },
             .None => { let _ = v.log_index.remove(k) },
         }
-        let p = key_prefix_u64_be(k)
-        match s.log_prefix_index.get_view(p) {
-            .Some(list) => { v.log_prefix_index.insert(p, std.slice.to_vec(list.view_of())) },
-            .None => { let _ = v.log_prefix_index.remove(p) },
-        }
+        v.log_prefix_index.take_over(key_prefix_u64_be(k), s.log_prefix_index)
     }
     if v.log_index.len() != s.log_index.len() || v.log_prefix_index.len() != s.log_prefix_index.len() {
         return false

@@ -1,0 +1,121 @@
+// Which keys begin with the same eight bytes.
+//
+// Nearly always one key only. With a list for each beginning every key had an object of its own: seven million of them stand in the log of
+// mainnet, every view holds a copy, and the room of so many small objects stays with the program when a view gives them back. So the first key
+// stands in the table itself, and only where two keys begin alike the others have a list.
+namespace codec
+
+pub struct PrefixIndex {
+    priv first: Map<u64, Key>
+    priv more: Map<u64, Vec<Key>>
+}
+
+/// The first eight bytes of `key` as a number: the smaller key has the smaller one.
+pub fn key_beginning(key: Key) -> u64 { std.bytes.load_u64_be(key.bytes, 0u64) }
+
+pub fn PrefixIndex.new() -> PrefixIndex {
+    PrefixIndex { first: Map.new<u64, Key>(), more: Map.new<u64, Vec<Key>>() }
+}
+
+pub fn PrefixIndex.with_capacity(keys: u64) -> PrefixIndex {
+    PrefixIndex { first: Map.with_capacity<u64, Key>(keys), more: Map.new<u64, Vec<Key>>() }
+}
+
+/// How many different beginnings there are.
+pub fn PrefixIndex.len(x: PrefixIndex) -> u64 { x.first.len() }
+
+pub fn PrefixIndex.add(mut x: PrefixIndex, key: Key) {
+    let p = key_beginning(key)
+    let .Some(there) = x.first.get_cloned(p) else {
+        x.first.insert(p, key)
+        return
+    }
+    if there == key { return }
+    if x.more.get_view(p) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i] == key { return }
+        }
+    }
+    x.more.push_entry(p, key)
+}
+
+pub fn PrefixIndex.remove(mut x: PrefixIndex, key: Key) {
+    let p = key_beginning(key)
+    let .Some(there) = x.first.get_cloned(p) else { return }
+    if !x.more.contains(p) {
+        if there == key { let _ = x.first.remove(p) }
+        return
+    }
+    let left: Vec<Key> = []
+    if there != key { left.push(there) }
+    if x.more.get_view(p) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i] != key { left.push(list[i]) }
+        }
+    }
+    if left.is_empty() {
+        let _ = x.first.remove(p)
+        let _ = x.more.remove(p)
+        return
+    }
+    x.first.insert(p, left[0])
+    if left.len() == 1u64 {
+        let _ = x.more.remove(p)
+    } else {
+        x.more.insert(p, left.view_of()[1u64..left.len()].to_vec())
+    }
+}
+
+/// The keys that begin with `p`, the smallest first.
+pub fn PrefixIndex.keys_of(x: PrefixIndex, p: u64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let .Some(there) = x.first.get_cloned(p) else { return out }
+    out.push(there)
+    if x.more.get_view(p) is .Some(list) {
+        for i in 0u64..list.len() { out.push(list[i]) }
+        out.sort_by { a, b => std.bytes.cmp(a.bytes, b.bytes) }
+    }
+    out
+}
+
+/// Says the same about the beginning `p` as `from` does.
+pub fn PrefixIndex.take_over(mut x: PrefixIndex, p: u64, from: PrefixIndex) {
+    match from.first.get_cloned(p) {
+        .Some(k) => { x.first.insert(p, k) },
+        .None => { let _ = x.first.remove(p) },
+    }
+    match from.more.get_view(p) {
+        .Some(list) => { x.more.insert(p, list.view_of().to_vec()) },
+        .None => { let _ = x.more.remove(p) },
+    }
+}
+
+pub fn PrefixIndex.clear(mut x: PrefixIndex) {
+    x.first.clear()
+    x.more.clear()
+}
+
+pub fn PrefixIndex.duplicate(x: PrefixIndex) -> PrefixIndex {
+    let out = PrefixIndex.with_capacity(x.first.len())
+    let ps = x.first.keys_view()
+    let ks = x.first.values_view()
+    for i in 0u64..ps.len() { out.first.insert(ps[i], ks[i]) }
+    let qs = x.more.keys_view()
+    let ls = x.more.values_view()
+    for i in 0u64..qs.len() { out.more.insert(qs[i], ls[i].view_of().to_vec()) }
+    out
+}
+
+pub fn PrefixIndex.same_as(x: PrefixIndex, y: PrefixIndex) -> bool {
+    if x.first.len() != y.first.len() || x.more.len() != y.more.len() { return false }
+    let ps = x.first.keys_view()
+    for i in 0u64..ps.len() {
+        let a = x.keys_of(ps[i])
+        let b = y.keys_of(ps[i])
+        if a.len() != b.len() { return false }
+        for j in 0u64..a.len() {
+            if a[j] != b[j] { return false }
+        }
+    }
+    true
+}

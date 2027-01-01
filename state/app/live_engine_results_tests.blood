@@ -3530,7 +3530,7 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
         let long_t = EngineListenerTiming.production()
         long_t.judge_patience_ms = 60_000u64
 
-        // Fill `wring` to 4 snapshots: `[6000, 6002, 6004, 6006]` (active window `(6000, 6002)`).
+        // Fill `wring` to 3 snapshots: `[6000, 6002, 6004]` (active window `(6000, 6002)`).
         let _ = eng_judge_step(
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
@@ -3554,21 +3554,16 @@ test "live_engine_results_permanent_hole_disputed_backoff_and_window_reset" {
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
         )
+        assert wring.len() == 3u64 && wring[1].slot == 6_002u64
+
+        // Pushing a 4th snapshot `6006` evicts `wring[1]` (`6002`), changing active window to `(6000, 6004)`!
+        er_sleep_ms(10u64)
         er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_004u64, 6_000u64, 6_006u64, [])?
         let _ = eng_judge_step(
             mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
             no_notify, no_votor, no_stats, stop_flag,
         )
-        assert wring.len() == 4u64 && wring[1].slot == 6_002u64
-
-        // Pushing a 5th snapshot `6008` evicts `wring[1]` (`6002`), changing active window to `(6000, 6004)`!
-        er_sleep_ms(10u64)
-        er_publish_test_layer(w_dir, mut wstore, wsc, wmc, wcl, 6_006u64, 6_000u64, 6_008u64, [])?
-        let _ = eng_judge_step(
-            mut wring, mut wj, long_t, wsc, wmc, whl, whwl, wcl, wfw, wew, ww,
-            no_notify, no_votor, no_stats, stop_flag,
-        )
-        assert wring.len() == 4u64 && wring[0].slot == 6_000u64 && wring[1].slot == 6_004u64
+        assert wring.len() == 3u64 && wring[0].slot == 6_000u64 && wring[1].slot == 6_004u64
         assert wj.active_window.0 == 6_000u64 && wj.active_window.1 == 6_004u64
         assert wj.pending_since_ns > old_pending
         assert wj.retry_count == 0u64

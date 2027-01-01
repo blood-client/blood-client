@@ -24,6 +24,12 @@ test "less-written app: pacing prevents post-restart 36 GB storm on mainnet whil
     assert acct_fold_rest_ticks(168u64 * gb, 21u64 * gb, 21u64) == FOLD_ACCT_HIGH_PRESSURE_TICKS
     assert FOLD_ACCT_HIGH_PRESSURE_TICKS >= MT_COMPACT_BUSY_SLOTS * 10u64
 
+    // Many keys in the log make the round faster whatever the log weighs, and never slower than the log asks for.
+    assert acct_fold_rest_with_keys(FOLD_ACCT_NORMAL_TICKS, 5_000_000u64, 5_000_000u64) == FOLD_ACCT_NORMAL_TICKS
+    assert acct_fold_rest_with_keys(FOLD_ACCT_NORMAL_TICKS, 5_000_001u64, 5_000_000u64) == FOLD_ACCT_PRESSURE_TICKS
+    assert acct_fold_rest_with_keys(FOLD_ACCT_NORMAL_TICKS, 7_400_000u64, 5_000_000u64) == FOLD_ACCT_HIGH_PRESSURE_TICKS
+    assert acct_fold_rest_with_keys(FOLD_ACCT_HIGH_PRESSURE_TICKS, 5_000_001u64, 5_000_000u64) == FOLD_ACCT_HIGH_PRESSURE_TICKS
+
     // Index pacing on 41 GiB mainnet indexes: 90s normal, 30s under >= 3 GiB sealed idx_log pressure.
     assert idx_fold_rest_ticks(41u64 * gb, 500u64 * mb, 8u64) == FOLD_IDX_NORMAL_TICKS
     assert idx_fold_rest_ticks(41u64 * gb, 3u64 * gb, 48u64) == FOLD_IDX_PRESSURE_TICKS

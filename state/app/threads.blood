@@ -6542,6 +6542,13 @@ pub fn acct_fold_rest_ticks(total_base_bytes: u64, log_bytes: u64, sealed_count:
     FOLD_ACCT_NORMAL_TICKS
 }
 
+/// The same while the log holds more keys than the views should have to copy: 20 s between two shards, 10 s from a quarter more.
+pub fn acct_fold_rest_with_keys(rest: u64, log_keys: u64, healthy: u64) -> u64 {
+    if log_keys > healthy + healthy / 4u64 { return std.num.min(rest, FOLD_ACCT_HIGH_PRESSURE_TICKS) }
+    if log_keys > healthy { return std.num.min(rest, FOLD_ACCT_PRESSURE_TICKS) }
+    rest
+}
+
 /// Pacing between index shard folds in 50 ms ticks (accelerates smoothly when sealed `idx_log` >= 3 GiB).
 pub fn idx_fold_rest_ticks(total_idx_bytes: u64, sealed_idx_bytes: u64, sealed_idx_count: u64) -> u64 {
     if total_idx_bytes < FOLD_MAINNET_STORE_BYTES { return MT_COMPACT_BUSY_SLOTS * 4u64 }
@@ -6601,6 +6608,7 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
     let next_mint_backfill_shard: u64 = 0u64
     let mint_backfill_fail_streak: u64 = 0u64
     let mint_backfill_wait_ticks: u64 = 0u64
+    let owners_turn = false
 
     loop {
         if stop_flag.is_stopped() { break }
@@ -6648,7 +6656,13 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                 )
                 let dec = ds.idx.pick_shard_to_fold(idx_policy)
                 index_entries = dec.total_dirty_entries
-                let chosen: Option<index.IndexFold> = if !(dec.reason is index.IndexFoldReason.Idle) {
+                if index_entries > idx_policy.max_healthy_entries { index_rest = std.num.min(index_rest, FOLD_IDX_PRESSURE_TICKS) }
+                // Every other turn belongs to the mint shards whose owners are still missing. While much is waiting it would never be quiet enough for them.
+                owners_turn = !owners_turn
+                let owners_now = owners_turn && mint_owner_backfill && mint_backfill_wait_ticks == 0u64
+                    && !(dec.reason is index.IndexFoldReason.ReclaimOldestLog)
+                    && ds.idx.mint_shard_needing_owners_from(next_mint_backfill_shard).is_some()
+                let chosen: Option<index.IndexFold> = if !(dec.reason is index.IndexFoldReason.Idle) && !owners_now {
                     if dec.allow_empty_watermark {
                         match try ds.idx.begin_fold_for_reclaim(dec.family, dec.shard) {
                             .Ok(f) => move f,
@@ -6789,7 +6803,11 @@ priv fn compaction_worker_entry(move arg: CompactionWorkerArg) -> u64 needs { st
                 slowest_ms = 0u64
                 slowest_view_ms = 0u64
             }
-            let rest_needed = acct_fold_rest_ticks(total_base, log_bytes, sealed_count)
+            let rest_needed = acct_fold_rest_with_keys(
+                acct_fold_rest_ticks(total_base, log_bytes, sealed_count),
+                ds.store.log_index_len(),
+                acct_policy.max_healthy_log_keys,
+            )
             let is_acct_due = has_dirty_acct && ticks_since_compact >= rest_needed
             if !is_acct_due {
                 return false

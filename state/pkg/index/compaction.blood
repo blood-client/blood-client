@@ -365,6 +365,8 @@ pub struct IndexFoldPolicy {
     pub max_healthy_sealed_bytes: u64
     /// Sealed `idx_log` segment count threshold that triggers oldest-segment reclamation (default 32).
     pub max_healthy_sealed_segments: u64
+    /// With more waiting entries than this a shard is folded from a quarter of what it needs otherwise: every view holds a copy of all of them.
+    pub max_healthy_entries: u64 = 2_500_000u64
 }
 
 pub fn IndexFoldPolicy.default() -> IndexFoldPolicy {
@@ -600,7 +602,8 @@ pub fn IndexStore.pick_shard_to_fold(idx: IndexStore, policy: IndexFoldPolicy) -
             0u64
         }
         let floored = std.num.max(policy.min_dirty_entries_small, by_size)
-        let req = std.num.min(policy.max_required_entries, floored)
+        let enough = std.num.min(policy.max_required_entries, floored)
+        let req = if total_dirty > policy.max_healthy_entries { std.num.max(policy.min_dirty_entries_small, enough / 4u64) } else { enough }
         if cnt < req { continue }
 
         let score = idx_yield_score(cnt, sb)
