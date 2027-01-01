@@ -169,6 +169,12 @@ test "what nobody knows about a transaction stays unknown, and needs no room" {
     }
 }
 
+test "the database rests from us as long as it has worked for us, and our own work counts as rest" {
+    assert rest_ms(300u64, 100u64) == 200u64 && rest_ms(120u64, 170u64) == 0u64 && rest_ms(0u64, 0u64) == 0u64
+    // After a very slow answer nobody sleeps for a minute.
+    assert rest_ms(60_000u64, 10u64) == 5_000u64
+}
+
 test "a part is only fetched when it has passed, and a hole is counted" {
     let first = 122_148 * PART_SLOTS
     let end = first + PART_SLOTS

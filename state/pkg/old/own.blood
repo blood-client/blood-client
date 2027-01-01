@@ -428,21 +428,33 @@ priv fn keep_group(db: rpc_chain.HistoryOlderClient, job: KeepJob) -> GroupDone 
     let blocks: Vec<OldBlock> = Vec.with_capacity(job.blocks.len())
     let fault = ""
     for w in job.blocks {
-        // The database answers the whole world besides. As long as a block has taken us, so long it has rest from us.
         let since = std.sys.Clock.now()
-        match try one_block(db, w) {
+        let answer = match try ask_block(db, w.slot) {
+            .Ok(a) => move a,
+            .Err(e) => { fault = e.message(); break },
+        }
+        let asked = std.sys.Clock.now()
+        match try block_behind(w, answer.view_of()) {
             .Ok(b) => blocks.push(b),
             .Err(e) => { fault = e.message(); break },
         }
-        std.sys.Clock.sleep(std.time.millis(std.num.min((std.sys.Clock.now() - since) / 1_000_000, MOST_REST_MS).to_i64()))
+        let rest = rest_ms((asked - since) / 1_000_000, (std.sys.Clock.now() - asked) / 1_000_000)
+        if rest > 0 { std.sys.Clock.sleep(std.time.millis(rest.to_i64())) }
     }
     let g = pack_group(GroupJob { seq: job.seq, part: job.part, blocks: move blocks, ends_part: job.ends_part, is_own: true, missing: job.missing })
     if !fault.is_empty() { g.fault = fault }
     g
 }
 
-pub fn one_block(db: rpc_chain.HistoryOlderClient, w: Wanted) -> OldBlock needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OldError } {
-    let b = block_of(w.slot, ask_block(db, w.slot)?.view_of())?
+/// The database answers the whole world besides. As long as it has worked for us, so long it has rest from us, and what we do with the block
+/// meanwhile is such a rest already.
+pub fn rest_ms(answered_in: u64, worked: u64) -> u64 {
+    std.num.min(answered_in.saturating_sub(worked), MOST_REST_MS)
+}
+
+/// The block out of its answer, if it stands behind the one that it has to stand behind.
+priv fn block_behind(w: Wanted, answer: [u8]) -> OldBlock fails { OldError } {
+    let b = block_of(w.slot, answer)?
     if w.parent is .Some(p) {
         if b.parent != p { fail OldError.Torn { what: "block ${w.slot} stands behind ${b.parent}, and the last one here is $p" } }
     }
