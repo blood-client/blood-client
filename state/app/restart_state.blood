@@ -407,6 +407,7 @@ pub fn load_waiting_frames_file(
             continue
         }
         out.put_restored_frame(fslot, move packed)
+        if eng_bres_version(unpacked.view_of()) == 2u8 { out.note_proven(fslot) }
         rep.restored_frames += 1u64
     }
 

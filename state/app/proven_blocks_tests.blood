@@ -1,0 +1,168 @@
+/// Tests of `app/proven_blocks.blood`. The chain, the blocks and the frames come from the helpers of `live_engine_results_tests.blood`.
+namespace state_app
+
+/// The full replay tells a block: its frame waits, and is marked as the listener does it.
+priv fn pb_tell(
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    slot: u64,
+    blockhash: codec.Key,
+    sig: codec.Signature,
+    move effect: tap.BresEffect,
+) fails { tap.TapError, pack.PackError } {
+    let bres = tap.encode_bres_frame(2u8, slot - 1u64, 0u64, slot, slot - 1u64, blockhash, [(sig, effect)])
+    let head = tap.parse_engine_frame_head(bres.view_of())?
+    let packed = pack.zstd_compress(bres.view_of(), 1)?
+    waiting_lock.with_mutex { mut w =>
+        w.put(head, move packed)
+        w.note_proven(slot)
+    }
+}
+
+/// The balances before and after the first transaction of a block, as they stand in the history.
+priv fn pb_balances(hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>, slot: u64) -> Option<(Vec<u64>, Vec<u64>)> needs { std.sys.Fs } {
+    hist_lock.with_mutex { mut h =>
+        let found: Option<history.TxEffect> = match try h.get_effects(slot, 0u32) { .Ok(v) => move v, .Err(_) => .None }
+        if found is .Some(e) && e.verified { .Some((e.pre_balances.view_of().to_vec(), e.post_balances.view_of().to_vec())) } else { .None }
+    }
+}
+
+test "proven_blocks: the balances stand in the history as soon as the full replay has told them, and the window closes without a judge" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("proven_blocks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let first = 6_100u64
+        let (one, two) = (first + 1u64, first + 2u64)
+        let (payer, recip, table) = (er_test_key(0x88u8, 1u64), er_test_key(0x88u8, 2u64), er_test_key(0x88u8, 3u64))
+        let hash_of = [er_test_key(0x89u8, first), er_test_key(0x89u8, one), er_test_key(0x89u8, two)]
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, first, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        let stats = EngineListenerStats.new()
+        let stop_flag = evloop.StopFlag.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stats.release()
+        defer stop_flag.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+        defer eng_release_opt_atomic(move no_votor)
+
+        // A payment, and one whose receiver stands in an address table that nobody here knows yet.
+        let (sig_one, sig_two) = (er_test_sig(one, 0u32), er_test_sig(two, 0u32))
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, first, first - 1u64, hash_of[0], [])
+            er_record_block(mut h, one, first, hash_of[1], [(0u32, sig_one, er_make_transfer_tx(sig_one, payer, recip, hash_of[0], 5_000u64))])
+            er_record_block(mut h, two, one, hash_of[2], [(0u32, sig_two, er_make_v0_alt_tx(sig_two, payer, hash_of[1], table, 0u8))])
+        }
+        pb_tell(waiting_lock, one, hash_of[1], sig_one, er_make_bres_effect(0u32, 1_000_000u64, 0u64, 990_000u64, 5_000u64, 5_000u64, .None, .None))?
+        let through_table = er_make_bres_effect(0u32, 990_000u64, 0u64, 984_000u64, 0u64, 5_000u64, .None, .None)
+        through_table.before = [990_000u64, 1u64, 5_000u64]
+        through_table.after = [(0u8, 984_000u64), (2u8, 6_000u64)]
+        pb_tell(waiting_lock, two, hash_of[2], sig_two, move through_table)?
+
+        let ring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move ring)
+        let jstate = EngJudgeLoopState.new()
+        let timing = EngineListenerTiming.production()
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 1u64
+
+        // No layer has come since. What can be read is written.
+        let state = ProvenWriterState.new()
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.Wrote
+        assert pb_balances(hist_lock, one) == .Some(([1_000_000u64, 0u64, 1u64], [990_000u64, 5_000u64, 1u64]))
+        assert pb_balances(hist_lock, two) is .None
+        assert waiting_lock.with_mutex { w => w.proven_sum(first, two) == (2u64, 2u64, 1u64) && w.has_unwritten(first, two) && !w.has_unwritten(first, one) }
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.NothingDue
+
+        // The layer brings the table. The window waits until the rest is written too. It says nothing of the payments: a judge would refuse them.
+        er_publish_test_layer(
+            dir, mut store, stores_cell, meta_cell, chain_lock, first, first, two,
+            [accounts.AccountChange { key: table, account: .Some(er_make_alt_account([recip])) }],
+        )?
+        assert !eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 2u64 && ring[0].slot == first
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.Wrote
+        assert pb_balances(hist_lock, two) == .Some(([990_000u64, 1u64, 5_000u64], [984_000u64, 1u64, 6_000u64]))
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 1u64 && ring[0].slot == two
+        assert waiting_lock.with_mutex { w => w.last_judged_exact_slot() == two && !w.contains(one) && !w.contains(two) }
+        assert !is_engine_wrong_atomic(engine_wrong)
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.NothingDue
+    }
+}
+
+test "proven_blocks: a word about another block writes nothing and holds nothing up, and a block that is not here yet is waited for" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("proven_others")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let first = 6_200u64
+        let (one, two) = (first + 1u64, first + 2u64)
+        let (payer, recip) = (er_test_key(0x8au8, 1u64), er_test_key(0x8au8, 2u64))
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, first, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(ENGINE_MOST_WAITING_BYTES))
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        let stats = EngineListenerStats.new()
+        defer stats.release()
+
+        let (sig_one, sig_two) = (er_test_sig(one, 0u32), er_test_sig(two, 0u32))
+        let (raw_one, raw_two) = (er_make_transfer_tx(sig_one, payer, recip, er_test_key(0x8bu8, first), 5_000u64), er_make_transfer_tx(sig_two, payer, recip, er_test_key(0x8bu8, one), 5_000u64))
+        hist_lock.with_mutex { mut h =>
+            er_record_block(mut h, first, first - 1u64, er_test_key(0x8bu8, first), [])
+            er_record_block(mut h, one, first, er_test_key(0x8bu8, one), [(0u32, sig_one, raw_one)])
+        }
+        let effect = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 990_000u64, 5_000u64, 5_000u64, .None, .None)
+        pb_tell(waiting_lock, one, er_test_key(0x8cu8, one), sig_one, tap.clone_bres_effect(effect))?
+        pb_tell(waiting_lock, two, er_test_key(0x8bu8, two), sig_two, move effect)?
+
+        let state = ProvenWriterState.new()
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.Wrote
+        assert pb_balances(hist_lock, one) is .None
+        assert !waiting_lock.with_mutex { w => w.has_unwritten(first, one) }
+        assert waiting_lock.with_mutex { w => w.has_unwritten(one, two) }
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.NothingDue
+        hist_lock.with_mutex { mut h => er_record_block(mut h, two, one, er_test_key(0x8bu8, two), [(0u32, sig_two, raw_two)]) }
+        assert eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) == ProvenStep.Wrote
+        assert pb_balances(hist_lock, two) is .Some(_)
+        assert !waiting_lock.with_mutex { w => w.has_unwritten(first, two) }
+
+        // Our engine's word about the same block is none of the full replay's.
+        let _ = store
+        waiting_lock.with_mutex { mut w =>
+            assert !w.has_unproven(first, two)
+            w.put(er_mk_head(two, 0u64), Vec.filled(10u64, 1u8))
+            assert w.has_unproven(first, two) && !w.has_unproven(first, one)
+            assert w.due_proven(two, 64u64).is_empty()
+            // And what the engine takes back leaves the full replay's word alone.
+            w.note_proven(two)
+            w.put(er_mk_head(two + 1u64, two), Vec.filled(10u64, 1u8))
+            assert w.contains(two) && !w.contains(two + 1u64)
+        }
+    }
+}

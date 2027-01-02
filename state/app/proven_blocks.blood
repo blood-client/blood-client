@@ -1,0 +1,374 @@
+/// The balances of the blocks that the full replay has proven. It tells a block only when its bank hash is the chain's, so there is nothing left
+/// to hold its word against: it is written down as soon as it is told, and waits neither for the next layer, nor for the judge, nor for a slow
+/// client of the streams. The judge is for the word of our engine, which stands in while the full replay does not answer.
+namespace state_app
+
+/// So many blocks are written with one stroke.
+const PROVEN_AT_ONCE: u64 = 4u64
+/// So many that wait are looked at for it. After a start the oldest of them may not be recorded here for a few minutes, and hold nobody up.
+const PROVEN_LOOK_AHEAD: u64 = 4_096u64
+/// The calls of a transaction are written out as text, with their data in base58. That is most of the work, so it is shared.
+const PROVEN_THREADS: u64 = 4u64
+const PROVEN_LOOK_NS: u64 = 200_000_000u64
+const PROVEN_AFTER_A_FAULT_NS: u64 = 1_000_000_000u64
+
+/// What the full replay has told of a block, and where its transactions have gone.
+struct ProvenBlock {
+    slot: u64
+    txs: u64
+    /// The transactions whose balances stand in the history.
+    matched: u64
+    /// Some could not be read: an address table or a coin that is younger than the accounts here.
+    has_gaps: bool
+}
+
+/// What the full replay has said of the transactions of this block. `.None`: it is not its word, or another block stands at this slot.
+fn eng_read_proven_frame(packed: [u8], slot: u64, blockhash: codec.Key) -> Option<Map<codec.Signature, tap.BresEffect>> {
+    let .Ok(raw) = try pack.zstd_decompress(packed, ENGINE_MAX_HTTP_BODY_BYTES) else { return .None }
+    if eng_bres_version(raw.view_of()) != 2u8 || validate_bres_frame_bounds(raw.view_of()).is_err() { return .None }
+    let .Ok(frame) = try tap.decode_bres_frame(raw.view_of()) else { return .None }
+    if frame.slot != slot || frame.blockhash != blockhash { return .None }
+    let out: Map<codec.Signature, tap.BresEffect> = Map.with_capacity(frame.txs.len())
+    for i in 0u64..frame.txs.len() { out.insert(frame.txs[i].0, tap.clone_bres_effect(frame.txs[i].1)) }
+    .Some(move out)
+}
+
+/// One transaction as the full replay has told it. `.None`: it cannot be true as it stands.
+fn eng_proven_effect(
+    move said: tap.BresEffect,
+    parsed: codec.ParsedTx,
+    keys: [codec.Key],
+    rank: u32,
+    ending: history.TxResultState,
+) -> Option<tap.BresEffect> {
+    let .Some(effect) = tap.bres_whole(move said, parsed, keys, tap.BresOrder.Solana) else { return .None }
+    if !tap.bres_can_be_true(effect, parsed) { return .None }
+    match ending {
+        .Ok => { if effect.err is .Some(_) { return .None } },
+        .Err { err_json } => {
+            if effect.err is .None { return .None }
+            // Two validators have written this error before. Their words for it stand.
+            effect.err = .Some(err_json.clone())
+        },
+        .Unknown => {},
+    }
+    effect.place = rank
+    if !tap.names_token_program(keys) { effect.purses.clear() }
+    .Some(move effect)
+}
+
+/// The decimals of every coin that the transaction moves. `false`: one of them is not known here.
+fn eng_fill_decimals(
+    mut effect: tap.BresEffect,
+    view: accounts.AccountSnapshotView,
+    mut dec_cache: Map<codec.Key, Option<u8>>,
+) -> bool needs { std.sys.Fs } {
+    let none: Option<PrevLayerStandOverlay> = .None
+    for i in 0u64..effect.purses.len() {
+        let p = effect.purses[i]
+        if p.decimals != tap.BRES_NO_DECIMALS {
+            dec_cache.insert(p.mint, .Some(p.decimals))
+            continue
+        }
+        let .Some(decimals) = eng_lookup_decimals_dual(p.mint, view, view, none, none, mut dec_cache) else { return false }
+        p.decimals = decimals
+        effect.purses[i] = p
+    }
+    true
+}
+
+linear struct ProvenShare {
+    at: u64
+    told: Vec<(u64, u32, tap.BresEffect)>
+}
+
+struct ProvenShareDone {
+    at: u64
+    items: Vec<(u64, u32, history.TxEffect)>
+}
+
+fn proven_share_entry(move share: ProvenShare) -> ProvenShareDone {
+    let ProvenShare { at, told } = move share
+    let items: Vec<(u64, u32, history.TxEffect)> = Vec.with_capacity(told.len())
+    for i in 0u64..told.len() { items.push((told[i].0, told[i].1, told[i].2.to_history_tx_effect(true))) }
+    ProvenShareDone { at, items: move items }
+}
+
+/// As they stand in the history. Several threads share the work, and the order stays.
+fn eng_as_written(move told: Vec<(u64, u32, tap.BresEffect)>) -> Vec<(u64, u32, history.TxEffect)> needs { std.sys.Threads } {
+    let count = told.len()
+    let each = count / PROVEN_THREADS + 1u64
+    let shares: Vec<Vec<(u64, u32, tap.BresEffect)>> = []
+    let share: Vec<(u64, u32, tap.BresEffect)> = Vec.with_capacity(each)
+    for one in move told {
+        share.push(move one)
+        if share.len() == each {
+            let full: Vec<(u64, u32, tap.BresEffect)> = Vec.with_capacity(each)
+            std.mem.swap(mut full, mut share)
+            shares.push(move full)
+        }
+    }
+    shares.push(move share)
+
+    let parts: Vec<Vec<(u64, u32, history.TxEffect)>> = []
+    for _ in 0u64..shares.len() { parts.push([]) }
+    let workers: Vec<std.sys.Thread<ProvenShareDone>> = Vec.new_linear()
+    let at: u64 = 0u64
+    for one in move shares {
+        match std.sys.Thread.spawn(
+            ProvenShare { at, told: move one },
+            std.sys.Thread.Options { name: .Some("proven-${at}"), stack_bytes: .None },
+            proven_share_entry,
+        ) {
+            .Ok(t) => workers.push_linear(move t),
+            .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+                let ProvenShareDone { at: place, items } = proven_share_entry(move back)
+                parts[place] = move items
+            },
+        }
+        at += 1u64
+    }
+    workers.drain_with { move t =>
+        let ProvenShareDone { at: place, items } = t.join()
+        parts[place] = move items
+    }
+    let out: Vec<(u64, u32, history.TxEffect)> = Vec.with_capacity(count)
+    for part in move parts {
+        for item in move part { out.push(move item) }
+    }
+    out
+}
+
+/// Which of these transactions have their balances in the history already.
+fn eng_ranks_with_effects(
+    slot: u64,
+    ranks: [u32],
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+) -> Vec<bool> needs { std.sys.Fs } {
+    let (present, probe_opt) = hist_lock.with_mutex { h => h.prepare_slot_effects_exist_check(slot, ranks) }
+    if move probe_opt is .Some(probe) { history.probe_slot_effects_bsei_offlock(probe, ranks, mut present) }
+    present
+}
+
+/// Writes down what the full replay has told of these blocks, as far as it does not stand there. `.None`: the history could not be read or written.
+fn eng_write_proven_blocks(
+    rows: [(u64, codec.Key)],
+    frames: Map<u64, Vec<u8>>,
+    view: accounts.AccountSnapshotView,
+    mut alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>,
+    mut dec_cache: Map<codec.Key, Option<u8>>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> Option<Vec<ProvenBlock>> needs { std.sys.Fs, std.sys.Threads } {
+    let none: Option<PrevLayerStandOverlay> = .None
+    let out: Vec<ProvenBlock> = []
+    let slots: Vec<u64> = []
+    let told: Vec<(u64, u32, tap.BresEffect)> = []
+    for row in rows {
+        let (slot, blockhash) = row
+        let said_opt: Option<Map<codec.Signature, tap.BresEffect>> = match frames.get_view(slot) {
+            .Some(packed) => eng_read_proven_frame(packed.view_of(), slot, blockhash),
+            .None => .None,
+        }
+        let .Some(said) = move said_opt else {
+            out.push(ProvenBlock { slot, txs: 0u64, matched: 0u64, has_gaps: false })
+            continue
+        }
+        let .Some(blk) = eng_load_block_offlock(slot, blockhash, hist_lock) else { return .None }
+        let ranks: Vec<u32> = Vec.with_capacity(blk.txs.len())
+        for tx in blk.txs { ranks.push(tx.rank) }
+        let stands = eng_ranks_with_effects(slot, ranks.view_of(), hist_lock)
+        let endings: Vec<history.TxResultState> = hist_lock.with_mutex { h =>
+            let found: Vec<history.TxResultState> = Vec.with_capacity(ranks.len())
+            for rank in ranks { found.push(h.get_tx_result(slot, blockhash, rank)) }
+            move found
+        }
+        let block = ProvenBlock { slot, txs: blk.txs.len(), matched: 0u64, has_gaps: false }
+        for i in 0u64..blk.txs.len() {
+            if stands[i] {
+                block.matched += 1u64
+                continue
+            }
+            let tx = blk.txs[i]
+            let .Some(raw) = said.remove(tx.signature) else { continue }
+            let .Some((parsed, keys, _, _)) = eng_resolve_tx_keys_dual_view_with_overlays(
+                tx.raw_tx.view_of(), view, view, none, none, hist_lock, mut alt_cache,
+            ) else {
+                block.has_gaps = true
+                continue
+            }
+            let .Some(effect) = eng_proven_effect(move raw, parsed, keys.view_of(), tx.rank, endings[i]) else { continue }
+            if !eng_fill_decimals(mut effect, view, mut dec_cache) {
+                block.has_gaps = true
+                continue
+            }
+            told.push((slot, tx.rank, move effect))
+            block.matched += 1u64
+        }
+        slots.push(slot)
+        out.push(move block)
+    }
+    if !told.is_empty() {
+        let items = eng_as_written(move told)
+        let (_, needs_meta, has_failed) = eng_flush_persist_chunk(slots.view_of(), items.view_of(), hist_lock, hist_write_lock)
+        if needs_meta && !eng_flush_pending_effects_meta_sync(hist_lock, hist_write_lock) { return .None }
+        if has_failed { return .None }
+    }
+    .Some(move out)
+}
+
+priv linear struct ProvenWriterArg {
+    stores_cell: evloop.PublishedCell<StoreViews>
+    meta_cell: evloop.PublishedCell<LiveMetaView>
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>
+    stats: EngineListenerStats
+    stop_flag: evloop.StopFlag
+}
+
+priv fn release_proven_writer_arg(move arg: ProvenWriterArg) {
+    let ProvenWriterArg { stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats, stop_flag } = move arg
+    stores_cell.release()
+    meta_cell.release()
+    std.sync.Shared.release_mutex(move hist_lock)
+    std.sync.Shared.release_mutex(move hist_write_lock)
+    std.sync.Shared.release_mutex(move waiting_lock)
+    stats.release()
+    stop_flag.release()
+}
+
+/// Starts the thread that writes the proven blocks down.
+fn spawn_proven_writer(
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    stats: EngineListenerStats,
+    stop_flag: evloop.StopFlag,
+) -> Option<std.sys.Thread<u64>> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let arg = ProvenWriterArg {
+        stores_cell: stores_cell.share(),
+        meta_cell: meta_cell.share(),
+        hist_lock: hist_lock.share(),
+        hist_write_lock: hist_write_lock.share(),
+        waiting_lock: waiting_lock.share(),
+        stats: stats.share(),
+        stop_flag: stop_flag.share(),
+    }
+    match std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options { name: .Some("proven-writer"), stack_bytes: .None },
+        proven_writer_entry,
+    ) {
+        .Ok(t) => .Some(move t),
+        .Err(std.sys.Thread.SpawnError { arg: back, .. }) => {
+            release_proven_writer_arg(move back)
+            std.sys.Stdio.eprintln("engine-listener: failed to spawn proven-writer thread")
+            .None
+        },
+    }
+}
+
+/// Entry point of the `"proven-writer"` thread.
+priv fn proven_writer_entry(move arg: ProvenWriterArg) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    let ProvenWriterArg { stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats, stop_flag } = move arg
+    defer stores_cell.release()
+    defer meta_cell.release()
+    defer std.sync.Shared.release_mutex(move hist_lock)
+    defer std.sync.Shared.release_mutex(move hist_write_lock)
+    defer std.sync.Shared.release_mutex(move waiting_lock)
+    defer stats.release()
+    defer stop_flag.release()
+    let state = ProvenWriterState.new()
+    while !stop_flag.is_stopped() {
+        let pause_ns = match eng_proven_step(mut state, stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats) {
+            .Wrote => 0u64,
+            .NothingDue => PROVEN_LOOK_NS,
+            .Failed => PROVEN_AFTER_A_FAULT_NS,
+        }
+        let until_ns = std.sys.Clock.now().saturating_add(pause_ns)
+        while !stop_flag.is_stopped() && std.sys.Clock.now() < until_ns { std.sys.Clock.sleep(std.time.millis(25i64)) }
+    }
+    state.written
+}
+
+/// What was read of the accounts, as long as they stand at the same slot.
+struct ProvenWriterState {
+    exact_slot: u64
+    alt_cache: Map<codec.Key, Option<Vec<codec.Key>>>
+    dec_cache: Map<codec.Key, Option<u8>>
+    written: u64
+}
+
+fn ProvenWriterState.new() -> ProvenWriterState {
+    ProvenWriterState { exact_slot: 0u64, alt_cache: Map.new(), dec_cache: Map.new(), written: 0u64 }
+}
+
+@derive(Copy, Eq)
+enum ProvenStep {
+    Wrote
+    NothingDue
+    Failed
+}
+
+/// Writes the oldest of the proven blocks down that do not stand in the history yet.
+fn eng_proven_step(
+    mut state: ProvenWriterState,
+    stores_cell: evloop.PublishedCell<StoreViews>,
+    meta_cell: evloop.PublishedCell<LiveMetaView>,
+    hist_lock: std.sync.Shared<std.sync.Mutex<history.HistoryStore>>,
+    hist_write_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    waiting_lock: std.sync.Shared<std.sync.Mutex<EngineWaitingFrames>>,
+    stats: EngineListenerStats,
+) -> ProvenStep needs { std.sys.Fs, std.sys.Threads } {
+    // The accounts are taken after this slot is read, so they stand there or later.
+    let meta = meta_cell.load()
+    let exact_slot = meta.with { m => m.exact_slot }
+    std.sync.Shared.release(move meta)
+    if exact_slot != state.exact_slot {
+        state.exact_slot = exact_slot
+        state.alt_cache.clear()
+        state.dec_cache.clear()
+        state.dec_cache.insert(codec.WRAPPED_SOL_MINT, .Some(9u8))
+    }
+    let due = waiting_lock.with_mutex { w => w.due_proven(exact_slot, PROVEN_LOOK_AHEAD) }
+    if due.is_empty() { return ProvenStep.NothingDue }
+    let rows: Vec<(u64, codec.Key)> = hist_lock.with_mutex { h =>
+        let found: Vec<(u64, codec.Key)> = []
+        for slot in due {
+            if found.len() == PROVEN_AT_ONCE { break }
+            if h.block_meta_at(slot) is .Some((_, blockhash, _)) { found.push((slot, blockhash)) }
+        }
+        move found
+    }
+    if rows.is_empty() { return ProvenStep.NothingDue }
+    let frames: Map<u64, Vec<u8>> = waiting_lock.with_mutex { w =>
+        let found: Map<u64, Vec<u8>> = Map.new()
+        for row in rows {
+            if w.packed_frame(row.0) is .Some(packed) { found.insert(row.0, move packed) }
+        }
+        move found
+    }
+    let stores = stores_cell.load()
+    let pass = stores.with { sv =>
+        eng_write_proven_blocks(
+            rows.view_of(), frames, sv.acct_view, mut state.alt_cache, mut state.dec_cache, hist_lock, hist_write_lock,
+        )
+    }
+    std.sync.Shared.release(move stores)
+    let .Some(blocks) = move pass else { return ProvenStep.Failed }
+    let matched: u64 = 0u64
+    waiting_lock.with_mutex { mut w =>
+        for block in blocks {
+            // What could not be read is looked at once more when the accounts stand at this block or later.
+            let is_done = !block.has_gaps || block.slot <= exact_slot
+            w.note_written(block.slot, is_done, block.txs, block.matched)
+            matched += block.matched
+        }
+    }
+    state.written += matched
+    let _ = stats.txs_persisted.add(matched)
+    ProvenStep.Wrote
+}

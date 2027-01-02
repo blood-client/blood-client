@@ -1569,6 +1569,20 @@ pub fn fetch_engine_results_one_nonblocking(
 // 6. Bounded Waiting Buffer (`EngineWaitingFrames`, `listen.rs::put` / `take_up_to`)
 // ============================================================================
 
+/// What stands in the history of a block that the full replay has told.
+@derive(Copy, Eq)
+pub struct ProvenMark {
+    pub state: u8
+    pub txs: u64
+    /// The transactions whose balances stand there.
+    pub matched: u64
+}
+
+const PROVEN_TOLD: u8 = 0u8
+/// An address table or a coin was younger than the accounts here. It is looked at once more when they stand at this block.
+const PROVEN_IN_PART: u8 = 1u8
+const PROVEN_WRITTEN: u8 = 2u8
+
 /// Bounded zstd-packed waiting buffer for engine blocks awaiting chain judgment on the next
 /// incremental layer, enforcing `wrong_from` retractions (via bounded inclusive `(lo, hi)` ranges
 /// that survive `max_bytes` eviction), `ENGINE_TOLD_WITHIN_SLOTS`, and `max_bytes` eviction, while
@@ -1586,6 +1600,8 @@ pub struct EngineWaitingFrames {
     priv active_retraction_slot: u64
     /// The newest slot whose results went because there was no room for them.
     priv let_go_up_to: u64 = 0u64
+    /// The blocks that the full replay has told.
+    priv proven: Map<u64, ProvenMark> = Map.new()
 }
 
 pub fn EngineWaitingFrames.new(max_bytes: u64) -> EngineWaitingFrames {
@@ -1683,6 +1699,84 @@ priv fn eng_prune_emitted_below(mut emitted: Map<u64, codec.Key>, min_keep: u64)
     }
 }
 
+priv fn eng_prune_proven_below(mut proven: Map<u64, ProvenMark>, min_keep: u64) {
+    let drop_s: Vec<u64> = []
+    for s in proven.keys_view() {
+        if s < min_keep { drop_s.push(s) }
+    }
+    for s in drop_s {
+        let _ = proven.remove(s)
+    }
+}
+
+/// The full replay has told this block.
+pub fn EngineWaitingFrames.note_proven(mut q: EngineWaitingFrames, slot: u64) {
+    if q.frames.contains(slot) { q.proven.insert(slot, ProvenMark { state: PROVEN_TOLD, txs: 0u64, matched: 0u64 }) }
+}
+
+/// What came of writing it down. `is_done`: it is not looked at again.
+pub fn EngineWaitingFrames.note_written(mut q: EngineWaitingFrames, slot: u64, is_done: bool, txs: u64, matched: u64) {
+    if q.proven.contains(slot) {
+        q.proven.insert(slot, ProvenMark { state: if is_done { PROVEN_WRITTEN } else { PROVEN_IN_PART }, txs, matched })
+    }
+}
+
+/// The oldest of the proven blocks that are to be written down, now that the accounts stand at `exact_slot`.
+pub fn EngineWaitingFrames.due_proven(q: EngineWaitingFrames, exact_slot: u64, most: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let slots = q.proven.keys_view()
+    let marks = q.proven.values_view()
+    for i in 0u64..slots.len() {
+        let is_due = marks[i].state == PROVEN_TOLD || (marks[i].state == PROVEN_IN_PART && slots[i] <= exact_slot)
+        if is_due && q.frames.contains(slots[i]) { found.push(slots[i]) }
+    }
+    found.sort_unstable_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    if found.len() <= most { return found }
+    found.view_of()[0u64..most].to_vec()
+}
+
+/// Whether our engine alone has told a block in `(after, up_to]`. Its word is held against the chain.
+pub fn EngineWaitingFrames.has_unproven(q: EngineWaitingFrames, after: u64, up_to: u64) -> bool {
+    for s in q.frames.keys_view() {
+        if s > after && s <= up_to && !q.proven.contains(s) { return true }
+    }
+    false
+}
+
+/// Whether a proven block in `(after, up_to]` is not written down yet.
+pub fn EngineWaitingFrames.has_unwritten(q: EngineWaitingFrames, after: u64, up_to: u64) -> bool {
+    let slots = q.proven.keys_view()
+    let marks = q.proven.values_view()
+    for i in 0u64..slots.len() {
+        if slots[i] > after && slots[i] <= up_to && marks[i].state != PROVEN_WRITTEN && q.frames.contains(slots[i]) { return true }
+    }
+    false
+}
+
+/// The proven blocks in `(after, up_to]`, their transactions, and how many of these have their balances in the history.
+pub fn EngineWaitingFrames.proven_sum(q: EngineWaitingFrames, after: u64, up_to: u64) -> (u64, u64, u64) {
+    let blocks: u64 = 0u64
+    let txs: u64 = 0u64
+    let matched: u64 = 0u64
+    let slots = q.proven.keys_view()
+    let marks = q.proven.values_view()
+    for i in 0u64..slots.len() {
+        if slots[i] > after && slots[i] <= up_to {
+            blocks += 1u64
+            txs += marks[i].txs
+            matched += marks[i].matched
+        }
+    }
+    (blocks, txs, matched)
+}
+
+pub fn EngineWaitingFrames.packed_frame(q: EngineWaitingFrames, slot: u64) -> Option<Vec<u8>> {
+    if q.frames.get_view(slot) is .Some(packed) { return .Some(packed.view_of().to_vec()) }
+    .None
+}
+
 priv fn EngineWaitingFrames.recompute_newest_slot(mut q: EngineWaitingFrames) {
     let best: u64 = 0u64
     for s in q.frames.keys_view() {
@@ -1702,13 +1796,15 @@ pub fn EngineWaitingFrames.put(mut q: EngineWaitingFrames, head: tap.EngineFrame
     }
     q.total_bytes = q.total_bytes.saturating_add(packed.len())
     q.frames.insert(slot, move packed)
+    let _ = q.proven.remove(slot)
     let removed_any = false
 
     if head.wrong_from > 0u64 {
         let drop_slots: Vec<u64> = []
         let ret_hi = slot
         for s in q.frames.keys_view() {
-            if s >= head.wrong_from {
+            // What the engine takes back says nothing against the full replay.
+            if s >= head.wrong_from && !q.proven.contains(s) {
                 drop_slots.push(s)
                 if s > ret_hi { ret_hi = s }
             }
@@ -1745,6 +1841,7 @@ pub fn EngineWaitingFrames.put(mut q: EngineWaitingFrames, head: tap.EngineFrame
     }
     eng_retracted_prune_below(mut q.retracted_ranges, cutoff)
     eng_prune_emitted_below(mut q.emitted_certain_slots, cutoff)
+    eng_prune_proven_below(mut q.proven, cutoff)
 
     while q.total_bytes > q.max_bytes && !q.frames.is_empty() {
         let min_s: u64 = std.u64.MAX
@@ -1837,10 +1934,12 @@ pub fn EngineWaitingFrames.drop_up_to(mut q: EngineWaitingFrames, slot: u64) {
     if slot == std.u64.MAX {
         q.retracted_ranges.clear()
         q.emitted_certain_slots.clear()
+        q.proven.clear()
     } else {
         let min_keep = slot + 1u64
         eng_retracted_prune_below(mut q.retracted_ranges, min_keep)
         eng_prune_emitted_below(mut q.emitted_certain_slots, min_keep)
+        eng_prune_proven_below(mut q.proven, min_keep)
     }
     let drop_slots: Vec<u64> = []
     for s in q.frames.keys_view() {
@@ -1862,10 +1961,12 @@ pub fn EngineWaitingFrames.take_up_to(mut q: EngineWaitingFrames, slot: u64) -> 
     if slot == std.u64.MAX {
         q.retracted_ranges.clear()
         q.emitted_certain_slots.clear()
+        q.proven.clear()
     } else {
         let min_keep = slot + 1u64
         eng_retracted_prune_below(mut q.retracted_ranges, min_keep)
         eng_prune_emitted_below(mut q.emitted_certain_slots, min_keep)
+        eng_prune_proven_below(mut q.proven, min_keep)
     }
     let take_slots: Vec<u64> = []
     for s in q.frames.keys_view() {
@@ -5360,7 +5461,8 @@ priv fn eng_judge_step_with_restart(
             let all_ok = true
             for si in 0u64..window_canon_slots.len() {
                 let s = window_canon_slots[si]
-                if !w.contains(s) && !w.is_retracted(s) {
+                // What was let go for want of room does not come again.
+                if !w.contains(s) && !w.is_retracted(s) && s > w.let_go_up_to() {
                     all_ok = false
                     break
                 }
@@ -5371,6 +5473,45 @@ priv fn eng_judge_step_with_restart(
         false
     }
     let now_ns = std.sys.Clock.now()
+
+    // What the full replay has told needs no judge: its bank hash is the chain's, and its balances are written down as soon as it is told.
+    // Only the streams are still to hear of it.
+    let (is_proven, is_written) = waiting_lock.with_mutex { w =>
+        let has_some = w.proven_sum(prev_slot, target_slot).0 > 0u64
+        (has_some && !w.has_unproven(prev_slot, target_slot), !w.has_unwritten(prev_slot, target_slot))
+    }
+    if is_proven {
+        if jstate.pending_since_ns == 0u64 { jstate.pending_since_ns = now_ns }
+        let is_late = now_ns.saturating_sub(jstate.pending_since_ns) >= timing.judge_patience_ms.saturating_mul(1_000_000u64)
+        if !(all_window_waiting && is_written) && !is_late { return false }
+        eng_tell_rest_of_window(
+            pinned_ring, prev_slot, target_slot, hist_lock, waiting_lock, notify_tx, stats_opt, stop_flag,
+            votor_finalized_slot, mut jstate.dedup, true,
+        )
+        if stop_flag.is_stopped() { return false }
+        let (blocks, txs, matched) = waiting_lock.with_mutex { mut w =>
+            let sum = w.proven_sum(prev_slot, target_slot)
+            let is_clear = w.try_clear_wrong_at(target_slot)
+            if is_clear { set_engine_wrong_atomic(engine_wrong, false) }
+            w.drop_up_to(target_slot)
+            w.set_last_judged_exact_slot(target_slot)
+            first_words_lock.with_mutex { mut fw =>
+                if is_clear { fw.set_engine_wrong(false) }
+                fw.set_judged_slot(target_slot)
+            }
+            sum
+        }
+        let ended_ns = std.sys.Clock.now()
+        eng_publish_last_window_meta(chain_lock, meta_cell, tap.LastWindow.note(prev_slot, target_slot, txs, matched, ended_ns))
+        if stats_opt is .Some(st) { let _ = st.windows_judged.inc() }
+        let waited_ms = now_ns.saturating_sub(jstate.pending_since_ns) / 1_000_000u64
+        let told_ms = ended_ns.saturating_sub(now_ns) / 1_000_000u64
+        std.sys.Stdio.eprintln("the proven blocks are written down from=${prev_slot} to=${target_slot} blocks=${window_canon_slots.len()} told_blocks=${blocks} transactions=${txs} matched=${matched} waited_ms=${waited_ms} told_ms=${told_ms}")
+        eng_ring_drop_at(mut pinned_ring, 0u64)
+        jstate.close_window(target_slot)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
+        return pinned_ring.len() >= 2u64
+    }
 
     // A window that has lost results for want of room cannot be held against the chain: next to nothing of it can be counted. To wait for
     // them, and then to judge the rest, takes so long that the next ones go too, and it would never end. So the next window begins.
@@ -5576,6 +5717,7 @@ priv fn eng_tell_rest_of_window(
     stop_flag: evloop.StopFlag,
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     mut dedup: EngJudgeWindowDedup,
+    is_proven: bool = false,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if notify_tx is .None || pinned_ring.is_empty() { return }
     let stop_opt: Option<evloop.StopFlag> = .Some(stop_flag.share())
@@ -5602,10 +5744,11 @@ priv fn eng_tell_rest_of_window(
                 stop_opt,
                 votor_finalized_slot,
                 mut dedup,
+                is_proven,
             )
         }
     }
-    if told.blocks > 0u64 || told.lost > 0u64 {
+    if (told.blocks > 0u64 && !is_proven) || told.lost > 0u64 {
         std.sys.Stdio.eprintln("results without the word of the engine are told to the streams after=${after} up_to=${up_to} blocks=${told.blocks} lost=${told.lost}")
     }
 }
@@ -6006,6 +6149,7 @@ priv fn engine_listener_entry(
     if boot_exact > 0u64 {
         let _ = judge_wake_tx.try_send(boot_exact)
     }
+    let writer_thread = spawn_proven_writer(stores_cell, meta_cell, hist_lock, hist_write_lock, waiting_lock, stats, stop_flag)
 
     while !stop_flag.is_stopped() {
         // 1. Drain any newly recorded block triggers from `tap-writer` (merged with any woke slot).
@@ -6198,6 +6342,7 @@ priv fn engine_listener_entry(
 
                     let has_fault_now = waiting_lock.with_mutex { mut w =>
                         w.put(head, move block.packed)
+                        if is_proven { w.note_proven(head.slot) }
                         if is_retracted {
                             w.note_retraction(head.slot)
                             set_engine_wrong_atomic(engine_wrong, true)
@@ -6348,6 +6493,10 @@ priv fn engine_listener_entry(
     judge_wake_tx.close()
     match move judge_thread {
         .Some(jt) => { let _ = jt.join() },
+        .None => {},
+    }
+    match move writer_thread {
+        .Some(t) => { let _ = t.join() },
         .None => {},
     }
     judge_wake_tx.release()

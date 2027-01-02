@@ -3922,11 +3922,12 @@ priv struct StandInCase {
     has_engine: bool = true
 }
 
-/// How many of the 12 blocks the database has heard, and of how many it knows how they ended without having asked a validator.
+/// How many of the 12 blocks the database has heard, of how many it knows how they ended without having asked a validator, and of how many
+/// the balances stand in its history although no layer has come.
 priv fn er_heard_with_stand_in(
     name: str,
     c: StandInCase,
-) -> (u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
+) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { accounts.AccountsError, index.IndexError, history.HistoryError } {
     let dir = er_test_temp_dir(name)
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let (exact_slot, count) = (700u64, 12u64)
@@ -4004,21 +4005,30 @@ priv fn er_heard_with_stand_in(
         }
         known
     }
+    let written: u64 = 0u64
+    while written < ended && std.sys.Clock.now() < deadline {
+        er_sleep_ms(20u64)
+        written = hist_lock.with_mutex { h =>
+            let found: u64 = 0u64
+            for k in 1u64..(count + 1u64) { if h.has_effects(exact_slot + k, 0u32) { found += 1u64 } }
+            found
+        }
+    }
     eng_stop.trigger()
     mock_stop.trigger()
     er_join_opt_thread(move th_opt)
     er_join_opt_thread(move engine_th)
     er_join_opt_thread(move replay_th)
-    (heard, ended)
+    (heard, ended, written)
 }
 
 test "live_engine_results: what the full replay tells holds without a validator, and the engine stands in when it is gone, behind or not to be read" {
     provide { std.sys.Host, std.sys.Threads.Live } {
-        assert er_heard_with_stand_in("replay_alone", StandInCase { of_replay: .Some(12u64), has_engine: false })? == (12u64, 12u64)
-        assert er_heard_with_stand_in("replay_first", StandInCase { of_replay: .Some(12u64) })? == (12u64, 12u64)
-        assert er_heard_with_stand_in("replay_gone", StandInCase { of_replay: .None })? == (12u64, 0u64)
-        assert er_heard_with_stand_in("replay_behind", StandInCase { of_replay: .Some(3u64) })? == (12u64, 3u64)
-        assert er_heard_with_stand_in("replay_order", StandInCase { of_replay: .Some(12u64), version_of_replay: 1u8 })? == (12u64, 0u64)
+        assert er_heard_with_stand_in("replay_alone", StandInCase { of_replay: .Some(12u64), has_engine: false })? == (12u64, 12u64, 12u64)
+        assert er_heard_with_stand_in("replay_first", StandInCase { of_replay: .Some(12u64) })? == (12u64, 12u64, 12u64)
+        assert er_heard_with_stand_in("replay_gone", StandInCase { of_replay: .None })? == (12u64, 0u64, 0u64)
+        assert er_heard_with_stand_in("replay_behind", StandInCase { of_replay: .Some(3u64) })? == (12u64, 3u64, 3u64)
+        assert er_heard_with_stand_in("replay_order", StandInCase { of_replay: .Some(12u64), version_of_replay: 1u8 })? == (12u64, 0u64, 0u64)
     }
 }
 

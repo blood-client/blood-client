@@ -7,6 +7,9 @@ namespace state_app
 /// than `CERTAIN_LONGEST_PAUSE_NS`, so that one slow client does not hold up the others.
 const CERTAIN_BLOCKS_AHEAD: u64 = 4u64
 const CERTAIN_LONGEST_PAUSE_NS: u64 = 150_000_000u64
+/// A block that is so far behind the newest one waits only so long for a slow client. Else what is told falls behind for good.
+const CERTAIN_FAR_BEHIND_SLOTS: u64 = 900u64
+const CERTAIN_SHORT_PAUSE_NS: u64 = 30_000_000u64
 const CERTAIN_LOOK_AGAIN_MS: i64 = 2i64
 /// A main loop that has no room for so long is in trouble. Then the block is given up, and counted as lost.
 const CERTAIN_LONGEST_WAIT_NS: u64 = 60_000_000_000u64
@@ -63,12 +66,13 @@ fn eng_hand_over_certain(
     move note: EngineResultsNotify,
     stats: Option<EngineListenerStats>,
     stop_flag: Option<evloop.StopFlag>,
+    longest_pause_ns: u64 = CERTAIN_LONGEST_PAUSE_NS,
 ) -> bool needs { std.sys.Clock } {
     let began_ns = std.sys.Clock.now()
     if stats is .Some(st) {
         while st.certain_told.load().saturating_sub(st.certain_taken.load()) >= CERTAIN_BLOCKS_AHEAD {
             if eng_opt_stopped(stop_flag) { return false }
-            if std.sys.Clock.now().saturating_sub(began_ns) >= CERTAIN_LONGEST_PAUSE_NS { break }
+            if std.sys.Clock.now().saturating_sub(began_ns) >= longest_pause_ns { break }
             std.sys.Clock.sleep(std.time.millis(CERTAIN_LOOK_AGAIN_MS))
         }
     }
@@ -132,6 +136,7 @@ priv fn eng_tell_certain_window(
 }
 
 /// Overlay-aware variant of `eng_tell_certain_window` supporting restored previous-layer proof state.
+/// `is_proven`: the full replay has told the blocks, and its word is taken out of the waiting frames.
 priv fn eng_tell_certain_window_with_overlays(
     after: u64,
     up_to: u64,
@@ -149,8 +154,11 @@ priv fn eng_tell_certain_window_with_overlays(
     stop_flag: Option<evloop.StopFlag>,
     votor_finalized_slot: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     mut dedup: EngJudgeWindowDedup,
+    is_proven: bool = false,
 ) -> CertainTold needs { std.sys.Fs, std.sys.Clock } {
     let told = CertainTold { blocks: 0u64, lost: 0u64 }
+    let dec_cache: Map<codec.Key, Option<u8>> = Map.new()
+    dec_cache.insert(codec.WRAPPED_SOL_MINT, .Some(9u8))
     let .Some(tx) = notify_tx else { return told }
     let from = std.num.max(after, up_to.saturating_sub(CERTAIN_OLDEST_BLOCKS))
     let rows: Vec<(u64, codec.Key)> = hist_lock.with_mutex { h =>
@@ -190,13 +198,18 @@ priv fn eng_tell_certain_window_with_overlays(
             for t in blk.txs { out.push(h.get_tx_result(slot, blockhash, t.rank)) }
             move out
         }
+        let packed: Option<Vec<u8>> = if is_proven { waiting_lock.with_mutex { w => w.packed_frame(slot) } } else { .None }
+        let said: Map<codec.Signature, tap.BresEffect> = match packed {
+            .Some(p) => eng_read_proven_frame(p.view_of(), slot, blockhash) ?? Map.new(),
+            .None => Map.new(),
+        }
         let txs: Vec<streams.LiveTxEvent> = Vec.with_capacity(blk.txs.len())
         for ti in 0u64..blk.txs.len() {
             let stx = blk.txs[ti]
             let effect = effects.remove(stx.rank)
             let err: Option<str> = match endings[ti] {
                 .Unknown => {
-                    if effect is .None { continue }
+                    if effect is .None && !said.contains(stx.signature) { continue }
                     .None
                 },
                 .Ok => .None,
@@ -211,6 +224,12 @@ priv fn eng_tell_certain_window_with_overlays(
                 hist_lock,
                 mut alt_cache,
             ) else { continue }
+            if effect is .None && said.remove(stx.signature) is .Some(raw) {
+                let proven = eng_proven_effect(move raw, parsed, keys.view_of(), stx.rank, endings[ti])
+                if move proven is .Some(own) {
+                    if eng_fill_decimals(mut own, new_view, mut dec_cache) { effect = .Some(move own) }
+                }
+            }
             if effect is .Some(eff) {
                 txs.push(stream_event_of_effect(
                     slot,
@@ -243,13 +262,14 @@ priv fn eng_tell_certain_window_with_overlays(
             .None => 0u64,
         }
         let tip = hist_lock.with_mutex { h => h.tip_slot() }
+        let pause_ns = if tip.saturating_sub(slot) > CERTAIN_FAR_BEHIND_SLOTS { CERTAIN_SHORT_PAUSE_NS } else { CERTAIN_LONGEST_PAUSE_NS }
         let note = EngineResultsNotify.CertainBlock {
             slot,
             is_finalized: slot <= resolve_results_finalized_slot(tip, votor_fin),
             block: eng_build_live_block_event(blk),
             txs: move txs,
         }
-        if eng_hand_over_certain(tx, move note, stats, stop_flag) {
+        if eng_hand_over_certain(tx, move note, stats, stop_flag, pause_ns) {
             told.blocks += 1u64
         } else if !eng_opt_stopped(stop_flag) {
             told.lost += 1u64
