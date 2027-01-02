@@ -43,9 +43,9 @@ pub const ENGINE_NEXT_BLOCK_MS: u64 = 200u64
 pub const ENGINE_NO_ANSWER_MS: u64 = 2_000u64
 /// Maximum concurrent `/market/results/<slot>` catch-up fetches (`listen.rs::MOST_AT_ONCE`).
 pub const ENGINE_MOST_AT_ONCE: u64 = 8u64
-/// Maximum compressed bytes buffered in `EngineWaitingFrames` (`listen.rs::MOST_WAITING`): about 2,000 blocks. Past 1,500 slots behind the
-/// accounts are not answered for any more, so a smaller room lets results go that are still judged, and their balances with them.
-pub const ENGINE_MOST_WAITING_BYTES: u64 = 1_610_612_736u64
+/// Maximum compressed bytes buffered in `EngineWaitingFrames` (`listen.rs::MOST_WAITING`): about 2,000 blocks, at 1.2 MB each. Past 1,500
+/// slots behind the accounts are not answered for any more, so a smaller room lets results go that are still judged, and their balances with them.
+pub const ENGINE_MOST_WAITING_BYTES: u64 = 2_684_354_560u64
 /// Strict pre-allocation upper bound on a single `/market/results/<slot>` HTTP response body.
 pub const ENGINE_MAX_HTTP_BODY_BYTES: u64 = 67_108_864u64
 /// Maximum patience waiting for settled peer results behind a new layer (`listen.rs::PATIENCE`).
@@ -1584,6 +1584,8 @@ pub struct EngineWaitingFrames {
     priv judge_wrong: bool
     priv wrong_since_slot: u64
     priv active_retraction_slot: u64
+    /// The newest slot whose results went because there was no room for them.
+    priv let_go_up_to: u64 = 0u64
 }
 
 pub fn EngineWaitingFrames.new(max_bytes: u64) -> EngineWaitingFrames {
@@ -1750,6 +1752,7 @@ pub fn EngineWaitingFrames.put(mut q: EngineWaitingFrames, head: tap.EngineFrame
             if s < min_s { min_s = s }
         }
         if q.frames.remove(min_s) is .Some(old) {
+            if min_s > q.let_go_up_to { q.let_go_up_to = min_s }
             q.total_bytes = q.total_bytes.saturating_sub(old.len())
             removed_any = true
         } else {
@@ -1776,6 +1779,11 @@ pub fn EngineWaitingFrames.is_retracted(q: EngineWaitingFrames, slot: u64) -> bo
         }
     }
     false
+}
+
+/// The newest slot whose results went because there was no room for them: they do not come again.
+pub fn EngineWaitingFrames.let_go_up_to(q: EngineWaitingFrames) -> u64 {
+    q.let_go_up_to
 }
 
 pub fn EngineWaitingFrames.has_emitted_certain(q: EngineWaitingFrames, slot: u64, blockhash: codec.Key) -> bool {
@@ -2013,6 +2021,7 @@ fn EngineWaitingFrames.put_restored_frame(mut q: EngineWaitingFrames, slot: u64,
             if s < min_s { min_s = s }
         }
         if q.frames.remove(min_s) is .Some(old) {
+            if min_s > q.let_go_up_to { q.let_go_up_to = min_s }
             q.total_bytes = q.total_bytes.saturating_sub(old.len())
             removed_any = true
         } else {
@@ -5362,6 +5371,29 @@ priv fn eng_judge_step_with_restart(
         false
     }
     let now_ns = std.sys.Clock.now()
+
+    // A window that has lost results for want of room cannot be held against the chain: next to nothing of it can be counted. To wait for
+    // them, and then to judge the rest, takes so long that the next ones go too, and it would never end. So the next window begins.
+    let let_go = waiting_lock.with_mutex { w => w.let_go_up_to() }
+    if let_go > prev_slot {
+        std.sys.Stdio.eprintln("the results up to slot ${let_go} found no room any more: the blocks after ${prev_slot} up to ${target_slot} are not held against the chain")
+        eng_tell_rest_of_window(
+            pinned_ring, prev_slot, target_slot, hist_lock, waiting_lock, notify_tx, stats_opt, stop_flag,
+            votor_finalized_slot, mut jstate.dedup,
+        )
+        waiting_lock.with_mutex { mut w =>
+            w.drop_up_to(target_slot)
+            w.set_last_judged_exact_slot(target_slot)
+            first_words_lock.with_mutex { mut fw =>
+                fw.set_judged_slot(target_slot)
+            }
+        }
+        eng_ring_drop_at(mut pinned_ring, 0u64)
+        jstate.close_window(target_slot)
+        eng_on_window_closed(state_dir, target_slot, prev_diffs_lock, waiting_lock, mut jstate.waiting_written_ns)
+        return pinned_ring.len() >= 2u64
+    }
+
     let ready = waiting_newest >= target_slot && settled >= target_slot && all_window_waiting
     let is_backoff_retry = false
 

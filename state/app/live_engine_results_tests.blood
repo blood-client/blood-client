@@ -1983,6 +1983,7 @@ test "live_engine_results_waiting_frames_max_bytes_and_retraction_newest_slot" {
     assert q.len() == 2u64
     assert q.total_bytes() == 20u64
     assert q.newest_slot() == 101u64
+    assert q.let_go_up_to() == 0u64
 
     // Adding slot 102 (10 bytes -> 30 > max_bytes=25) evicts oldest slot 100!
     q.put(er_mk_head(102u64, 0u64), Vec.filled(10u64, 3u8))
@@ -1990,6 +1991,7 @@ test "live_engine_results_waiting_frames_max_bytes_and_retraction_newest_slot" {
     assert q.contains(101u64)
     assert q.contains(102u64)
     assert q.total_bytes() == 20u64
+    assert q.let_go_up_to() == 100u64
     assert q.newest_slot() == 102u64
 
     // Retraction at slot 103 with `wrong_from = 102` drops 102 and 103 -> `newest_slot()` MUST fall back to 101!
@@ -4067,5 +4069,82 @@ test "listeners: whoever waits for a signature hears of it, whether the transact
         tell_waiting_signatures(mut hub, hist_lock, mut turn)
         assert hub.drain_client_messages(c).len() == 2u64
         assert hub.awaited_count() == 0u64
+    }
+}
+
+test "live_engine_results: a window whose results found no room is passed over at once, and the next one begins" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = er_test_temp_dir("no_room")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let first = 6_000u64
+        let payer = er_test_key(0x86u8, 1u64)
+        let recip = er_test_key(0x86u8, 2u64)
+        let (store, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock) =
+            er_build_test_env(dir, first, [(payer, 1_000_000u64), (recip, 0u64)])?
+        defer stores_cell.release()
+        defer meta_cell.release()
+        defer std.sync.Shared.release_mutex(move hist_lock)
+        defer std.sync.Shared.release_mutex(move hist_write_lock)
+        defer std.sync.Shared.release_mutex(move chain_lock)
+
+        // Three blocks with one payment each. There is room for the results of two.
+        let packed: Vec<(tap.EngineFrameHead, Vec<u8>)> = []
+        hist_lock.with_mutex { mut h => er_record_block(mut h, first, first - 1u64, er_test_key(0x87u8, first), []) }
+        let room = 0u64
+        for slot in (first + 1u64)..(first + 4u64) {
+            let sig = er_test_sig(slot, 0u32)
+            let raw = er_make_transfer_tx(sig, payer, recip, er_test_key(0x87u8, slot - 1u64), 5_000u64)
+            hist_lock.with_mutex { mut h => er_record_block(mut h, slot, slot - 1u64, er_test_key(0x87u8, slot), [(0u32, sig, raw)]) }
+            let eff = er_make_bres_effect(0u32, 1_000_000u64, 0u64, 990_000u64, 5_000u64, 5_000u64, .None, .None)
+            let bres = tap.encode_bres_frame(2u8, first, 0u64, slot, slot - 1u64, er_test_key(0x87u8, slot), [(sig, eff)])
+            let small = pack.zstd_compress(bres.view_of(), 1)?
+            room = std.num.max(room, small.len())
+            packed.push((tap.parse_engine_frame_head(bres.view_of())?, move small))
+        }
+
+        let first_words_lock = std.sync.Shared.new_mutex(tap.FirstWordStore.new())
+        let engine_wrong = std.sync.Shared.new_atomic(0u64)
+        let waiting_lock = std.sync.Shared.new_mutex(EngineWaitingFrames.new(room * 2u64 + room / 2u64))
+        let stop_flag = evloop.StopFlag.new()
+        let no_notify: Option<evloop.WakingSink<EngineResultsNotify>> = .None
+        let no_stats: Option<EngineListenerStats> = .None
+        let no_votor: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+        defer std.sync.Shared.release_mutex(move first_words_lock)
+        defer std.sync.Shared.release_atomic(move engine_wrong)
+        defer std.sync.Shared.release_mutex(move waiting_lock)
+        defer stop_flag.release()
+        defer eng_release_opt_notify(move no_notify)
+        defer eng_release_opt_stats(move no_stats)
+        defer eng_release_opt_atomic(move no_votor)
+        for (head, small) in move packed { waiting_lock.with_mutex { mut w => w.put(head, move small) } }
+        assert waiting_lock.with_mutex { w => w.let_go_up_to() == first + 1u64 && !w.contains(first + 1u64) && w.contains(first + 2u64) }
+
+        let ring: Vec<EngPinnedPicture> = Vec.new_linear()
+        defer eng_release_pinned_ring(move ring)
+        let jstate = EngJudgeLoopState.new()
+        // The patience of the real one: two minutes. Nobody waits for it here.
+        let timing = EngineListenerTiming.production()
+        let began = std.sys.Clock.now()
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        er_publish_test_layer(dir, mut store, stores_cell, meta_cell, chain_lock, first, first, first + 2u64, [])?
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 1u64 && ring[0].slot == first + 2u64
+        assert waiting_lock.with_mutex { w => w.last_judged_exact_slot() == first + 2u64 && !w.contains(first + 2u64) && w.contains(first + 3u64) }
+
+        // The next one has all its results. It is not passed over.
+        er_publish_test_layer(dir, mut store, stores_cell, meta_cell, chain_lock, first + 2u64, first, first + 3u64, [])?
+        let _ = eng_judge_step(
+            mut ring, mut jstate, timing, stores_cell, meta_cell, hist_lock, hist_write_lock, chain_lock, first_words_lock, engine_wrong,
+            waiting_lock, no_notify, no_votor, no_stats, stop_flag,
+        )
+        assert ring.len() == 2u64 && ring[0].slot == first + 2u64 && ring[1].slot == first + 3u64
+        assert waiting_lock.with_mutex { w => w.contains(first + 3u64) }
+        assert std.sys.Clock.now().saturating_sub(began) < 30_000_000_000u64
     }
 }
